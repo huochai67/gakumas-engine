@@ -635,7 +635,7 @@ impl Engine {
                 continue;
             }
             let ty = grow_type(g);
-            let operand = data!({"growType":g["growType"],"value":n(&g["value"]),"effectId":""});
+            let operand = data!({"growEffectId":id,"growType":g["growType"],"value":n(&g["value"]),"effectId":""});
             for &c in &pool {
                 let card = self.card(c);
                 let cid = card.id();

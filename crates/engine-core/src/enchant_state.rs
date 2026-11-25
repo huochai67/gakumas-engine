@@ -164,6 +164,13 @@ impl Enchant {
     pub fn expires_turn(&self) -> Option<i32> {
         self.rule.as_deref().and_then(|r| r.expires_turn)
     }
+    pub fn carry_progress_from(&mut self, prev: &Self) {
+        self.count = prev.count;
+        self.count_turn = prev.count_turn;
+        self.registered_turn = prev.registered_turn;
+        self.fired_turn = prev.fired_turn;
+        self.fired_this_turn = prev.fired_this_turn;
+    }
     pub(crate) fn new(rule: EnchantRule, registered_turn: i32, charges: Option<i32>) -> Self {
         Self {
             rule: Some(Arc::new(rule)),

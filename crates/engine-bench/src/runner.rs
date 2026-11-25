@@ -178,7 +178,7 @@ fn run_one_blind_episode(
     while !judge.is_finished() && step_ms.len() < 300 {
         let obs = judge.public_obs();
         tracked.observe(&obs);
-        match decide_action(idx, &obs, &loadout, &tracked, &mut world_rng, cfg) {
+        match decide_action(idx, &obs, &loadout, &mut tracked, &mut world_rng, cfg) {
             Ok(dec) => {
                 step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
                 rollouts += dec.rollouts;
@@ -187,6 +187,7 @@ fn run_one_blind_episode(
                         over_steps += 1;
                     }
                 }
+                tracked.record_action(&obs, &dec.action);
                 if let Err(e) = judge.step(&dec.action) {
                     illegal += 1;
                     errors += 1;

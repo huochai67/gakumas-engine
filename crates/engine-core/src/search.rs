@@ -4,7 +4,7 @@
 use crate::model::next_rand;
 use crate::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -689,6 +689,51 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
         e.arm_card_growth(&extra_cards)?;
     }
 
+    // Materialize in-exam dynamic card grows (`obs.*.g` -> `dynamicGrowEffectIds`) into `added_grows`
+    // across all 5 pools so `LessonAdd`, `LessonCountAdd`, `BlockAdd`, `CostReduce`, etc. take effect.
+    let all_cards: Vec<C> = e
+        .pools
+        .hand
+        .iter()
+        .chain(e.pools.deck.iter())
+        .chain(e.pools.grave.iter())
+        .chain(e.pools.hold.iter())
+        .chain(e.pools.lost.iter())
+        .copied()
+        .collect();
+    let master_ref = Arc::clone(&e.master);
+    for c in all_cards {
+        let dyn_ids: Vec<Cell> = e.card(c).dynamic_ids().to_vec();
+        if dyn_ids.is_empty() {
+            continue;
+        }
+        let mut to_push = Vec::new();
+        for gid_cell in &dyn_ids {
+            if let Some(gid) = gid_cell.as_str() {
+                let g = master_ref.grow(gid);
+                if !g.is_null() {
+                    to_push.push(g.clone());
+                }
+            } else if gid_cell.is_object() {
+                let gid = s(&gid_cell["id"]);
+                if !gid.is_empty() {
+                    let g = master_ref.grow(gid);
+                    if !g.is_null() {
+                        to_push.push(g.clone());
+                    }
+                } else if !s(&gid_cell["growType"]).is_empty() {
+                    to_push.push(gid_cell.clone());
+                }
+            }
+        }
+        if !to_push.is_empty() {
+            let card_m = e.card_mut(c);
+            for op in to_push {
+                card_m.push_added_grow(op);
+            }
+        }
+    }
+
     e.block = block;
     e.judge_parameter = judge_param;
     e.turn_score = judge_param;
@@ -714,21 +759,21 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
         }
     }
 
-    let mut seen: HashSet<String> = e
-        .enchantments
-        .iter()
-        .map(|enc| enc.rule().id.to_string())
-        .collect();
+    // Register EVERY active enchant instance from `obs.ench` without deduplicating by ID
+    // (players frequently stack multiple copies of the same item/card enchant).
+    // Temporarily set `in_turn_start = true` so `effectTurn = rem_turns` produces exact
+    // `expires_turn = cur_turn + rem_turns - 1` (matching `rem_turns = exp - cur_turn + 1`).
     let turn = e.turn;
+    let prev_in_turn_start = e.x.in_turn_start;
+    e.x.in_turn_start = true;
     for row in active_enchants {
         let eid = s(&row["id"]).to_owned();
-        if eid.is_empty() || seen.contains(&eid) {
+        if eid.is_empty() {
             continue;
         }
         if e.master.enchant(&eid).is_null() {
             continue;
         }
-        seen.insert(eid.clone());
         let from_item = b(&row["fromItem"]);
         let charges_cell = &row["charges"];
         let rem_turns = n(&row["remTurns"]);
@@ -749,7 +794,168 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
             }
         }
     }
+    e.x.in_turn_start = prev_in_turn_start;
     Ok(e)
+}
+
+/// Graft non-observable deterministic internal counters (enchant interval counts,
+/// per-turn fire counts, pending scheduled timers, cumulative consumption counters)
+/// from a shadow-stepped Engine onto a freshly `UIObs`-hydrated Engine.
+/// All public fields (`pools`, `score`, `stamina`, `block`, `statuses`, `ench` charges/turns)
+/// remain 100% anchored to the latest `UIObs`.
+pub fn graft_shadow_counters(target: &mut Engine, shadow: &Engine) {
+    // Match active enchants by `(enchant_id, occurrence_index)` so duplicate enchants pair cleanly.
+    let mut shadow_by_id: HashMap<&str, Vec<&Enchant>> = HashMap::new();
+    for en in shadow.enchantments.iter() {
+        let eid = en.enchant_id();
+        if !eid.is_empty() {
+            shadow_by_id.entry(eid).or_default().push(en);
+        }
+    }
+    let mut occ_seen: HashMap<String, usize> = HashMap::new();
+    for en in &mut target.enchantments {
+        let eid = en.enchant_id().to_owned();
+        if eid.is_empty() {
+            continue;
+        }
+        let occ = {
+            let entry = occ_seen.entry(eid.clone()).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        if let Some(prev) = shadow_by_id.get(eid.as_str()).and_then(|v| v.get(occ)) {
+            en.carry_progress_from(prev);
+        }
+    }
+
+    // Carry forward pending scheduled timers whose fire turn is still >= current turn.
+    let cur_turn = target.turn;
+    target.scheduled = shadow
+        .scheduled
+        .iter()
+        .filter(|sc| sc.at >= cur_turn)
+        .cloned()
+        .collect();
+
+    // Carry cumulative counters & played history length when shadow is on the same or adjacent turn.
+    target.total_consume_stamina = target.total_consume_stamina.max(shadow.total_consume_stamina);
+    target.block_consumption_sum = target.block_consumption_sum.max(shadow.block_consumption_sum);
+    target.review_consumption_sum = target.review_consumption_sum.max(shadow.review_consumption_sum);
+    target.concentration_consumption_sum = target
+        .concentration_consumption_sum
+        .max(shadow.concentration_consumption_sum);
+    target.full_power_point_sum = target.full_power_point_sum.max(shadow.full_power_point_sum);
+    if shadow.stance_change_count.get("total") > target.stance_change_count.get("total") {
+        target.stance_change_count = shadow.stance_change_count.clone();
+    }
+}
+
+/// Evaluate multiple candidate post-action boards (e.g. root Select choices) across sampled worlds.
+/// Returns `(best_candidate_index, total_rollouts, total_steps, per_candidate_geo)`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_boards_across_worlds(
+    candidates: &[Engine],
+    world_seeds: &[u32],
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+) -> (usize, u64, u64, Vec<f64>) {
+    if candidates.is_empty() {
+        return (0, 0, 0, Vec::new());
+    }
+    if candidates.len() == 1 {
+        return (0, 0, 0, vec![candidates[0].score_of() as f64]);
+    }
+    let seeds: Vec<u32> = if world_seeds.is_empty() {
+        vec![0x574f_524c]
+    } else {
+        world_seeds.to_vec()
+    };
+    let n_w = seeds.len();
+    let n_c = candidates.len();
+    let tasks: Vec<(usize, usize)> = (0..n_w)
+        .flat_map(|wi| (0..n_c).map(move |ci| (wi, ci)))
+        .collect();
+    let t_count = threads.clamp(1, 32).min(tasks.len());
+    let chunk_size = tasks.len().div_ceil(t_count);
+    let started = Instant::now();
+    let overall_deadline = started + Duration::from_millis(budget_ms.max(20));
+
+    let per_thread: Vec<(Vec<(usize, i32)>, u64, u64)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(t_count);
+        for chunk in tasks.chunks(chunk_size) {
+            let seeds_ref = &seeds;
+            handles.push(scope.spawn(move || {
+                let mut res = Vec::with_capacity(chunk.len());
+                let mut rollouts = 0u64;
+                let mut steps = 0u64;
+                let n_chunk = chunk.len() as u64;
+                for (k, &(wi, ci)) in chunk.iter().enumerate() {
+                    let now = Instant::now();
+                    if now >= overall_deadline {
+                        break;
+                    }
+                    let remain_ms = overall_deadline.saturating_duration_since(now).as_millis() as u64;
+                    let left = (n_chunk - k as u64).max(1);
+                    let slice_ms = (remain_ms / left).max(5);
+                    let task_deadline = (now + Duration::from_millis(slice_ms)).min(overall_deadline);
+
+                    let world = sample_world(&candidates[ci], seeds_ref[wi]);
+                    let seed = seeds_ref[wi]
+                        .wrapping_mul(2654435761)
+                        ^ ((ci as u32 + 1).wrapping_mul(0x9e37_79b9));
+                    let (best, st) = search_world_gnrpa(
+                        &world,
+                        seed,
+                        task_deadline,
+                        level,
+                        inner_iter,
+                        None,
+                    );
+                    rollouts += st.rollouts;
+                    steps += st.steps;
+                    if best.rank.score > i32::MIN {
+                        res.push((ci, best.rank.score));
+                    }
+                }
+                (res, rollouts, steps)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut scores = vec![Vec::with_capacity(n_w); n_c];
+    let mut total_rollouts = 0u64;
+    let mut total_steps = 0u64;
+    for (pairs, r, s) in per_thread {
+        total_rollouts += r;
+        total_steps += s;
+        for (ci, sc) in pairs {
+            scores[ci].push(sc);
+        }
+    }
+    let mut geos = Vec::with_capacity(n_c);
+    let mut best_ci = 0usize;
+    let mut best_geo = f64::NEG_INFINITY;
+    for (ci, scs) in scores.iter().enumerate() {
+        let geo = if scs.is_empty() {
+            candidates[ci].score_of() as f64
+        } else {
+            let sum_log: f64 = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum();
+            (sum_log / scs.len() as f64).exp()
+        };
+        geos.push(geo);
+        if geo > best_geo {
+            best_geo = geo;
+            best_ci = ci;
+        }
+    }
+    (best_ci, total_rollouts, total_steps, geos)
 }
 
 fn eval_actions_across_worlds(
@@ -841,6 +1047,66 @@ pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
     if legal_actions.is_empty() {
         return Err("pimc_search requires at least one legal action".into());
     }
+    let world_seeds: Vec<u32> = arr(&req["worldSeeds"]).iter().map(|v| n(v) as u32).collect();
+    let budget_ms = n(&req["budgetMs"]).max(20) as u64;
+    let threads = n(&req["threads"]).clamp(1, 32) as usize;
+    let mode = s(&req["mode"]);
+    let mode = if mode.is_empty() { "hybrid" } else { mode };
+    let level = n(&req["level"]).clamp(1, 2) as u8;
+    let inner_iter = n(&req["innerIter"]).clamp(4, 64) as usize;
+    pimc_search_on_board(
+        &base,
+        &legal_actions,
+        &world_seeds,
+        budget_ms,
+        threads,
+        mode,
+        level,
+        inner_iter,
+        t0,
+    )
+}
+
+pub fn pimc_search_board(
+    base: &Engine,
+    legal_actions: &[i32],
+    world_seeds: &[u32],
+    budget_ms: u64,
+    threads: usize,
+    mode: &str,
+    level: u8,
+    inner_iter: usize,
+) -> i32 {
+    pimc_search_on_board(
+        base,
+        legal_actions,
+        world_seeds,
+        budget_ms,
+        threads,
+        mode,
+        level,
+        inner_iter,
+        Instant::now(),
+    )
+    .map(|c| n(&c["action"]))
+    .unwrap_or_else(|_| legal_actions.first().copied().unwrap_or(-1))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pimc_search_on_board(
+    base: &Engine,
+    legal_actions: &[i32],
+    world_seeds: &[u32],
+    budget_ms: u64,
+    threads: usize,
+    mode: &str,
+    level: u8,
+    inner_iter: usize,
+    t0: Instant,
+) -> R<Cell> {
+    if legal_actions.is_empty() {
+        return Err("pimc_search requires at least one legal action".into());
+    }
     if legal_actions.len() == 1 {
         return Ok(data!({
             "action": legal_actions[0],
@@ -852,20 +1118,18 @@ pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
         }));
     }
 
-    let world_seeds: Vec<u32> = arr(&req["worldSeeds"]).iter().map(|v| n(v) as u32).collect();
-    let world_seeds = if world_seeds.is_empty() {
+    let world_seeds: Vec<u32> = if world_seeds.is_empty() {
         vec![0x574f_524c]
     } else {
-        world_seeds
+        world_seeds.to_vec()
     };
-    let budget_ms = n(&req["budgetMs"]).max(20) as u64;
-    let threads = n(&req["threads"]).clamp(1, 32) as usize;
-    let mode = s(&req["mode"]);
+    let budget_ms = budget_ms.max(20);
+    let threads = threads.clamp(1, 32);
     let mode = if mode.is_empty() { "hybrid" } else { mode };
-    let level = n(&req["level"]).clamp(1, 2) as u8;
-    let inner_iter = n(&req["innerIter"]).clamp(4, 64) as usize;
+    let level = level.clamp(1, 2);
+    let inner_iter = inner_iter.clamp(4, 64);
 
-    let worlds: Vec<Engine> = world_seeds.iter().map(|&sd| sample_world(&base, sd)).collect();
+    let worlds: Vec<Engine> = world_seeds.iter().map(|&sd| sample_world(base, sd)).collect();
     let mut total_rollouts = 0u64;
     let mut total_steps = 0u64;
 
@@ -931,7 +1195,7 @@ pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
         let vote_results: Vec<(Vec<(i32, i32)>, u64, u64)> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(t_count);
             for chunk in indices.chunks(chunk_size) {
-                let filter = legal_actions.as_slice();
+                let filter = legal_actions;
                 handles.push(scope.spawn(move || {
                     let mut out = Vec::with_capacity(chunk.len());
                     let mut r = 0u64;

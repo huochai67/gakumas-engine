@@ -55,27 +55,57 @@ fn api_request(
     body: Option<&Value>,
 ) -> R<Value> {
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
-    let req = agent
-        .request(method, &url)
-        .set("Authorization", &format!("Bearer {token}"));
-    let resp = match body {
-        Some(b) => req.send_json(b.clone()),
-        None => req.call(),
-    };
-    match resp {
-        Ok(r) => {
-            let text = r
-                .into_string()
-                .map_err(|e| format!("{method} {path} read body: {e}"))?;
-            serde_json::from_str(&text)
-                .map_err(|e| format!("{method} {path} invalid JSON: {e} ({text})"))
+    let backoffs_ms = [200u64, 500, 1200];
+    let max_attempts = backoffs_ms.len() + 1;
+    let mut last_err = String::new();
+
+    for attempt in 0..max_attempts {
+        let req = agent
+            .request(method, &url)
+            .set("Authorization", &format!("Bearer {token}"));
+        let resp = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        match resp {
+            Ok(r) => {
+                let text = r
+                    .into_string()
+                    .map_err(|e| format!("{method} {path} read body: {e}"))?;
+                return serde_json::from_str(&text)
+                    .map_err(|e| format!("{method} {path} invalid JSON: {e} ({text})"));
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let text = r.into_string().unwrap_or_default();
+                last_err = format!("{method} {path} -> HTTP {code}: {text}");
+                let retryable = matches!(code, 429 | 502 | 503 | 504);
+                if retryable && attempt + 1 < max_attempts {
+                    eprintln!(
+                        "Transient HTTP {code} on {method} {path}, retrying ({}/{})...",
+                        attempt + 1,
+                        max_attempts - 1
+                    );
+                    std::thread::sleep(Duration::from_millis(backoffs_ms[attempt]));
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(ureq::Error::Transport(e)) => {
+                last_err = format!("{method} {path} transport error: {e}");
+                if attempt + 1 < max_attempts {
+                    eprintln!(
+                        "Transient transport error on {method} {path} ({e}), retrying ({}/{})...",
+                        attempt + 1,
+                        max_attempts - 1
+                    );
+                    std::thread::sleep(Duration::from_millis(backoffs_ms[attempt]));
+                    continue;
+                }
+                return Err(last_err);
+            }
         }
-        Err(ureq::Error::Status(code, r)) => {
-            let text = r.into_string().unwrap_or_default();
-            Err(format!("{method} {path} -> HTTP {code}: {text}"))
-        }
-        Err(ureq::Error::Transport(e)) => Err(format!("{method} {path} transport error: {e}")),
     }
+    Err(last_err)
 }
 
 pub fn run_hosted_eval(
@@ -239,7 +269,7 @@ pub fn run_hosted_eval(
 
         for _ in 0..300 {
             tracked.observe(&obs);
-            let dec = match decide_action(idx, &obs, &loadout, &tracked, &mut world_rng, &pimc) {
+            let dec = match decide_action(idx, &obs, &loadout, &mut tracked, &mut world_rng, &pimc) {
                 Ok(d) => d,
                 Err(e) => {
                     let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
@@ -249,6 +279,7 @@ pub fn run_hosted_eval(
             };
             step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
             total_rollouts += dec.rollouts;
+            tracked.record_action(&obs, &dec.action);
             let rep = match api_request(
                 &agent,
                 &cfg.base_url,

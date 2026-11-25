@@ -34,17 +34,72 @@ impl Default for PimcConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ObsTracker {
     pub total_consume_stamina: i32,
     pub stance_change_count: i32,
+    pub stance_counts: [i32; 4], // concentration, preservation, fullPower, overPreservation
     pub full_power_point_sum: i32,
     prev_stamina: Option<i32>,
+    prev_fpp: Option<i32>,
     prev_stance: Option<String>,
+    cur_turn: i32,
+    turn_start_score: i32,
+    cur_score: i32,
+    turn_start_status_names: HashSet<String>,
+    turn_start_review_positive: bool,
+    // Parent state before a Select prompt so root Select can replay & PIMC-search.
+    last_normal_obs: Option<Value>,
+    last_normal_action: Option<Value>,
+    last_normal_snapshot: Option<Box<ObsTracker>>,
+    pending_selects: Vec<Vec<usize>>,
+    // Shadow Engine tracking deterministic hidden counters (enchant interval counts,
+    // per-turn fire limits, pending scheduled timers) strictly from publicObs + own actions.
+    shadow_pre_action: Option<Engine>,
+    shadow_action_code: Option<i32>,
+    shadow_engine: Option<Engine>,
 }
 
 impl ObsTracker {
+    pub fn turn_score(&self) -> i32 {
+        (self.cur_score - self.turn_start_score).max(0)
+    }
+
     pub fn observe(&mut self, obs: &Value) {
+        let turn = obs
+            .pointer("/exam/turn")
+            .and_then(Value::as_i64)
+            .unwrap_or(1) as i32;
+        let score = obs
+            .pointer("/num/score")
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let is_select = obs
+            .get("legal")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|x| x.get(0))
+            .and_then(Value::as_str)
+            == Some("select");
+
+        self.cur_score = score;
+        if turn != self.cur_turn && !is_select {
+            self.cur_turn = turn;
+            self.turn_start_score = score;
+            self.turn_start_status_names.clear();
+            self.turn_start_review_positive = false;
+            if let Some(arr) = obs.get("status").and_then(Value::as_array) {
+                for row in arr {
+                    if let Some(nm) = row.get(0).and_then(Value::as_str) {
+                        self.turn_start_status_names.insert(nm.to_owned());
+                        if nm == "review" && row.get(1).and_then(Value::as_f64).unwrap_or(0.0) > 0.0 {
+                            self.turn_start_review_positive = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(stam) = obs.pointer("/num/stamina").and_then(Value::as_i64) {
             let s = stam as i32;
             if let Some(prev) = self.prev_stamina {
@@ -63,19 +118,119 @@ impl ObsTracker {
         if let Some(ref st) = cur_stance {
             if self.prev_stance.as_deref() != Some(st.as_str()) {
                 self.stance_change_count += 1;
+                match stance_id(st) {
+                    1 => self.stance_counts[0] += 1,
+                    2 => self.stance_counts[1] += 1,
+                    3 => self.stance_counts[2] += 1,
+                    4 => self.stance_counts[3] += 1,
+                    _ => {}
+                }
             }
         }
         self.prev_stance = cur_stance;
+
+        let mut cur_fpp = 0i32;
         if let Some(arr) = obs.get("status").and_then(Value::as_array) {
             for row in arr {
                 if row.get(0).and_then(Value::as_str) == Some("full_power_point") {
                     if let Some(v) = row.get(1).and_then(Value::as_i64) {
-                        self.full_power_point_sum = self.full_power_point_sum.max(v as i32);
+                        cur_fpp += v as i32;
+                    }
+                }
+            }
+        }
+        match self.prev_fpp {
+            None => {
+                self.full_power_point_sum = cur_fpp.max(0);
+            }
+            Some(prev) => {
+                if cur_fpp > prev {
+                    self.full_power_point_sum += cur_fpp - prev;
+                }
+            }
+        }
+        self.prev_fpp = Some(cur_fpp);
+    }
+
+    /// Record the chosen action for `obs` so subsequent root `Select` steps and the
+    /// shadow belief-state tracker can advance deterministic internal counters.
+    pub fn record_action(&mut self, obs: &Value, action: &Value) {
+        let op = action.get(0).and_then(Value::as_str).unwrap_or("");
+        if op == "select" {
+            let picks: Vec<usize> = action
+                .get(1)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+                .unwrap_or_default();
+            self.pending_selects.push(picks);
+            if let (Some(pre), Some(code)) = (&self.shadow_pre_action, self.shadow_action_code) {
+                let mut trial = pre.clone();
+                if trial.step_with_selects(code, self.pending_selects.clone()).is_ok() {
+                    self.shadow_engine = Some(trial);
+                }
+            }
+        } else {
+            let mut snap = self.clone();
+            snap.last_normal_obs = None;
+            snap.last_normal_action = None;
+            snap.last_normal_snapshot = None;
+            snap.pending_selects.clear();
+            snap.shadow_pre_action = None;
+            snap.shadow_action_code = None;
+            self.last_normal_snapshot = Some(Box::new(snap));
+            self.last_normal_obs = Some(obs.clone());
+            self.last_normal_action = Some(action.clone());
+            self.pending_selects.clear();
+
+            // Advance shadow engine by the chosen action if available.
+            if let Some(base) = self.shadow_engine.clone() {
+                let code = match op {
+                    "end" => Some(-1i32),
+                    "play" => action.get(1).and_then(Value::as_i64).map(|x| x as i32),
+                    "drink" => {
+                        let slot = action.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
+                        obs.get("drinks")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.get(slot))
+                            .and_then(Value::as_str)
+                            .and_then(|did| base.drinks.iter().position(|d| d.id() == did))
+                            .map(|di| -2 - di as i32)
+                    }
+                    _ => None,
+                };
+                if let Some(c) = code {
+                    self.shadow_pre_action = Some(base.clone());
+                    self.shadow_action_code = Some(c);
+                    let mut trial = base;
+                    if trial.step_with_selects(c, Vec::new()).is_ok() {
+                        self.shadow_engine = Some(trial);
                     }
                 }
             }
         }
     }
+
+    /// Re-anchor the shadow engine to the latest hydrated `publicObs` board.
+    pub fn sync_shadow(&mut self, board: &Engine) {
+        self.shadow_engine = Some(board.clone());
+    }
+}
+
+fn hydrate_with_shadow(
+    idx: &BenchMasterIndex,
+    obs: &Value,
+    loadout: &Value,
+    tracked: &ObsTracker,
+) -> R<(Engine, Vec<i32>, HashMap<i32, Value>)> {
+    let (board_val, legal_int, int_to_obs) = build_board_spec(idx, obs, loadout, tracked);
+    let req_bytes = serde_json::to_vec(&board_val).map_err(|e| format!("encode board: {e}"))?;
+    let board_cell: Cell =
+        serde_json::from_slice(&req_bytes).map_err(|e| format!("decode board: {e}"))?;
+    let mut engine = engine_core::search::hydrate_obs_engine(Arc::clone(&idx.master), board_cell)?;
+    if let Some(ref shadow) = tracked.shadow_engine {
+        engine_core::search::graft_shadow_counters(&mut engine, shadow);
+    }
+    Ok((engine, legal_int, int_to_obs))
 }
 
 #[derive(Debug, Clone)]
@@ -153,8 +308,71 @@ fn status_spec(uobs_name: &str) -> Option<StatusSpec> {
         "parameter_buff_gain_fix" => s("parameterBuffAddFix", false, false),
         "enthusiastic_gain_permil" => s("enthusiasticMultiple", false, true),
         "full_power_point_gain_permil" => s("fullPowerPointAdditive", false, true),
+        "effect_play_count_buff" | "card_play_count_buff" | "double_card_effect" => {
+            s("effectPlayCountBuff", false, false)
+        }
+        "uplifting" => s("uplifting", true, false),
+        "review_gain_fix" | "review_add_fix" => s("reviewAddFix", false, false),
+        "buff_consumption_down" => s("buffConsumptionDown", true, false),
+        "stamina_consumption_add_down" => s("staminaConsumptionAddDown", true, false),
+        "stamina_consumption_down_add" => s("staminaConsumptionDownAdd", true, false),
+        "stamina_reduce_change" => s("staminaReduceChange", true, false),
+        "block_add_down_restriction" => s("blockAddDownRestriction", true, false),
+        "stance_lock_concentration" => s("stanceLockConcentration", true, false),
+        "stance_lock_full_power" => s("stanceLockFullPower", true, false),
+        "stance_lock_preservation" => s("stanceLockPreservation", true, false),
+        "metamorphose_before" => s("metamorphoseBefore", true, false),
+        "metamorphose_after" => s("metamorphoseAfter", true, false),
+        "item_fire_limit_add" => s("itemFireLimitAdd", false, false),
         _ => None,
     }
+}
+
+fn loadout_item_enchant_ids(idx: &BenchMasterIndex, loadout: &Value) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(pids) = loadout.get("produce_item_ids").and_then(Value::as_array) {
+        for pidv in pids {
+            let Some(pid) = pidv.as_str() else { continue; };
+            for e in idx.master.item_effects(pid) {
+                if s(&e["effectType"]).ends_with("ExamStatusEnchant") {
+                    let eid = s(&e["produceExamStatusEnchantId"]);
+                    if !eid.is_empty() {
+                        out.insert(eid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for field in ["main_item_enchant_ids", "lesson_start_enchant_ids"] {
+        if let Some(eids) = loadout.get(field).and_then(Value::as_array) {
+            for v in eids {
+                if let Some(id) = v.as_str().filter(|x| !x.is_empty()) {
+                    out.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(mids) = loadout.get("memory_ability_ids").and_then(Value::as_array) {
+        for midv in mids {
+            let Some(mid) = midv.as_str() else { continue; };
+            let Some(ma) = idx.mem_by_id.get(mid) else { continue; };
+            let sk_id = s(&ma["skillId"]);
+            let Some(sk) = idx.pskill_by_id.get(sk_id) else { continue; };
+            for k in ["produceEffectId1", "produceEffectId2", "produceEffectId3"] {
+                let pe_id = s(&sk[k]);
+                if pe_id.is_empty() {
+                    continue;
+                }
+                if let Some(pe) = idx.peffect_by_id.get(pe_id) {
+                    let eid = s(&pe["produceExamStatusEnchantId"]);
+                    if !eid.is_empty() {
+                        out.insert(eid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn convert_uobs_card(idx: &BenchMasterIndex, raw: &Value) -> Value {
@@ -188,8 +406,20 @@ fn convert_uobs_card(idx: &BenchMasterIndex, raw: &Value) -> Value {
         for g in g_arr {
             if let Some(st) = g.as_str() {
                 dyn_grows.push(Value::String(st.to_owned()));
+            } else if let Some(pair) = g.as_array() {
+                if let Some(st) = pair.first().and_then(Value::as_str) {
+                    let cnt = pair.get(1).and_then(Value::as_i64).unwrap_or(1).clamp(1, 32);
+                    for _ in 0..cnt {
+                        dyn_grows.push(Value::String(st.to_owned()));
+                    }
+                }
             } else if let Some(st) = g.get("id").and_then(Value::as_str) {
-                dyn_grows.push(Value::String(st.to_owned()));
+                let cnt = g.get("count").and_then(Value::as_i64).unwrap_or(1).clamp(1, 32);
+                for _ in 0..cnt {
+                    dyn_grows.push(Value::String(st.to_owned()));
+                }
+            } else if g.is_object() {
+                dyn_grows.push(g.clone());
             }
         }
     }
@@ -394,6 +624,11 @@ fn build_board_spec(
             } else {
                 raw_val.round() as i32
             };
+            let mid_turn_new = tracked.cur_turn == turn
+                && (!tracked.turn_start_status_names.contains(name)
+                    || (name == "review" && !tracked.turn_start_review_positive && val > 0));
+            let granted_turn = if mid_turn_new { turn } else { turn - 1 };
+            let turn_start_grant = !mid_turn_new;
             if spec.kind == "parameterBuff" && turns > 0 {
                 if let Some(p_i) = param_buff_idx {
                     if let Some(cur_t) = raw_statuses[p_i].get("turns").and_then(Value::as_i64) {
@@ -406,8 +641,8 @@ fn build_board_spec(
                         "kind": "parameterBuff",
                         "value": val.max(1),
                         "turns": turns,
-                        "grantedTurn": turn - 1,
-                        "turnStartGrant": true,
+                        "grantedTurn": granted_turn,
+                        "turnStartGrant": turn_start_grant,
                     }));
                 }
             } else {
@@ -416,13 +651,14 @@ fn build_board_spec(
                     "kind": spec.kind,
                     "value": if spec.duration_kind { if val == 0 { 1 } else { val } } else { val },
                     "turns": turns,
-                    "grantedTurn": turn - 1,
-                    "turnStartGrant": true,
+                    "grantedTurn": granted_turn,
+                    "turnStartGrant": turn_start_grant,
                 }));
             }
         }
     }
 
+    let item_ench_ids = loadout_item_enchant_ids(idx, loadout);
     let mut active_enchants = Vec::new();
     if let Some(el) = obs.get("ench").and_then(Value::as_array) {
         for row in el {
@@ -436,7 +672,8 @@ fn build_board_spec(
                 .filter(|&t| (0..=999).contains(&t))
                 .map(|t| t as i32)
                 .unwrap_or(0);
-            let from_item = eid.contains("pitem")
+            let from_item = item_ench_ids.contains(eid)
+                || eid.contains("pitem")
                 || eid.contains("p_item")
                 || eid.contains("hif_memory");
             active_enchants.push(serde_json::json!({
@@ -501,10 +738,17 @@ fn build_board_spec(
         "skipInitialTurnStart": true,
         "statusEffects": [],
         "stance": { "type": stance_type, "step": stance_step },
-        "stanceChangeCount": tracked.stance_change_count,
+        "stanceChangeCount": {
+            "concentration": tracked.stance_counts[0],
+            "preservation": tracked.stance_counts[1],
+            "fullPower": tracked.stance_counts[2],
+            "overPreservation": tracked.stance_counts[3],
+            "total": tracked.stance_change_count,
+        },
         "strict": false,
         "block": nm.get("block").and_then(Value::as_i64).unwrap_or(0) as i32,
         "judgeParameter": nm.get("score").and_then(Value::as_i64).unwrap_or(0) as i32,
+        "turnScore": tracked.turn_score(),
         "playCount": plays,
         "basePlaysSpent": if plays > 0 && playable == 0 { 1 } else { 0 },
         "totalConsumeStamina": tracked.total_consume_stamina,
@@ -540,41 +784,66 @@ fn build_board_spec(
     (board, legal_int, int_to_obs)
 }
 
-fn decide_select(idx: &BenchMasterIndex, obs: &Value, legal: &[Value]) -> Value {
+fn select_heuristic_score(idx: &BenchMasterIndex, obs: &Value, a: &Value) -> f64 {
     let pool = obs
         .pointer("/select/cards")
         .and_then(Value::as_array)
         .or_else(|| obs.get("hand").and_then(Value::as_array));
+    let destructive = obs
+        .get("select")
+        .map(|sel| {
+            let txt = sel.to_string().to_ascii_lowercase();
+            txt.contains("grave")
+                || txt.contains("lost")
+                || txt.contains("discard")
+                || txt.contains("delete")
+                || txt.contains("decklast")
+        })
+        .unwrap_or(false);
+    let picks = a.get(1).and_then(Value::as_array);
+    let mut sc = picks.map_or(0.0, |p| {
+        if destructive {
+            -(p.len() as f64) * 0.2
+        } else {
+            (p.len() as f64) * 0.2
+        }
+    });
+    if let (Some(picks), Some(pool)) = (picks, pool) {
+        for pi in picks {
+            let Some(card) = pi.as_u64().and_then(|i| pool.get(i as usize)) else {
+                continue;
+            };
+            let cid = card.get("id").and_then(Value::as_str).unwrap_or("");
+            let up = card.get("u").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let cust = card.get("c").and_then(Value::as_array).map_or(0, Vec::len);
+            let row = idx.master.card(cid, up);
+            let rarity = s(&row["rarity"]);
+            let r_pts = if rarity.contains("Ssr") || rarity.contains("Legend") {
+                4.0
+            } else if rarity.contains("Sr") {
+                2.5
+            } else if rarity.contains("R") {
+                1.5
+            } else {
+                0.5
+            };
+            let is_trouble = s(&row["category"]).contains("Trouble");
+            let card_val = if is_trouble {
+                -5.0
+            } else {
+                r_pts + up as f64 * 1.2 + cust as f64 * 0.8
+            };
+            sc += if destructive { -card_val } else { card_val };
+        }
+    }
+    sc
+}
+
+fn decide_select_heuristic(idx: &BenchMasterIndex, obs: &Value, legal: &[Value]) -> Value {
     let mut best = legal[0].clone();
     let mut best_score = f64::NEG_INFINITY;
     for a in legal {
-        let picks = a.get(1).and_then(Value::as_array);
-        let mut sc = picks.map_or(0.0, |p| p.len() as f64 * 0.2);
-        if let (Some(picks), Some(pool)) = (picks, pool) {
-            for pi in picks {
-                let Some(card) = pi.as_u64().and_then(|i| pool.get(i as usize)) else { continue; };
-                let cid = card.get("id").and_then(Value::as_str).unwrap_or("");
-                let up = card.get("u").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let cust = card.get("c").and_then(Value::as_array).map_or(0, Vec::len);
-                let row = idx.master.card(cid, up);
-                let rarity = s(&row["rarity"]);
-                let r_pts = if rarity.contains("Ssr") || rarity.contains("Legend") {
-                    4.0
-                } else if rarity.contains("Sr") {
-                    2.5
-                } else if rarity.contains("R") {
-                    1.5
-                } else {
-                    0.5
-                };
-                let is_trouble = s(&row["category"]).contains("Trouble");
-                sc += if is_trouble {
-                    -5.0
-                } else {
-                    r_pts + up as f64 * 1.2 + cust as f64 * 0.8
-                };
-            }
-        }
+        let sc = select_heuristic_score(idx, obs, a);
         if sc > best_score {
             best_score = sc;
             best = a.clone();
@@ -583,12 +852,134 @@ fn decide_select(idx: &BenchMasterIndex, obs: &Value, legal: &[Value]) -> Value 
     best
 }
 
+fn decide_select_pimc(
+    idx: &BenchMasterIndex,
+    obs: &Value,
+    loadout: &Value,
+    tracked: &ObsTracker,
+    legal: &[Value],
+    world_rng: &mut u32,
+    cfg: &PimcConfig,
+    t0: Instant,
+) -> Decision {
+    // Prefer already-hydrated shadow_pre_action; fall back to hydrating last_normal_obs.
+    let parent_pair: Option<(Engine, i32)> =
+        if let (Some(pre), Some(code)) = (&tracked.shadow_pre_action, tracked.shadow_action_code) {
+            Some((pre.clone(), code))
+        } else if let (Some(parent_obs), Some(parent_act)) =
+            (&tracked.last_normal_obs, &tracked.last_normal_action)
+        {
+            let parent_tracker = tracked.last_normal_snapshot.as_deref().unwrap_or(tracked);
+            hydrate_with_shadow(idx, parent_obs, loadout, parent_tracker)
+                .ok()
+                .and_then(|(eng, _leg, int_to_obs)| {
+                    int_to_obs
+                        .iter()
+                        .find_map(|(&code, act)| (act == parent_act).then_some(code))
+                        .map(|code| (eng, code))
+                })
+        } else {
+            None
+        };
+
+    if let Some((parent_engine, action_code)) = parent_pair {
+        // Cap evaluated select options to 12 to keep rollouts deep per option.
+        let mut ordered: Vec<(usize, f64)> = legal
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (i, select_heuristic_score(idx, obs, a)))
+            .collect();
+        ordered.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut pick_indices: Vec<usize> = Vec::new();
+        if ordered.len() <= 12 {
+            pick_indices.extend(ordered.iter().map(|x| x.0));
+        } else {
+            pick_indices.extend(ordered.iter().take(9).map(|x| x.0));
+            for &(idx_low, _) in ordered.iter().rev().take(3) {
+                if !pick_indices.contains(&idx_low) {
+                    pick_indices.push(idx_low);
+                }
+            }
+        }
+
+        let mut cand_legal_idx = Vec::new();
+        let mut cand_boards = Vec::new();
+        for li in pick_indices {
+            let picks: Vec<usize> = legal[li]
+                .get(1)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64().map(|x| x as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut choices = tracked.pending_selects.clone();
+            choices.push(picks);
+            let mut trial = parent_engine.clone();
+            if trial.step_with_selects(action_code, choices).is_ok() {
+                cand_legal_idx.push(li);
+                cand_boards.push(trial);
+            }
+        }
+
+        if cand_boards.len() >= 2 {
+            let deck_len = cand_boards[0].pools.deck.len();
+            let grave_len = cand_boards[0].pools.grave.len();
+            let w_count = if deck_len <= 1 && grave_len == 0 {
+                1
+            } else {
+                cfg.worlds.clamp(1, 16)
+            };
+            let mut world_seeds = Vec::with_capacity(w_count);
+            for _ in 0..w_count {
+                let mut s = *world_rng;
+                if s == 0 {
+                    s = 0x574f_524c;
+                }
+                let _ = Engine::next_rand_u32(&mut s, 1);
+                *world_rng = s;
+                world_seeds.push(s);
+            }
+            let (best_ci, rollouts, _steps, geos) = engine_core::search::eval_boards_across_worlds(
+                &cand_boards,
+                &world_seeds,
+                cfg.budget_ms,
+                cfg.threads,
+                cfg.level,
+                cfg.inner_iter,
+            );
+            let chosen_li = cand_legal_idx[best_ci];
+            return Decision {
+                action: legal[chosen_li].clone(),
+                meta: serde_json::json!({
+                    "mode": "select-pimc",
+                    "candidates": cand_boards.len(),
+                    "bestGeo": geos.get(best_ci).copied().unwrap_or(0.0).round() as i64,
+                }),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                rollouts,
+                early_stop: false,
+            };
+        }
+    }
+
+    let act = decide_select_heuristic(idx, obs, legal);
+    Decision {
+        action: act,
+        meta: serde_json::json!({ "mode": "select-heuristic", "legal": legal.len() }),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        rollouts: 0,
+        early_stop: false,
+    }
+}
+
 /// Choose one legal action strictly from `obs` + `loadout` using Rust GNRPA+PIMC.
 pub fn decide_action(
     idx: &BenchMasterIndex,
     obs: &Value,
     loadout: &Value,
-    tracked: &ObsTracker,
+    tracked: &mut ObsTracker,
     world_rng: &mut u32,
     cfg: &PimcConfig,
 ) -> R<Decision> {
@@ -600,6 +991,25 @@ pub fn decide_action(
     if legal.is_empty() {
         return Err("empty obs.legal".into());
     }
+    let is_select = legal[0].get(0).and_then(Value::as_str) == Some("select");
+    if is_select {
+        if legal.len() == 1 {
+            return Ok(Decision {
+                action: legal[0].clone(),
+                meta: serde_json::json!({ "mode": "forced-select" }),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                rollouts: 0,
+                early_stop: true,
+            });
+        }
+        return Ok(decide_select_pimc(
+            idx, obs, loadout, tracked, legal, world_rng, cfg, t0,
+        ));
+    }
+
+    let (base, legal_int, int_to_obs) = hydrate_with_shadow(idx, obs, loadout, tracked)?;
+    tracked.sync_shadow(&base);
+
     if legal.len() == 1 {
         return Ok(Decision {
             action: legal[0].clone(),
@@ -607,16 +1017,6 @@ pub fn decide_action(
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             rollouts: 0,
             early_stop: true,
-        });
-    }
-    if legal[0].get(0).and_then(Value::as_str) == Some("select") {
-        let act = decide_select(idx, obs, legal);
-        return Ok(Decision {
-            action: act,
-            meta: serde_json::json!({ "mode": "select-eval", "legal": legal.len() }),
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            rollouts: 0,
-            early_stop: false,
         });
     }
 
@@ -633,7 +1033,6 @@ pub fn decide_action(
         world_seeds.push(s);
     }
 
-    let (board_val, legal_int, int_to_obs) = build_board_spec(idx, obs, loadout, tracked);
     if legal_int.is_empty() {
         return Ok(Decision {
             action: legal[0].clone(),
@@ -644,20 +1043,17 @@ pub fn decide_action(
         });
     }
 
-    let req_val = serde_json::json!({
-        "board": board_val,
-        "worldSeeds": world_seeds,
-        "legalActions": legal_int,
-        "budgetMs": cfg.budget_ms,
-        "threads": cfg.threads,
-        "mode": cfg.mode,
-        "level": cfg.level,
-        "innerIter": cfg.inner_iter,
-    });
-    let req_bytes = serde_json::to_vec(&req_val).map_err(|e| format!("encode pimc req: {e}"))?;
-    let req_cell: Cell =
-        serde_json::from_slice(&req_bytes).map_err(|e| format!("decode pimc req: {e}"))?;
-    let res_cell = engine_core::search::pimc_search(Arc::clone(&idx.master), req_cell)?;
+    let res_cell = engine_core::search::pimc_search_on_board(
+        &base,
+        &legal_int,
+        &world_seeds,
+        cfg.budget_ms,
+        cfg.threads,
+        &cfg.mode,
+        cfg.level,
+        cfg.inner_iter,
+        t0,
+    )?;
     let chosen_code = n(&res_cell["action"]);
     let action = int_to_obs
         .get(&chosen_code)
@@ -673,4 +1069,278 @@ pub fn decide_action(
         rollouts,
         early_stop,
     })
+}
+
+#[cfg(test)]
+mod fidelity_diag {
+    use super::*;
+    use crate::judge::LocalJudge;
+    use crate::problem::{load_cases, load_problems};
+    use std::path::Path;
+
+    fn status_summary(e: &Engine) -> Vec<String> {
+        let snap = e.snapshot(false);
+        let mut out: Vec<String> = engine_core::arr(&snap["statuses"])
+            .iter()
+            .map(|st| {
+                format!(
+                    "{}:v={},t={},g={},ts={}",
+                    s(&st["kind"]),
+                    n(&st["value"]),
+                    n(&st["turns"]),
+                    n(&st["grantedTurn"]),
+                    engine_core::b(&st["turnStartGrant"]) as u8
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn ench_summary(e: &Engine) -> Vec<String> {
+        let mut out: Vec<String> = e
+            .enchantments
+            .iter()
+            .filter(|en| !en.enchant_id().is_empty())
+            .map(|en| {
+                format!(
+                    "{}:u={:?},exp={:?}",
+                    en.enchant_id(),
+                    en.remaining_uses(),
+                    en.expires_turn()
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_worst_problems() {
+        let master = Arc::new(
+            engine_core::Master::open(Path::new(r"E:\code\gakumas-engine\data\master.gkmp"))
+                .expect("load master.gkmp"),
+        );
+        let idx = BenchMasterIndex::build(master);
+        let probs_vec = load_problems(Path::new(r"E:\code\gakumas-engine\data\bench\hif-problems.json"))
+            .expect("load problems");
+        let probs: HashMap<String, _> = probs_vec.into_iter().map(|p| (p.id.clone(), p)).collect();
+        let cases = load_cases(Path::new(r"E:\code\gakumas-engine\data\bench\core.json")).expect("load cases");
+
+        let target_ids = [
+            "AS-A7TVEQAN",
+            "AS-93WKA9BK",
+            "AS-WDKWQYW5",
+            "AS-DE36RWPS",
+            "AS-4G377XCN",
+            "AS-P8ZJTXNA",
+        ];
+
+        for pid in target_ids {
+            let c = cases.iter().find(|x| x.id == pid && x.slot == 0).unwrap();
+            let p = &probs[pid];
+            let mut judge = LocalJudge::new(&idx, p, c.seed).unwrap();
+            let loadout = judge.loadout.clone();
+            let mut tracked = ObsTracker::default();
+            let mut world_rng: u32 = 0x574f_524c;
+            let cfg = PimcConfig {
+                budget_ms: 150,
+                worlds: 16,
+                threads: 16,
+                ..PimcConfig::default()
+            };
+
+            println!("\n==================== {pid}#0 ({} {}) ====================", p.plan, p.stage);
+            let mut step = 0usize;
+            let mut mismatch_steps = 0usize;
+            let mut score_1step_diffs = 0usize;
+            let mut max_1step_diff = 0i32;
+
+            // Also test: 1-step diff AND true-engine shuffled-deck PIMC vs reconstructed PIMC!
+            let mut judge_true_pimc = LocalJudge::new(&idx, p, c.seed).unwrap();
+
+            while !judge.is_finished() && step < 120 {
+                let obs = judge.public_obs();
+                tracked.observe(&obs);
+
+                let (mut recon, _legal_int, _map) =
+                    hydrate_with_shadow(&idx, &obs, &loadout, &tracked).unwrap();
+
+                let real = judge.engine_ref();
+                let mut diffs = Vec::new();
+
+                // Compare scalars
+                if real.turn != recon.turn { diffs.push(format!("turn: real={} recon={}", real.turn, recon.turn)); }
+                if real.limit_turn != recon.limit_turn { diffs.push(format!("limit_turn: real={} recon={}", real.limit_turn, recon.limit_turn)); }
+                if real.limit_border != recon.limit_border { diffs.push(format!("limit_border: real={} recon={}", real.limit_border, recon.limit_border)); }
+                if real.playable_this_turn() != recon.playable_this_turn() {
+                    diffs.push(format!("playable: real={} recon={}", real.playable_this_turn(), recon.playable_this_turn()));
+                }
+                if real.base_plays_spent != recon.base_plays_spent {
+                    diffs.push(format!("base_plays_spent: real={} recon={}", real.base_plays_spent, recon.base_plays_spent));
+                }
+                if real.turn_score != recon.turn_score {
+                    diffs.push(format!("turn_score: real={} recon={}", real.turn_score, recon.turn_score));
+                }
+                if real.full_power_point_sum != recon.full_power_point_sum {
+                    diffs.push(format!("fpp_sum: real={} recon={}", real.full_power_point_sum, recon.full_power_point_sum));
+                }
+                if real.total_consume_stamina != recon.total_consume_stamina {
+                    diffs.push(format!("consume_stam: real={} recon={}", real.total_consume_stamina, recon.total_consume_stamina));
+                }
+                if real.stance_change_count.get("total") != recon.stance_change_count.get("total") {
+                    diffs.push(format!("stance_cnt: real={} recon={}", real.stance_change_count.get("total"), recon.stance_change_count.get("total")));
+                }
+                if !real.scheduled.is_empty() {
+                    diffs.push(format!("scheduled: real={} recon={}", real.scheduled.len(), recon.scheduled.len()));
+                }
+
+                let rs = status_summary(real);
+                let cs = status_summary(&recon);
+                if rs != cs {
+                    let missing: Vec<_> = rs.iter().filter(|x| !cs.contains(x)).cloned().collect();
+                    let extra: Vec<_> = cs.iter().filter(|x| !rs.contains(x)).cloned().collect();
+                    if !missing.is_empty() || !extra.is_empty() {
+                        diffs.push(format!("statuses miss={missing:?} extra={extra:?}"));
+                    }
+                }
+
+                let re = ench_summary(real);
+                let ce = ench_summary(&recon);
+                if re != ce {
+                    let mut rc: HashMap<&str, usize> = HashMap::new();
+                    let mut cc: HashMap<&str, usize> = HashMap::new();
+                    for x in &re { *rc.entry(x.as_str()).or_default() += 1; }
+                    for x in &ce { *cc.entry(x.as_str()).or_default() += 1; }
+                    let mut ediff = Vec::new();
+                    for (k, &v) in &rc {
+                        let cv = cc.get(k).copied().unwrap_or(0);
+                        if cv != v { ediff.push(format!("-{k}(real={v},rec={cv})")); }
+                    }
+                    for (k, &v) in &cc {
+                        if !rc.contains_key(k) { ediff.push(format!("+{k}(rec={v})")); }
+                    }
+                    diffs.push(format!("ench: {}", ediff.join(", ")));
+                }
+
+                if !diffs.is_empty() {
+                    mismatch_steps += 1;
+                    if mismatch_steps <= 6 {
+                        println!("  [step {step} T{}] {}", real.turn, diffs.join(" | "));
+                    }
+                }
+
+                let dec = decide_action(&idx, &obs, &loadout, &mut tracked, &mut world_rng, &cfg).unwrap();
+
+                // 1-step score prediction check on non-select actions
+                if dec.action[0].as_str() != Some("select") {
+                    let action_code = match dec.action[0].as_str() {
+                        Some("end") => -1,
+                        Some("play") => dec.action[1].as_i64().unwrap() as i32,
+                        Some("drink") => {
+                            let slot = dec.action[1].as_u64().unwrap() as usize;
+                            let obs_drinks: Vec<&str> = obs["drinks"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+                            let did = obs_drinks[slot];
+                            let di = recon.drinks.iter().position(|d| d.id() == did).unwrap_or(0);
+                            -2 - di as i32
+                        }
+                        _ => -1,
+                    };
+                    // Align RNG and deck order on recon to isolate state fidelity from RNG!
+                    recon.rng = real.rng;
+                    let mut r_trial = real.clone();
+                    let mut c_trial = recon.clone();
+                    let r_ok = r_trial.step_with_selects(action_code, Vec::new()).is_ok();
+                    let c_ok = c_trial.step_with_selects(action_code, Vec::new()).is_ok();
+                    if r_ok && c_ok {
+                        let dsc = (r_trial.score_of() - c_trial.score_of()).abs();
+                        if dsc > 0 {
+                            score_1step_diffs += 1;
+                            if dsc > max_1step_diff { max_1step_diff = dsc; }
+                            if score_1step_diffs <= 3 {
+                                let card_info = if action_code >= 0 {
+                                    let rc = real.pools.hand.get(action_code as usize).map(|&c| real.card(c).to_cell());
+                                    let cc = recon.pools.hand.get(action_code as usize).map(|&c| recon.card(c).to_cell());
+                                    format!(" | real_card={rc:?} recon_card={cc:?}")
+                                } else {
+                                    String::new()
+                                };
+                                println!(
+                                    "  [1-step DIFF @ step {step} T{} act={}] real_sc={} recon_sc={} (diff={}) | real_blk={} rec_blk={} | real_stam={} rec_stam={} | real_played={}{card_info}",
+                                    real.turn, dec.action, r_trial.score_of(), c_trial.score_of(),
+                                    r_trial.score_of() - c_trial.score_of(),
+                                    r_trial.block, c_trial.block,
+                                    r_trial.stamina, c_trial.stamina,
+                                    real.played.len(),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                tracked.record_action(&obs, &dec.action);
+                judge.step(&dec.action).unwrap();
+                step += 1;
+            }
+
+            // Now run True-State PIMC (same 150ms, 16 worlds, ONLY deck reshuffled + rng randomized, ZERO obs loss!)
+            let mut rng2: u32 = 0x574f_524c;
+            let mut steps2 = 0usize;
+            while !judge_true_pimc.is_finished() && steps2 < 120 {
+                let obs = judge_true_pimc.public_obs();
+                let legal = obs["legal"].as_array().unwrap();
+                let act = if legal.len() == 1 {
+                    legal[0].clone()
+                } else if legal[0][0].as_str() == Some("select") {
+                    decide_select_heuristic(&idx, &obs, legal)
+                } else {
+                    // Use judge_true_pimc's exact engine directly, only reshuffling deck in worlds!
+                    let base = judge_true_pimc.engine_ref();
+                    let mut world_seeds = Vec::with_capacity(16);
+                    for _ in 0..16 {
+                        let _ = Engine::next_rand_u32(&mut rng2, 1);
+                        world_seeds.push(rng2);
+                    }
+                    let mut leg_codes = Vec::new();
+                    let mut code_to_act: HashMap<i32, Value> = HashMap::new();
+                    for a in legal {
+                        let op = a[0].as_str().unwrap();
+                        let code = match op {
+                            "end" => -1,
+                            "play" => a[1].as_i64().unwrap() as i32,
+                            "drink" => {
+                                let obs_slot = a[1].as_u64().unwrap() as usize;
+                                let mut cur = 0usize;
+                                let mut di_found = 0usize;
+                                for (di, d) in base.drinks.iter().enumerate() {
+                                    let u = d.uses.max(0) as usize;
+                                    if obs_slot < cur + u { di_found = di; break; }
+                                    cur += u;
+                                }
+                                -2 - di_found as i32
+                            }
+                            _ => continue,
+                        };
+                        if !code_to_act.contains_key(&code) {
+                            leg_codes.push(code);
+                            code_to_act.insert(code, a.clone());
+                        }
+                    }
+                    let chosen = engine_core::search::pimc_search_board(
+                        base, &leg_codes, &world_seeds, 150, 16, "hybrid", 2, 20,
+                    );
+                    code_to_act.get(&chosen).cloned().unwrap_or_else(|| legal[0].clone())
+                };
+                judge_true_pimc.step(&act).unwrap();
+                steps2 += 1;
+            }
+
+            println!(
+                "SUMMARY {pid}#0: recon_pimc={} | true_state_pimc={} | mismatch_steps={mismatch_steps}/{step} | 1step_score_diffs={score_1step_diffs} (max_diff={max_1step_diff})",
+                judge.score(),
+                judge_true_pimc.score()
+            );
+        }
+    }
 }

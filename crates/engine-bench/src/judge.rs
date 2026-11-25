@@ -81,6 +81,20 @@ fn engine_status_to_uobs(kind: &str) -> Option<(&'static str, bool)> {
         "parameterBuffAddFix" => Some(("parameter_buff_gain_fix", false)),
         "enthusiasticMultiple" => Some(("enthusiastic_gain_permil", true)),
         "fullPowerPointAdditive" => Some(("full_power_point_gain_permil", true)),
+        "effectPlayCountBuff" => Some(("effect_play_count_buff", false)),
+        "uplifting" => Some(("uplifting", false)),
+        "reviewAddFix" => Some(("review_gain_fix", false)),
+        "buffConsumptionDown" => Some(("buff_consumption_down", false)),
+        "staminaConsumptionAddDown" => Some(("stamina_consumption_add_down", false)),
+        "staminaConsumptionDownAdd" => Some(("stamina_consumption_down_add", false)),
+        "staminaReduceChange" => Some(("stamina_reduce_change", false)),
+        "blockAddDownRestriction" => Some(("block_add_down_restriction", false)),
+        "stanceLockConcentration" => Some(("stance_lock_concentration", false)),
+        "stanceLockFullPower" => Some(("stance_lock_full_power", false)),
+        "stanceLockPreservation" => Some(("stance_lock_preservation", false)),
+        "metamorphoseBefore" => Some(("metamorphose_before", false)),
+        "metamorphoseAfter" => Some(("metamorphose_after", false)),
+        "itemFireLimitAdd" => Some(("item_fire_limit_add", false)),
         _ => None,
     }
 }
@@ -177,6 +191,11 @@ impl LocalJudge {
 
     pub fn score(&self) -> i32 {
         self.engine.score_of()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn engine_ref(&self) -> &Engine {
+        &self.engine
     }
 
     /// Build a strictly public UIObs v1 observation (no seed, no RNG, sorted deck order!).
