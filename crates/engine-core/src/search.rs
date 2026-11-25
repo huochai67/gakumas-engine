@@ -1,0 +1,1130 @@
+//! Lightweight in-process multi-threaded GNRPA + PIMC search (both open-info and blind-play).
+//! Supports live Select sampling inside rollouts (strictly recorded for independent replay)
+//! and cap-aware secondary ranking (save drinks -> keep stamina -> fewer turns).
+use crate::model::next_rand;
+use crate::*;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x100000001b3) ^ (b as u64);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+type PolicyMap = HashMap<u64, f32, BuildHasherDefault<IdentityHasher>>;
+
+#[inline]
+fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[inline]
+fn move_code(e: &Engine, action: i32) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    let turn = (e.turn.clamp(0, 63) as u64) << 56;
+    let stance = (e.stance.ty.clamp(0, 7) as u64) << 52;
+    let tag = if action == -1 {
+        let played = (e.play_count.clamp(0, 7) as u64) << 48;
+        fnv1a(FNV_OFFSET ^ 0x1111_2222_3333_4444, b"__END__") ^ played
+    } else if action >= 0 {
+        let idx = action as usize;
+        if let Some(&cid) = e.pools.hand.get(idx) {
+            let card = e.card(cid);
+            let h = fnv1a(FNV_OFFSET, card.id().as_bytes());
+            h ^ ((card.upgrade_count() as u64) << 44)
+        } else {
+            FNV_OFFSET ^ (action as u64)
+        }
+    } else {
+        let slot = (-2_i64 - action as i64) as usize;
+        let id = e.drinks.get(slot).map(Drink::id).unwrap_or("");
+        fnv1a(FNV_OFFSET ^ 0x9999_aaaa_bbbb_cccc, id.as_bytes())
+    };
+    (tag & 0x000f_ffff_ffff_ffff) | turn | stance
+}
+
+#[inline]
+fn select_effect_tag(effect: &Cell) -> u64 {
+    let et = tail(s(&effect["effectType"]));
+    let mp = tail(s(&effect["movePositionType"]));
+    let h = fnv1a(0x51e7_0001_cafe_babe, et.as_bytes());
+    fnv1a(h ^ 0x2468_ace0, mp.as_bytes())
+}
+
+#[inline]
+fn select_candidate_code(e: &Engine, effect_tag: u64, cid: C) -> u64 {
+    let turn = (e.turn.clamp(0, 63) as u64) << 56;
+    let card = e.card(cid);
+    let h = fnv1a(effect_tag, card.id().as_bytes())
+        ^ ((card.upgrade_count() as u64) << 44)
+        ^ ((card.customize_count() as u64) << 40);
+    // Bit 55 marks Select codes distinct from play/drink/end codes.
+    (h & 0x007f_ffff_ffff_ffff) | (1u64 << 55) | turn
+}
+
+#[inline]
+fn select_stop_code(e: &Engine, effect_tag: u64, picked_so_far: usize) -> u64 {
+    let turn = (e.turn.clamp(0, 63) as u64) << 56;
+    let h = effect_tag ^ 0x5709_5709_0000_0000 ^ (picked_so_far as u64);
+    (h & 0x007f_ffff_ffff_ffff) | (1u64 << 55) | turn
+}
+
+#[inline]
+fn move_bias(action: i32, has_playable_card: bool, turn: i32, limit_turn: i32) -> f32 {
+    if action == -1 {
+        if has_playable_card {
+            -2.8
+        } else {
+            0.0
+        }
+    } else if action <= -2 {
+        if turn + 2 < limit_turn {
+            -0.6
+        } else {
+            0.1
+        }
+    } else {
+        0.0
+    }
+}
+
+fn legal_actions_into(e: &mut Engine, out: &mut Vec<i32>) -> bool {
+    out.clear();
+    let mut has_card = false;
+    let hand_len = e.pools.hand.len();
+    for i in 0..hand_len {
+        if e.can_play_card(i).unwrap_or(false) {
+            out.push(i as i32);
+            has_card = true;
+        }
+    }
+    for (di, d) in e.drinks.iter().enumerate() {
+        if d.uses > 0 {
+            out.push(-2 - di as i32);
+        }
+    }
+    out.push(-1);
+    has_card
+}
+
+/// Lexicographic line quality: primary is score; on ties (especially score-capped
+/// exams with limitBorder > 0), prefer saving drinks, keeping stamina, and fewer turns.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct LineRank {
+    score: i32,
+    drinks_remaining: i32,
+    stamina: i32,
+    neg_turn: i32,
+}
+
+impl LineRank {
+    const MIN: Self = Self {
+        score: i32::MIN,
+        drinks_remaining: i32::MIN,
+        stamina: i32::MIN,
+        neg_turn: i32::MIN,
+    };
+
+    #[inline]
+    fn of(e: &Engine) -> Self {
+        let score = e.score_of();
+        let drinks_remaining: i32 = e.drinks.iter().map(|d| d.uses.max(0)).sum();
+        // When limitBorder > 0 and cap is reached (or on any exact score tie),
+        // fewer drinks spent -> higher remaining stamina -> fewer turns wins.
+        Self {
+            score,
+            drinks_remaining,
+            stamina: e.stamina,
+            neg_turn: -e.turn,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SeqStep {
+    chosen_idx: u16,
+    codes: Vec<u64>,
+    biases: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct RecordedCommand {
+    action: i32,
+    selects: Vec<Vec<usize>>,
+}
+
+#[derive(Clone)]
+struct BestLine {
+    rank: LineRank,
+    first_action: i32,
+    commands: Vec<RecordedCommand>,
+    seq: Vec<SeqStep>,
+}
+
+impl BestLine {
+    fn empty(default_action: i32) -> Self {
+        Self {
+            rank: LineRank::MIN,
+            first_action: default_action,
+            commands: Vec::new(),
+            seq: Vec::new(),
+        }
+    }
+}
+
+struct SearchStats {
+    rollouts: u64,
+    steps: u64,
+}
+
+#[inline]
+fn sample_u32(rng: &mut u32) -> u32 {
+    let mut x = *rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    if x == 0 {
+        x = 0x9e37_79b9;
+    }
+    *rng = x;
+    x
+}
+
+#[inline]
+fn sample_f32(rng: &mut u32) -> f32 {
+    (sample_u32(rng) >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+struct LiveSelectCtx {
+    policy_ptr: *const PolicyMap,
+    prng: u32,
+    seq: Vec<SeqStep>,
+    recorded: Vec<Vec<usize>>,
+}
+
+thread_local! {
+    static LIVE_SELECT: RefCell<Option<LiveSelectCtx>> = const { RefCell::new(None) };
+}
+
+struct LiveSelectGuard;
+impl Drop for LiveSelectGuard {
+    fn drop(&mut self) {
+        LIVE_SELECT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// Called from Engine::select_indexes when select_live == true inside GNRPA playout.
+/// Samples a legal subset within min..=max using the active NRPA policy and records
+/// both the exact chosen indexes (for strict replay) and policy steps (for NRPA adapt).
+pub(crate) fn sample_select_live(
+    e: &Engine,
+    candidates: &[C],
+    min: i32,
+    max: i32,
+    effect: &Cell,
+) -> Vec<usize> {
+    let k = candidates.len();
+    let max_u = (max.max(0) as usize).min(k);
+    let min_u = (min.max(0) as usize).min(max_u);
+
+    LIVE_SELECT.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(ctx) = borrow.as_mut() else {
+            return (0..min_u).collect();
+        };
+
+        if max_u == 0 {
+            ctx.recorded.push(Vec::new());
+            return Vec::new();
+        }
+        if min_u == k {
+            let all: Vec<usize> = (0..k).collect();
+            ctx.recorded.push(all.clone());
+            return all;
+        }
+
+        // SAFETY: policy_ptr points to the immutable `&PolicyMap` alive on the calling
+        // playout stack frame for the exact synchronous duration of `playout`.
+        let policy = unsafe { &*ctx.policy_ptr };
+        let etag = select_effect_tag(effect);
+        let move_pos = s(&effect["movePositionType"]);
+        let destructive = move_pos.ends_with("Grave")
+            || move_pos.ends_with("Lost")
+            || move_pos.ends_with("DeckLast");
+
+        // O(1) card quality prior (zero table/string allocation): keeps initial rollouts
+        // smart without slowing down Select-heavy exams, while NRPA adapt learns exact combos.
+        let mut prior_bias = [0.0f32; 32];
+        if k > 1 {
+            let limit_k = k.min(32);
+            for (i, &cid) in candidates.iter().take(limit_k).enumerate() {
+                let card = e.card(cid);
+                let id = card.id();
+                let is_trouble = id.contains("-acc-") || id.contains("-trb-");
+                let quality = if is_trouble {
+                    -1.0
+                } else {
+                    (card.upgrade_count().min(3) as f32) * 0.25
+                        + (card.customize_count().min(3) as f32) * 0.2
+                };
+                prior_bias[i] = if destructive { -quality } else { quality };
+            }
+        }
+
+        let mut used = [false; 64];
+        let mut picked = Vec::with_capacity(max_u);
+        let mut codes = Vec::with_capacity(k + 1);
+        let mut biases = Vec::with_capacity(k + 1);
+        let mut weights = Vec::with_capacity(k + 1);
+        let mut opt_idx = Vec::with_capacity(k + 1);
+
+        for pick_no in 0..max_u {
+            codes.clear();
+            biases.clear();
+            weights.clear();
+            opt_idx.clear();
+            let mut max_w = f32::NEG_INFINITY;
+
+            for (i, &cid) in candidates.iter().enumerate() {
+                if i < 64 && used[i] {
+                    continue;
+                }
+                let code = select_candidate_code(e, etag, cid);
+                let bias = if i < 32 { prior_bias[i] } else { 0.0 };
+                let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
+                if w > max_w {
+                    max_w = w;
+                }
+                codes.push(code);
+                biases.push(bias);
+                weights.push(w);
+                opt_idx.push(Some(i));
+            }
+            if pick_no >= min_u {
+                let code = select_stop_code(e, etag, pick_no);
+                let bias = if destructive { 0.2 } else { -0.35 };
+                let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
+                if w > max_w {
+                    max_w = w;
+                }
+                codes.push(code);
+                biases.push(bias);
+                weights.push(w);
+                opt_idx.push(None);
+            }
+            if opt_idx.is_empty() {
+                break;
+            }
+            let chosen_opt = if opt_idx.len() == 1 {
+                0
+            } else {
+                let mut total = 0.0f32;
+                for w in &mut weights {
+                    let p = (*w - max_w).clamp(-20.0, 0.0).exp();
+                    *w = p;
+                    total += p;
+                }
+                let mut r = sample_f32(&mut ctx.prng) * total;
+                let mut sel = opt_idx.len() - 1;
+                for (i, &p) in weights.iter().enumerate() {
+                    r -= p;
+                    if r <= 0.0 {
+                        sel = i;
+                        break;
+                    }
+                }
+                ctx.seq.push(SeqStep {
+                    chosen_idx: sel as u16,
+                    codes: codes.clone(),
+                    biases: biases.clone(),
+                });
+                sel
+            };
+
+            match opt_idx[chosen_opt] {
+                Some(idx) => {
+                    if idx < 64 {
+                        used[idx] = true;
+                    }
+                    picked.push(idx);
+                }
+                None => break,
+            }
+        }
+        picked.sort_unstable();
+        ctx.recorded.push(picked.clone());
+        picked
+    })
+}
+
+fn playout(
+    root: &Engine,
+    policy: &PolicyMap,
+    prng: &mut u32,
+    root_filter: Option<&[i32]>,
+    stats: &mut SearchStats,
+) -> BestLine {
+    let mut b = root.clone();
+    b.select_live = true;
+    b.select_fired = false;
+    let mut actions = Vec::with_capacity(12);
+    let mut weights = Vec::with_capacity(12);
+    let mut seq = Vec::with_capacity(40);
+    let mut commands = Vec::with_capacity(32);
+    let mut first_action = -1;
+    let mut depth = 0usize;
+
+    // Install thread-local Select sampler ONCE per playout; only touch TLS on steps where select_fired == true.
+    let init_seed = sample_u32(prng);
+    LIVE_SELECT.with(|slot| {
+        *slot.borrow_mut() = Some(LiveSelectCtx {
+            policy_ptr: policy as *const PolicyMap,
+            prng: init_seed,
+            seq: Vec::new(),
+            recorded: Vec::new(),
+        });
+    });
+    let _guard = LiveSelectGuard;
+
+    while !b.is_finished() && depth < 120 {
+        let has_card = if depth == 0 {
+            if let Some(allowed) = root_filter {
+                actions.clear();
+                actions.extend_from_slice(allowed);
+                allowed.iter().any(|&a| a >= 0)
+            } else {
+                legal_actions_into(&mut b, &mut actions)
+            }
+        } else {
+            legal_actions_into(&mut b, &mut actions)
+        };
+        if actions.is_empty() {
+            break;
+        }
+        let mut codes = Vec::with_capacity(actions.len());
+        let mut biases = Vec::with_capacity(actions.len());
+        weights.clear();
+        let mut max_w = f32::NEG_INFINITY;
+        for &a in &actions {
+            let code = move_code(&b, a);
+            let bias = move_bias(a, has_card, b.turn, b.limit_turn);
+            let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
+            if w > max_w {
+                max_w = w;
+            }
+            codes.push(code);
+            biases.push(bias);
+            weights.push(w);
+        }
+        let mut total = 0.0f32;
+        for w in &mut weights {
+            let p = (*w - max_w).clamp(-20.0, 0.0).exp();
+            *w = p;
+            total += p;
+        }
+        let mut pick = sample_f32(prng) * total;
+        let mut chosen = actions.len() - 1;
+        for (i, &p) in weights.iter().enumerate() {
+            pick -= p;
+            if pick <= 0.0 {
+                chosen = i;
+                break;
+            }
+        }
+        let act = actions[chosen];
+        if depth == 0 {
+            first_action = act;
+        }
+        let seq_before = seq.len();
+        if actions.len() > 1 {
+            seq.push(SeqStep {
+                chosen_idx: chosen as u16,
+                codes,
+                biases,
+            });
+        }
+        match b.step(act) {
+            Ok(()) => {
+                let selects = if b.select_fired {
+                    b.select_fired = false;
+                    LIVE_SELECT.with(|slot| {
+                        let mut borrow = slot.borrow_mut();
+                        let ctx = borrow.as_mut().unwrap();
+                        if !ctx.seq.is_empty() {
+                            seq.append(&mut ctx.seq);
+                        }
+                        std::mem::take(&mut ctx.recorded)
+                    })
+                } else {
+                    Vec::new()
+                };
+                commands.push(RecordedCommand {
+                    action: act,
+                    selects,
+                });
+            }
+            Err(_) => {
+                seq.truncate(seq_before);
+                if b.select_fired {
+                    b.select_fired = false;
+                    LIVE_SELECT.with(|slot| {
+                        if let Some(ctx) = slot.borrow_mut().as_mut() {
+                            ctx.recorded.clear();
+                            ctx.seq.clear();
+                        }
+                    });
+                }
+                break;
+            }
+        }
+        stats.steps += 1;
+        depth += 1;
+    }
+    b.select_live = false;
+    stats.rollouts += 1;
+    if !b.is_finished() {
+        return BestLine::empty(first_action);
+    }
+    BestLine {
+        rank: LineRank::of(&b),
+        first_action,
+        commands,
+        seq,
+    }
+}
+
+fn adapt(policy: &mut PolicyMap, seq: &[SeqStep], alpha: f32) {
+    let mut probs = Vec::with_capacity(12);
+    for step in seq {
+        if step.codes.len() <= 1 {
+            continue;
+        }
+        probs.clear();
+        let mut max_w = f32::NEG_INFINITY;
+        for i in 0..step.codes.len() {
+            let w = policy.get(&step.codes[i]).copied().unwrap_or(0.0) + step.biases[i];
+            if w > max_w {
+                max_w = w;
+            }
+            probs.push(w);
+        }
+        let mut sum = 0.0f32;
+        for w in &mut probs {
+            let e = (*w - max_w).clamp(-20.0, 0.0).exp();
+            *w = e;
+            sum += e;
+        }
+        if sum <= 0.0 {
+            continue;
+        }
+        let inv = 1.0 / sum;
+        for (i, &code) in step.codes.iter().enumerate() {
+            let p = probs[i] * inv;
+            let entry = policy.entry(code).or_insert(0.0);
+            *entry -= alpha * p;
+            if i == step.chosen_idx as usize {
+                *entry += alpha;
+            }
+            *entry = entry.clamp(-12.0, 12.0);
+        }
+    }
+}
+
+fn nrpa(
+    level: u8,
+    policy: &PolicyMap,
+    root: &Engine,
+    prng: &mut u32,
+    deadline: Instant,
+    n_iter: usize,
+    root_filter: Option<&[i32]>,
+    stats: &mut SearchStats,
+) -> BestLine {
+    if level == 0 {
+        return playout(root, policy, prng, root_filter, stats);
+    }
+    let mut local_policy = policy.clone();
+    let mut best = BestLine::empty(root_filter.and_then(|f| f.first().copied()).unwrap_or(-1));
+    let iters = n_iter.max(1);
+    for i in 0..iters {
+        if i > 0 && Instant::now() >= deadline {
+            break;
+        }
+        let cand = nrpa(
+            level - 1,
+            &local_policy,
+            root,
+            prng,
+            deadline,
+            n_iter,
+            root_filter,
+            stats,
+        );
+        if cand.rank > best.rank {
+            best = cand;
+        }
+        if !best.seq.is_empty() {
+            adapt(&mut local_policy, &best.seq, 1.0);
+        }
+    }
+    best
+}
+
+fn search_world_gnrpa(
+    world: &Engine,
+    prng_seed: u32,
+    deadline: Instant,
+    level: u8,
+    inner_iter: usize,
+    root_filter: Option<&[i32]>,
+) -> (BestLine, SearchStats) {
+    let mut prng = if prng_seed == 0 { 0x6d2b_79f5 } else { prng_seed };
+    let mut stats = SearchStats {
+        rollouts: 0,
+        steps: 0,
+    };
+    let mut policy: PolicyMap = HashMap::with_hasher(BuildHasherDefault::default());
+    let mut global_best =
+        BestLine::empty(root_filter.and_then(|f| f.first().copied()).unwrap_or(-1));
+    let mut round = 0usize;
+    loop {
+        if round > 0 && Instant::now() >= deadline {
+            break;
+        }
+        let cand = nrpa(
+            level,
+            &policy,
+            world,
+            &mut prng,
+            deadline,
+            inner_iter,
+            root_filter,
+            &mut stats,
+        );
+        if cand.rank > global_best.rank {
+            global_best = cand;
+        }
+        if !global_best.seq.is_empty() {
+            adapt(&mut policy, &global_best.seq, 0.5);
+        }
+        round += 1;
+        if round >= 64 || Instant::now() >= deadline {
+            break;
+        }
+    }
+    (global_best, stats)
+}
+
+fn sample_world(base: &Engine, world_seed: u32) -> Engine {
+    let mut w = base.clone();
+    let mut rng_state = if world_seed == 0 { 1 } else { world_seed };
+    let n = w.pools.deck.len();
+    if n > 1 {
+        for i in (1..n).rev() {
+            let j = next_rand(&mut rng_state, (i + 1) as u32) as usize;
+            w.pools.deck.swap(i, j);
+        }
+    }
+    let next_r = next_rand(&mut rng_state, u32::MAX);
+    w.rng = if next_r == 0 { 1 } else { next_r };
+    w
+}
+
+/// Hydrate a mid-exam public UIObs state into an Engine matching uobs-bridge.cjs semantics.
+pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
+    let grave = take_field(&mut spec, "grave").into_array().unwrap_or_default();
+    let hold = take_field(&mut spec, "hold").into_array().unwrap_or_default();
+    let lost = take_field(&mut spec, "lost").into_array().unwrap_or_default();
+    let raw_statuses = take_field(&mut spec, "rawStatuses").into_array().unwrap_or_default();
+    let active_enchants = take_field(&mut spec, "activeEnchants").into_array().unwrap_or_default();
+    let block = n(&take_field(&mut spec, "block"));
+    let judge_param = n(&take_field(&mut spec, "judgeParameter"));
+    let play_count = n(&take_field(&mut spec, "playCount"));
+    let base_plays_spent = n(&take_field(&mut spec, "basePlaysSpent"));
+    let fpp = n(&take_field(&mut spec, "fullPowerPoint"));
+    let fpp_sum = n(&take_field(&mut spec, "fullPowerPointSum"));
+    let want_playable_total = n(&take_field(&mut spec, "wantPlayableTotal"));
+
+    let mut e = Engine::new(master, spec)?;
+    let mut extra_cards = Vec::with_capacity(grave.len() + hold.len() + lost.len());
+    for row in grave {
+        let c = e.add_card(row);
+        e.pools.grave.push(c);
+        extra_cards.push(c);
+    }
+    for row in hold {
+        let c = e.add_card(row);
+        e.pools.hold.push(c);
+        extra_cards.push(c);
+    }
+    for row in lost {
+        let c = e.add_card(row);
+        e.pools.lost.push(c);
+        extra_cards.push(c);
+    }
+    if !extra_cards.is_empty() {
+        e.arm_card_growth(&extra_cards)?;
+    }
+
+    e.block = block;
+    e.judge_parameter = judge_param;
+    e.turn_score = judge_param;
+    e.play_count = play_count;
+    e.base_plays_spent = base_plays_spent;
+    e.full_power_point = fpp;
+    e.full_power_point_sum = fpp_sum.max(fpp);
+
+    e.statuses.clear();
+    for st in raw_statuses {
+        e.statuses.push(Status::from_cell(&st));
+    }
+    if want_playable_total > 0 {
+        let base_cap = e.playable_this_turn();
+        if want_playable_total > base_cap {
+            e.statuses.push(Status::new(
+                "playableValueAdd",
+                "playableValueAdd",
+                want_playable_total - base_cap,
+                1,
+                Some(e.turn as i64),
+            ));
+        }
+    }
+
+    let mut seen: HashSet<String> = e
+        .enchantments
+        .iter()
+        .map(|enc| enc.rule().id.to_string())
+        .collect();
+    let turn = e.turn;
+    for row in active_enchants {
+        let eid = s(&row["id"]).to_owned();
+        if eid.is_empty() || seen.contains(&eid) {
+            continue;
+        }
+        if e.master.enchant(&eid).is_null() {
+            continue;
+        }
+        seen.insert(eid.clone());
+        let from_item = b(&row["fromItem"]);
+        let charges_cell = &row["charges"];
+        let rem_turns = n(&row["remTurns"]);
+        let mut opts = data!({"fromItem": from_item});
+        if !charges_cell.is_null() {
+            opts["charges"] = charges_cell.clone();
+        }
+        if rem_turns > 0 && rem_turns <= 999 {
+            opts["effectTurn"] = data!(rem_turns);
+        }
+        if let Some(idx) = e.register_enchant(&eid, &opts)? {
+            let ench = &mut e.enchantments[idx];
+            ench.pending = false;
+            if ench.rule().phase.as_ref() == "ProduceExamPhaseType_StartPlay"
+                && ench.rule().play_search_id.is_empty()
+            {
+                ench.last_start_play_turn = Some(turn);
+            }
+        }
+    }
+    Ok(e)
+}
+
+fn eval_actions_across_worlds(
+    worlds: &[Engine],
+    world_seeds: &[u32],
+    actions: &[i32],
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+) -> (Vec<Vec<i32>>, u64, u64) {
+    let total_tasks = worlds.len() * actions.len();
+    if total_tasks == 0 {
+        return (vec![Vec::new(); actions.len()], 0, 0);
+    }
+    let t_count = threads.max(1).min(total_tasks);
+    let tasks: Vec<(usize, usize)> = (0..worlds.len())
+        .flat_map(|wi| (0..actions.len()).map(move |ai| (wi, ai)))
+        .collect();
+    let chunk_size = tasks.len().div_ceil(t_count);
+    let started = Instant::now();
+    let overall_deadline = started + Duration::from_millis(budget_ms.max(10));
+
+    let per_thread: Vec<(Vec<(usize, i32)>, u64, u64)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(t_count);
+        for chunk in tasks.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut res = Vec::with_capacity(chunk.len());
+                let mut rollouts = 0u64;
+                let mut steps = 0u64;
+                let n_chunk = chunk.len() as u64;
+                for (ci, &(wi, ai)) in chunk.iter().enumerate() {
+                    let now = Instant::now();
+                    if now >= overall_deadline {
+                        break;
+                    }
+                    let remain_ms = overall_deadline.saturating_duration_since(now).as_millis() as u64;
+                    let left = (n_chunk - ci as u64).max(1);
+                    let slice_ms = (remain_ms / left).max(5);
+                    let task_deadline = (now + Duration::from_millis(slice_ms)).min(overall_deadline);
+
+                    let act = actions[ai];
+                    let seed = world_seeds[wi]
+                        .wrapping_mul(2654435761)
+                        ^ ((ai as u32 + 1).wrapping_mul(0x9e37_79b9));
+                    let forced = [act];
+                    let (best, st) = search_world_gnrpa(
+                        &worlds[wi],
+                        seed,
+                        task_deadline,
+                        level,
+                        inner_iter,
+                        Some(&forced),
+                    );
+                    rollouts += st.rollouts;
+                    steps += st.steps;
+                    if best.rank.score > i32::MIN {
+                        res.push((ai, best.rank.score));
+                    }
+                }
+                (res, rollouts, steps)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut scores = vec![Vec::with_capacity(worlds.len()); actions.len()];
+    let mut total_rollouts = 0u64;
+    let mut total_steps = 0u64;
+    for (pairs, r, s) in per_thread {
+        total_rollouts += r;
+        total_steps += s;
+        for (ai, sc) in pairs {
+            scores[ai].push(sc);
+        }
+    }
+    (scores, total_rollouts, total_steps)
+}
+
+pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
+    let t0 = Instant::now();
+    let board_spec = take_field(&mut req, "board");
+    let base = hydrate_obs_engine(master, board_spec)?;
+
+    let legal_actions: Vec<i32> = arr(&req["legalActions"]).iter().map(n).collect();
+    if legal_actions.is_empty() {
+        return Err("pimc_search requires at least one legal action".into());
+    }
+    if legal_actions.len() == 1 {
+        return Ok(data!({
+            "action": legal_actions[0],
+            "mode": "forced",
+            "earlyStop": true,
+            "rollouts": 0,
+            "steps": 0,
+            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
+        }));
+    }
+
+    let world_seeds: Vec<u32> = arr(&req["worldSeeds"]).iter().map(|v| n(v) as u32).collect();
+    let world_seeds = if world_seeds.is_empty() {
+        vec![0x574f_524c]
+    } else {
+        world_seeds
+    };
+    let budget_ms = n(&req["budgetMs"]).max(20) as u64;
+    let threads = n(&req["threads"]).clamp(1, 32) as usize;
+    let mode = s(&req["mode"]);
+    let mode = if mode.is_empty() { "hybrid" } else { mode };
+    let level = n(&req["level"]).clamp(1, 2) as u8;
+    let inner_iter = n(&req["innerIter"]).clamp(4, 64) as usize;
+
+    let worlds: Vec<Engine> = world_seeds.iter().map(|&sd| sample_world(&base, sd)).collect();
+    let mut total_rollouts = 0u64;
+    let mut total_steps = 0u64;
+
+    if mode == "eval" {
+        let (scores, r, s) = eval_actions_across_worlds(
+            &worlds,
+            &world_seeds,
+            &legal_actions,
+            budget_ms,
+            threads,
+            level,
+            inner_iter,
+        );
+        total_rollouts += r;
+        total_steps += s;
+        let mut best_action = legal_actions[0];
+        let mut best_geo = f64::NEG_INFINITY;
+        let mut expected = Vec::with_capacity(legal_actions.len());
+        for (i, &act) in legal_actions.iter().enumerate() {
+            let scs = &scores[i];
+            let geo = if scs.is_empty() {
+                0.0
+            } else {
+                let sum_log: f64 = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum();
+                (sum_log / scs.len() as f64).exp()
+            };
+            if geo > best_geo {
+                best_geo = geo;
+                best_action = act;
+            }
+            expected.push(data!({"action": act, "geo": geo.round() as i64, "n": scs.len() as i32}));
+        }
+        return Ok(data!({
+            "action": best_action,
+            "mode": "eval",
+            "earlyStop": false,
+            "worlds": worlds.len() as i32,
+            "rollouts": total_rollouts as i64,
+            "steps": total_steps as i64,
+            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
+            "expected": Cell::array(expected)
+        }));
+    }
+
+    let vote_budget_ms = if mode == "vote" || worlds.len() == 1 || legal_actions.len() <= 2 {
+        if mode == "hybrid" && legal_actions.len() <= 2 && worlds.len() > 1 {
+            0
+        } else {
+            budget_ms
+        }
+    } else {
+        (budget_ms * 35 / 100).max(40)
+    };
+
+    let mut vote_counts: HashMap<i32, (usize, f64)> = HashMap::new();
+    if vote_budget_ms > 0 {
+        let t_count = threads.max(1).min(worlds.len());
+        let chunk_size = worlds.len().div_ceil(t_count);
+        let vote_deadline = Instant::now() + Duration::from_millis(vote_budget_ms);
+        let indices: Vec<usize> = (0..worlds.len()).collect();
+        let worlds_ref: &[Engine] = &worlds;
+        let seeds_ref: &[u32] = &world_seeds;
+        let vote_results: Vec<(Vec<(i32, i32)>, u64, u64)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(t_count);
+            for chunk in indices.chunks(chunk_size) {
+                let filter = legal_actions.as_slice();
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    let mut r = 0u64;
+                    let mut s = 0u64;
+                    let n_chunk = chunk.len() as u64;
+                    for (ci, &wi) in chunk.iter().enumerate() {
+                        let now = Instant::now();
+                        if now >= vote_deadline {
+                            break;
+                        }
+                        let rem = vote_deadline.saturating_duration_since(now).as_millis() as u64;
+                        let left = (n_chunk - ci as u64).max(1);
+                        let slice_ms = (rem / left).max(10);
+                        let wd = (now + Duration::from_millis(slice_ms)).min(vote_deadline);
+                        let (best, st) = search_world_gnrpa(
+                            &worlds_ref[wi],
+                            seeds_ref[wi] ^ 0x1357_9bdf,
+                            wd,
+                            level,
+                            inner_iter,
+                            Some(filter),
+                        );
+                        r += st.rollouts;
+                        s += st.steps;
+                        if best.rank.score > i32::MIN && filter.contains(&best.first_action) {
+                            out.push((best.first_action, best.rank.score));
+                        }
+                    }
+                    (out, r, s)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        for (pairs, r, s) in vote_results {
+            total_rollouts += r;
+            total_steps += s;
+            for (act, sc) in pairs {
+                let entry = vote_counts.entry(act).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += sc as f64;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(i32, usize, f64)> = vote_counts
+        .iter()
+        .map(|(&act, &(cnt, sum))| (act, cnt, if cnt > 0 { sum / cnt as f64 } else { 0.0 }))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let total_votes: usize = ranked.iter().map(|x| x.1).sum();
+    let unanimous_early = mode == "hybrid"
+        && !ranked.is_empty()
+        && (worlds.len() == 1 || (total_votes >= 4 && ranked[0].1 * 100 >= total_votes * 85));
+
+    if mode == "vote" || unanimous_early || (vote_budget_ms > 0 && ranked.len() <= 1) {
+        let best_action = ranked.first().map(|x| x.0).unwrap_or(legal_actions[0]);
+        let votes_json: Vec<Cell> = ranked
+            .iter()
+            .map(|&(a, c, m)| data!({"action": a, "votes": c as i32, "mean": m.round() as i64}))
+            .collect();
+        return Ok(data!({
+            "action": best_action,
+            "mode": if mode == "vote" { "vote" } else { "hybrid-early" },
+            "earlyStop": unanimous_early,
+            "worlds": worlds.len() as i32,
+            "rollouts": total_rollouts as i64,
+            "steps": total_steps as i64,
+            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
+            "votes": Cell::array(votes_json)
+        }));
+    }
+
+    let finalists: Vec<i32> = if ranked.is_empty() {
+        legal_actions.iter().copied().take(3).collect()
+    } else {
+        ranked.iter().take(3).map(|x| x.0).collect()
+    };
+    let spent_ms = t0.elapsed().as_millis() as u64;
+    let rem_ms = budget_ms.saturating_sub(spent_ms).max(30);
+    let (scores, r, s) = eval_actions_across_worlds(
+        &worlds,
+        &world_seeds,
+        &finalists,
+        rem_ms,
+        threads,
+        level,
+        inner_iter,
+    );
+    total_rollouts += r;
+    total_steps += s;
+    let mut best_action = finalists[0];
+    let mut best_geo = f64::NEG_INFINITY;
+    let mut expected = Vec::with_capacity(finalists.len());
+    for (i, &act) in finalists.iter().enumerate() {
+        let scs = &scores[i];
+        let geo = if scs.is_empty() {
+            0.0
+        } else {
+            let sum_log: f64 = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum();
+            (sum_log / scs.len() as f64).exp()
+        };
+        if geo > best_geo {
+            best_geo = geo;
+            best_action = act;
+        }
+        expected.push(data!({"action": act, "geo": geo.round() as i64, "n": scs.len() as i32}));
+    }
+    Ok(data!({
+        "action": best_action,
+        "mode": "hybrid-eval",
+        "earlyStop": false,
+        "worlds": worlds.len() as i32,
+        "rollouts": total_rollouts as i64,
+        "steps": total_steps as i64,
+        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
+        "expected": Cell::array(expected)
+    }))
+}
+
+/// Open-information GNRPA solver directly on an existing GexBoard (no deck reshuffle).
+/// Returns full executable commands (actions + exact per-step Select index arrays)
+/// and secondary metrics for cap-aware exams.
+pub fn gnrpa_solve_board(
+    base: &Engine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+) -> Cell {
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(budget_ms.max(10));
+    let t_count = threads.clamp(1, 32);
+    let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
+    let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
+        vec![search_world_gnrpa(base, seed, deadline, level, inner_iter, None)]
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(t_count);
+            for ti in 0..t_count {
+                let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
+                handles.push(scope.spawn(move || {
+                    search_world_gnrpa(base, s, deadline, level, inner_iter, None)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+
+    let mut total_rollouts = 0u64;
+    let mut total_steps = 0u64;
+    let mut best = BestLine::empty(-1);
+    for (line, st) in results {
+        total_rollouts += st.rollouts;
+        total_steps += st.steps;
+        if line.rank > best.rank {
+            best = line;
+        }
+    }
+    let actions: Vec<Cell> = best.commands.iter().map(|c| data!(c.action)).collect();
+    let selects: Vec<Cell> = best
+        .commands
+        .iter()
+        .map(|c| {
+            Cell::array(
+                c.selects
+                    .iter()
+                    .map(|sel| Cell::array(sel.iter().map(|&idx| data!(idx as i32)).collect()))
+                    .collect(),
+            )
+        })
+        .collect();
+    let drinks_used = (initial_drinks - best.rank.drinks_remaining).max(0);
+    let capped = base.limit_border > 0 && best.rank.score >= base.limit_border;
+    data!({
+        "score": best.rank.score,
+        "drinksUsed": drinks_used,
+        "drinksRemaining": best.rank.drinks_remaining,
+        "stamina": best.rank.stamina,
+        "turn": -best.rank.neg_turn,
+        "capped": capped,
+        "actions": Cell::array(actions),
+        "selects": Cell::array(selects),
+        "rollouts": total_rollouts as i64,
+        "steps": total_steps as i64,
+        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
+    })
+}

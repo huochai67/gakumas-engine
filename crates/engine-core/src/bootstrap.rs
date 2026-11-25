@@ -1,0 +1,618 @@
+use crate::enchants::EnchantOptions;
+use crate::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+// A native MainStart and a live exam_state both describe an already running board.
+// They differ in pool layout and in whether the first-turn command prefix ran.
+fn default_i(v: &Cell, fallback: i32) -> i32 {
+    if v.is_null() {
+        fallback
+    } else {
+        n(v)
+    }
+}
+fn nonzero(v: i32, fallback: i32) -> i32 {
+    if v == 0 {
+        fallback
+    } else {
+        v
+    }
+}
+fn item_id(item: &Cell) -> &str {
+    item.as_str().unwrap_or_else(|| s(&item["id"]))
+}
+fn inherit(o: &mut Cell, key: &str, value: &Cell) {
+    if o[key].is_null() && !value.is_null() {
+        o[key] = value.clone();
+    }
+}
+fn extract_pool(cards: &mut Cell, key: &str) -> Vec<Cell> {
+    take_field(cards, key).into_array().unwrap_or_default()
+}
+fn snapshot_options(opts: &mut Cell, board: &Cell, contest: bool) {
+    for key in [
+        "randomState",
+        "stamina",
+        "maxStamina",
+        "stance",
+        "stanceChangeCount",
+        "totalConsumeStamina",
+        "statusEffects",
+    ] {
+        inherit(opts, key, &board[key]);
+    }
+    if contest {
+        inherit(opts, "skipInitialTurnStart", &data!(true));
+    } else {
+        for key in [
+            "planType",
+            "planIgnoreProduceCardWhiteList",
+            "produceCardBlackList",
+            "futureDeck",
+            "limitTurn",
+            "limitBorder",
+            "turnEndStaminaRecovery",
+            "playPerTurn",
+            "items",
+            "drinks",
+            "supportCards",
+            "initialUsedSupportCards",
+            "itemTriggerIds",
+            "nativeCreatedCards",
+            "entryGrows",
+            "initialCards",
+            "skipInitialTurnStart",
+        ] {
+            inherit(opts, key, &board[key]);
+        }
+    }
+    if opts["preStatuses"].is_null() {
+        let mut gauges = Vec::new();
+        for (kind, turns) in [
+            ("enthusiastic", 999),
+            ("review", 999),
+            ("concentration", 999),
+            ("playableValueAdd", 1),
+        ] {
+            if n(&board[kind]) != 0 {
+                gauges.push(data!({"kind":kind, "value":n(&board[kind]), "turns":turns}));
+            }
+        }
+        opts["preStatuses"] = Cell::array(gauges);
+    }
+    inherit(opts, "startTurn", &board["currentTurn"]);
+    if opts["startTurn"].is_null() && opts["baseline"]["CurrentTurn"].is_null() {
+        opts["startTurn"] = data!(1);
+    }
+}
+
+impl Engine {
+    /// Hydrate a normalized opening directly from the v1 JSON wire format.
+    pub fn from_json(master: Arc<Master>, bytes: &[u8]) -> R<Self> {
+        let opts = serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))?;
+        Self::new(master, opts)
+    }
+
+    pub fn new(master: Arc<Master>, mut opts: Cell) -> R<Self> {
+        if !opts.is_object() {
+            return Err("engine options must be an object".into());
+        }
+        let contest = opts.get("start").is_some();
+        let mut start = take_field(&mut opts, "start");
+        let mut capture = take_field(&mut opts, "capture");
+        if !capture.is_null() && contest {
+            return Err("provide a capture or a contest start, not both".into());
+        }
+        if !start.is_null() || !capture.is_null() {
+            let board = if contest { &mut start } else { &mut capture };
+            snapshot_options(&mut opts, board, contest);
+            if opts["deck"].is_null() || opts["initialHand"].is_null() {
+                let ui_hand = if !contest {
+                    take_field(&mut board["uiPools"], "hand")
+                } else {
+                    Cell::Null
+                };
+                let pools = if contest { board } else { &mut board["pools"] };
+                if opts["deck"].is_null() {
+                    opts["deck"] = take_field(pools, "deck");
+                }
+                if opts["initialHand"].is_null() {
+                    opts["initialHand"] = if arr(&ui_hand).is_empty() {
+                        take_field(pools, "hand")
+                    } else {
+                        ui_hand
+                    };
+                }
+            }
+        }
+        if contest && opts["startTurn"].is_null() && opts["baseline"]["CurrentTurn"].is_null() {
+            opts["startTurn"] = data!(1);
+        }
+        let skip = b(&opts["skipInitialTurnStart"]);
+        let has_initial_state = b(&opts["initialState"]);
+        let hand = extract_pool(&mut opts, "initialHand");
+        let deck = extract_pool(&mut opts, "deck");
+        let future = extract_pool(&mut opts, "futureDeck");
+        let statuses = take_field(&mut opts, "statusEffects");
+        let pre = take_field(&mut opts, "preStatuses");
+        let items = take_field(&mut opts, "items");
+        let entry = take_field(&mut opts, "entryGrows");
+        let initial = take_field(&mut opts, "initialCards");
+        let drinks = extract_pool(&mut opts, "drinks");
+        let native = take_field(&mut opts, "nativeCreatedCards");
+        let require_identity = b(&opts["strict"]) && !native.is_null();
+        let used_supports = extract_pool(&mut opts, "initialUsedSupportCards");
+        let base = take_field(&mut opts, "baseline");
+        if opts.get("judgeWeights").is_none() {
+            inherit(&mut opts, "judgeWeights", &base["judgeWeights"]);
+        }
+        inherit(&mut opts, "turnTargets", &base["turnTargets"]);
+        let mut e = Self::empty(master, &mut opts);
+        let opt = &opts;
+        e.x.next_uid = 1;
+        e.x.require_native_created_identity = require_identity;
+        e.x.native_created_applied = arr(&native).is_empty();
+        e.x.native_created_cards = Arc::new(native.into_array().unwrap_or_default());
+        e.x.turn_used_support_cards = used_supports;
+        e.strict = b(&opt["strict"]);
+        e.rng = n(&opt["randomState"]) as u32;
+        e.limit_turn = nonzero(n(&opt["limitTurn"]), 12);
+        e.x.turn_start_limit_turn = Some(e.limit_turn);
+        if opt["limitTurn"].is_null() {
+            e.limit_turn = default_i(&base["LimitTurn"], e.limit_turn);
+        }
+        e.limit_border = n(&opt["limitBorder"]).max(0);
+        e.draw_per_turn = nonzero(
+            n(&opt["drawPerTurn"]),
+            e.config.settings.turn_start_distribute,
+        );
+        e.play_per_turn = default_i(&opt["playPerTurn"], 1);
+        e.auto_end_turn = opt["autoEndTurn"].as_bool() != Some(false);
+        e.max_stamina = default_i(&opt["maxStamina"], 39);
+        e.stamina = default_i(&base["Stamina"], default_i(&opt["stamina"], e.max_stamina));
+        e.max_stamina = default_i(&base["MaxStamina"], e.max_stamina);
+        e.turn = default_i(&opt["startTurn"], n(&base["CurrentTurn"]));
+        e.block = n(&base["Block"]);
+        e.judge_parameter = n(&base["JudgeParameter"]);
+        e.total_consume_stamina = n(&opt["totalConsumeStamina"]);
+        let p = &opt["parameter"];
+        e.parameter = Attr {
+            vocal: n(&p["vocal"]),
+            dance: n(&p["dance"]),
+            visual: n(&p["visual"]),
+        };
+        e.stance = Stance {
+            ty: n(&opt["stance"]["type"]),
+            step: default_i(&opt["stance"]["step"], 1),
+        };
+        e.stance_change_count = StanceCounts::load(&opt["stanceChangeCount"], e.stance.ty);
+        for row in hand {
+            let c = e.add_card(row);
+            e.pools.hand.push(c);
+        }
+        for row in deck {
+            let c = e.add_card(row);
+            e.pools.deck.push(c);
+        }
+        for layer in future {
+            if let Some(rows) = layer.into_array() {
+                let ids = rows.into_iter().map(|row| e.add_card(row)).collect();
+                e.future_deck.push(ids);
+            }
+        }
+        for row in drinks {
+            let id = item_id(&row);
+            if let Some(d) = e.drinks.iter_mut().find(|d| d.id() == id) {
+                d.uses += 1;
+            } else {
+                e.drinks.push(Drink::new(row)?);
+            }
+        }
+        let snap = data!({"snapshot":true,"tickOnGrant":true});
+        for st in arr(&base["Statuses"]) {
+            let kind = s(&st["kind"]);
+            let id = st["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(kind);
+            e.apply_status_enchant(
+                id,
+                n(&st["value"]),
+                nonzero(n(&st["turns"]), 999),
+                kind,
+                &snap,
+            )?;
+        }
+        e.hydrate_passives(&items, &statuses, skip)?;
+        e.hydrate_statuses(&items, &statuses, &snap)?;
+        let mut cards = Vec::with_capacity(e.pools.hand.len() + e.pools.deck.len());
+        cards.extend_from_slice(&e.pools.hand);
+        cards.extend_from_slice(&e.pools.deck);
+        e.arm_card_growth(&cards)?;
+        for st in arr(&pre) {
+            let kind = s(&st["kind"]);
+            if kind.is_empty() {
+                continue;
+            }
+            e.statuses.retain(|r| !r.is_kind(kind));
+            let id = st["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(kind);
+            e.statuses.push(Status::new(
+                id,
+                kind,
+                n(&st["value"]),
+                default_i(&st["turns"], 999),
+                None,
+            ));
+        }
+        if skip {
+            for ench in &mut e.enchantments {
+                if ench.rule().phase.as_ref() == "ProduceExamPhaseType_StartPlay"
+                    && ench.rule().play_search_id.is_empty()
+                {
+                    ench.last_start_play_turn = Some(e.turn);
+                }
+            }
+        } else {
+            if e.turn == 1 {
+                e.apply_turn_gimmicks("turnStart", e.turn, None)?;
+            }
+            if !has_initial_state && !e.pools.hand.is_empty() && !e.config.support_cards.is_empty()
+            {
+                let hand = e.pools.hand.clone();
+                e.check_support_card_upgrades(&hand)?;
+            }
+        }
+        if contest {
+            if !start.is_null() {
+                if start["initialCards"].is_null() {
+                    start["initialCards"] = initial;
+                }
+                if start["statusEffects"].is_null() {
+                    start["statusEffects"] = statuses;
+                }
+            }
+            e.apply_opening(&start, &entry, &items)?;
+        } else if !capture.is_null() {
+            e.restore_snapshot(&capture, &capture["pools"], false);
+            e.apply_entry_item_grows(&entry)?;
+            e.apply_setup_dynamic_grows(&initial)?;
+            if skip {
+                e.apply_opening_item_grows(&items, &statuses)?;
+                e.mark_arrivals_used();
+            }
+            e.stamp_cards();
+        }
+        Ok(e)
+    }
+
+    fn hydrate_passives(&mut self, items: &Cell, statuses: &Cell, skip: bool) -> R {
+        let master = Arc::clone(&self.master);
+        let config = Arc::clone(&self.config);
+        let mut triggers: HashSet<&str> = config.item_triggers.iter().map(AsRef::as_ref).collect();
+        let mut item_enchants = Vec::new();
+        for item in arr(items) {
+            if let Some(effects) = item["effects"].as_array() {
+                item_enchants.extend(effects.iter().filter_map(|e| e["id"].as_str()));
+            } else {
+                item_enchants.extend(
+                    master
+                        .item_effects(item_id(item))
+                        .iter()
+                        .filter(|e| s(&e["effectType"]).ends_with("ExamStatusEnchant"))
+                        .filter_map(|e| e["produceExamStatusEnchantId"].as_str()),
+                );
+            }
+        }
+        for id in &item_enchants {
+            if let Some(tr) = master.enchant(id)["produceExamTriggerId"].as_str() {
+                triggers.insert(tr);
+            }
+        }
+        if (skip && statuses.is_array()) || arr(statuses).iter().any(|se| b(&se["triggerId"])) {
+            for se in arr(statuses) {
+                let from_item = se["fromItem"]
+                    .as_bool()
+                    .unwrap_or_else(|| triggers.contains(s(&se["triggerId"])));
+                let id = s(&se["triggerId"]);
+                if id.is_empty() {
+                    continue;
+                }
+                let captured_effects = arr(&se["effects"]);
+                let effect_ids: Vec<_> = captured_effects
+                    .iter()
+                    .map(|e| &e["id"])
+                    .filter(|id| !s(id).is_empty())
+                    .cloned()
+                    .collect();
+                let opts = EnchantOptions {
+                    live_trigger: Some(id),
+                    effect_ids: &effect_ids,
+                    captured_effects,
+                    from_item,
+                    charges: b(&se["isCountLimited"]).then(|| n(&se["uses"])),
+                    ..Default::default()
+                };
+                if let Some(i) = self.register_subscription(id, opts)? {
+                    let ench = &mut self.enchantments[i];
+                    ench.pending = false;
+                    let count = &se["initialPhaseCounts"][ench.rule().phase.as_ref()];
+                    if count.as_u64().is_some() {
+                        ench.count = n(count);
+                    }
+                }
+            }
+        } else {
+            for id in item_enchants {
+                if id.is_empty() {
+                    continue;
+                }
+                let count = n(&master.item_effect_for_enchant(id)["effectCount"]);
+                let opts = EnchantOptions {
+                    from_item: true,
+                    charges: (count != 0).then_some(count),
+                    ..Default::default()
+                };
+                if let Some(i) = self.register_subscription(id, opts)? {
+                    self.enchantments[i].pending = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_snapshot(&mut self, board: &Cell, pools: &Cell, contest: bool) {
+        for name in ["grave", "lost", "hold"] {
+            if !contest && arr(&pools[name]).is_empty() {
+                continue;
+            }
+            let layer = arr(&pools[name])
+                .iter()
+                .map(|row| self.add_card(row.clone()))
+                .collect();
+            *self.pools.get_mut(name) = layer;
+        }
+        self.block = default_i(
+            &board["block"],
+            if contest {
+                self.config.block
+            } else {
+                self.block
+            },
+        );
+        self.full_power_point = default_i(&board["fullPowerPoint"], self.full_power_point);
+        self.full_power_point_sum =
+            default_i(&board["fullPowerPointSum"], self.full_power_point_sum);
+        self.judge_parameter = default_i(&board["judgeParameter"], self.judge_parameter);
+        if [
+            "judgeParameterVocal",
+            "judgeParameterDance",
+            "judgeParameterVisual",
+        ]
+        .iter()
+        .any(|&k| !board[k].is_null())
+        {
+            self.score_by_attr = Attr {
+                vocal: n(&board["judgeParameterVocal"]),
+                dance: n(&board["judgeParameterDance"]),
+                visual: n(&board["judgeParameterVisual"]),
+            };
+            self.turn_score =
+                self.score_by_attr.vocal + self.score_by_attr.dance + self.score_by_attr.visual;
+        } else if !board["judgeParameter"].is_null() {
+            self.turn_score = self.judge_parameter;
+        }
+    }
+
+    fn mark_arrivals_used(&mut self) {
+        for (name, trigger) in [
+            ("hand", "ProduceCardMoveEffectTriggerType_Hand"),
+            ("hold", "ProduceCardMoveEffectTriggerType_Hold"),
+        ] {
+            for i in 0..self.pools.get(name).len() {
+                let c = self.pools.get(name)[i];
+                let card = self.card(c);
+                let row = self.master.card(card.id(), card.upgrade_count());
+                if row["moveEffectTriggerType"] == trigger
+                    && !refs(&row["moveProduceExamEffectIds"], "produceExamEffectId").is_empty()
+                    && refs(&row["moveProduceExamTriggerIds"], "produceExamTriggerId").is_empty()
+                {
+                    let turn = self.turn;
+                    self.card_mut(c).set_move_effect_used_turn(turn);
+                }
+            }
+        }
+    }
+
+    pub fn apply_opening(&mut self, start: &Cell, entry_grows: &Cell, items: &Cell) -> R {
+        if start.is_null() {
+            self.block = self.config.block;
+            // Subscriptions were registered before the first gimmick/support pass. Execute
+            // only direct item payloads here; re-registering subscriptions fires them twice.
+            let master = Arc::clone(&self.master);
+            for item in arr(items) {
+                for effect in master.consumable_effect_views(item_id(item), false) {
+                    if !s(&effect.as_row()["effectType"]).contains("ExamStatusEnchant") {
+                        self.apply_effect(effect, None, None)?;
+                    }
+                }
+            }
+            self.fire_exam_start_enchants()?;
+            self.fire_turn_start_enchants(&Cell::Null)?;
+        } else {
+            self.restore_snapshot(start, start, true);
+            self.apply_entry_item_grows(entry_grows)?;
+            self.apply_setup_dynamic_grows(&start["initialCards"])?;
+            self.apply_opening_item_grows(items, &start["statusEffects"])?;
+        }
+        if !start.is_null() || self.config.main_start_seen {
+            self.mark_arrivals_used();
+        }
+        Ok(())
+    }
+}
+
+// The capture stores a timer's payload and elapsed count, not its delay or its
+// provenance. Resolve the entire ordered payload; one effect ID is not a key.
+type Timer = (&'static str, i32);
+
+fn timer(row: &Cell) -> Option<Timer> {
+    let phase = match s(&row["effectType"]) {
+        "ProduceExamEffectType_ExamEffectTimer" => "turnStart",
+        "ProduceExamEffectType_ExamEffectTimerEndTurn" => "turnEnd",
+        _ => return None,
+    };
+    Some((phase, n(&row["effectValue1"])))
+}
+
+fn timer_payload(row: &Cell) -> Vec<&str> {
+    let mut ids = refs(&row["chainProduceExamEffectIds"], "id");
+    if let Some(id) = row["chainProduceExamEffectId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn pending_timer(se: &Cell) -> bool {
+    se["className"] == "TriggerEffectStatusEffect"
+        && !b(&se["triggerId"])
+        && !arr(&se["effects"]).is_empty()
+}
+
+fn pending_ids(se: &Cell) -> Vec<&str> {
+    arr(&se["effects"])
+        .iter()
+        .filter_map(|e| e["id"].as_str().filter(|s| !s.is_empty()))
+        .collect()
+}
+
+#[derive(Default)]
+struct TimerEvidence {
+    pending: usize,
+    spent: i32,
+    master_timers: HashSet<Timer>,
+    item_timers: HashSet<Timer>,
+}
+
+impl Engine {
+    fn hydrate_statuses(&mut self, items: &Cell, statuses: &Cell, snap: &Cell) -> R {
+        let master = Arc::clone(&self.master);
+        let mut timers: HashMap<Vec<&str>, TimerEvidence> = HashMap::new();
+        for se in arr(statuses).iter().filter(|se| pending_timer(se)) {
+            timers.entry(pending_ids(se)).or_default().pending += 1;
+        }
+        if !timers.is_empty() {
+            for effect in master.table("ProduceExamEffect") {
+                if let Some(t) = timer(effect) {
+                    if let Some(evidence) = timers.get_mut(&timer_payload(effect)) {
+                        evidence.master_timers.insert(t);
+                    }
+                }
+            }
+            if self.turn == 1 {
+                for group in self.opening_item_effect_counts(items, statuses) {
+                    let spent = n(&group["count"]) - n(&group["remaining"]);
+                    if !b(&group["nativeCount"]) || spent <= 0 {
+                        continue;
+                    }
+                    for eff in arr(&group["effects"]) {
+                        if let Some(t) = timer(eff) {
+                            // The item group owns its resolved master rows only for this loop.
+                            // Compare the ID slices rather than borrowing any of its IDs into the index.
+                            let ids = timer_payload(eff);
+                            if let Some((_, evidence)) = timers
+                                .iter_mut()
+                                .find(|(k, _)| k.as_slice() == ids.as_slice())
+                            {
+                                evidence.spent += spent;
+                                evidence.item_timers.insert(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for se in arr(statuses) {
+            let turn = n(&se["turn"]);
+            let icon = default_i(&se["iconValue"], n(&se["uses"]));
+            let uses = default_i(&se["uses"], n(&se["iconValue"]));
+            let (kind, value) = match s(&se["type"]) {
+                "LessonParameterMultiple" => ("lessonParameterMultiple", uses),
+                "LessonParameterMultipleDown" => ("lessonMultipleDown", uses),
+                "ParameterBuff" => ("parameterBuff", icon),
+                "ParameterBuffMultiplePerTurn" => ("parameterBuffPerTurn", 0),
+                "AntiDebuff" => {
+                    self.apply_status_enchant(
+                        "",
+                        0,
+                        nonzero(turn, 999),
+                        "antiDebuff",
+                        &data!({"snapshot":true,"tickOnGrant":true,"uses":default_i(&se["uses"],1)}),
+                    )?;
+                    continue;
+                }
+                "FullPowerPointAdditive" => ("fullPowerPointAdditive", icon),
+                "FullPowerPointAdditiveFix" => ("fullPowerPointAddFix", icon),
+                "LessonBuffAdditive" => ("lessonBuffAdditive", icon),
+                "LessonBuffAdditiveFix" => ("lessonBuffAddFix", icon),
+                "ReviewAdditive" => ("reviewAdditive", icon),
+                "AggressiveAdditive" => ("aggressiveAddMultiple", icon),
+                "EnthusiasticAdditive" => ("enthusiasticAddFix", icon),
+                "BuffConsumptionAdd" => ("buffConsumptionAdd", icon),
+                "BuffConsumptionDown" => ("buffConsumptionDown", icon),
+                "StaminaConsumptionAdd" => ("staminaConsumptionAdd", icon),
+                "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", icon),
+                "StaminaConsumptionDown" => ("staminaConsumptionDown", icon),
+                "StaminaConsumptionDownFix" => ("staminaConsumptionDownFix", icon),
+                "ParameterBuffAdditive" => ("parameterBuffAdditive", icon),
+                "ParameterBuffAdditiveFix" => ("parameterBuffAddFix", icon),
+                "BlockAddDown" => ("blockAddDown", icon),
+                "StartTurnCardDrawDown" => ("drawDown", icon),
+                "BlockRestriction" => ("blockRestriction", icon),
+                "Slump" => ("slump", 0),
+                _ if se["className"] == "EnthusiasticStatusEffect" => ("zeal", uses),
+                _ if se["className"] == "MetamorphoseStatusEffect" && turn > 0 => {
+                    ("metamorphoseBefore", 0)
+                }
+                _ if se["className"] == "MetamorphoseStatusEffect" && turn == -1 => {
+                    ("metamorphoseAfter", 0)
+                }
+                _ if pending_timer(se) => {
+                    let ids = pending_ids(se);
+                    let evidence = &timers[&ids];
+                    let exact_item = evidence.spent as usize == evidence.pending
+                        && evidence.item_timers.len() == 1;
+                    let choices = if exact_item {
+                        &evidence.item_timers
+                    } else {
+                        &evidence.master_timers
+                    };
+                    if choices.len() != 1 {
+                        return Err(format!(
+                            "unresolved native timer snapshot: {}",
+                            ids.join(",")
+                        ));
+                    }
+                    let &(phase, delay) = choices.iter().next().unwrap();
+                    let remaining = delay - n(&se["turnCount"]);
+                    if remaining < 0 || (remaining == 0 && phase != "turnEnd") {
+                        return Err(format!("expired native timer snapshot: {}", ids.join(",")));
+                    }
+                    let source = (exact_item || se["fromItem"] == true).then_some("item");
+                    for id in ids {
+                        let index = master.effect_index(id).ok_or_else(|| {
+                            format!("native timer effect missing from master: {id}")
+                        })?;
+                        self.schedule_master(remaining, index, source, phase)?;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            self.apply_status_enchant("", value, turn, kind, snap)?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "engine-corpus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+serde.workspace = true
+serde_json.workspace = true
+zstd.workspace = true
+sha2.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true

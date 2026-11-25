@@ -1,0 +1,539 @@
+use crate::{b, n, Cell, Fields};
+use std::sync::Arc;
+
+// Physical state has native storage. Only unknown metadata and noncanonical wire values
+// (e.g. a string-valued upgradeCount) need a residual record. The masks distinguish
+// missing/null/zero and let a write discard an exceptional spelling without scanning keys.
+trait WireField: Default {
+    fn decode(value: Cell) -> (Self, Option<Cell>);
+    fn encode(&self) -> Cell;
+}
+impl WireField for i32 {
+    fn decode(value: Cell) -> (Self, Option<Cell>) {
+        let x = n(&value);
+        let exact = value.as_i64() == Some(i64::from(x));
+        (x, (!exact).then_some(value))
+    }
+    fn encode(&self) -> Cell {
+        (*self).into()
+    }
+}
+impl WireField for bool {
+    fn decode(value: Cell) -> (Self, Option<Cell>) {
+        match value {
+            Cell::Bool(x) => (x, None),
+            v => (b(&v), Some(v)),
+        }
+    }
+    fn encode(&self) -> Cell {
+        (*self).into()
+    }
+}
+impl WireField for Option<Arc<str>> {
+    fn decode(value: Cell) -> (Self, Option<Cell>) {
+        match value {
+            Cell::String(x) => (Some(x), None),
+            v => (None, Some(v)),
+        }
+    }
+    fn encode(&self) -> Cell {
+        self.as_ref()
+            .map_or(Cell::Null, |v| Cell::String(v.clone()))
+    }
+}
+impl WireField for Option<Arc<Vec<Cell>>> {
+    fn decode(value: Cell) -> (Self, Option<Cell>) {
+        match value {
+            Cell::Array(x) => (Some(x), None),
+            v => (None, Some(v)),
+        }
+    }
+    fn encode(&self) -> Cell {
+        self.as_ref().map_or(Cell::Null, |v| Cell::Array(v.clone()))
+    }
+}
+type Text = Option<Arc<str>>;
+type List = Option<Arc<Vec<Cell>>>;
+
+macro_rules! card_fields {
+    ($($key:ident $field:ident : $ty:ty = $wire:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum Key { $($key,)+ }
+        impl Key {
+            fn bit(self) -> u32 { 1 << (self as u8) }
+            fn name(self) -> &'static str { match self { $(Self::$key => $wire,)+ } }
+        }
+        #[derive(Default, Clone, Debug)]
+        pub struct Card {
+            $($field: $ty,)+
+            present: u32,
+            exceptional: u32,
+            object: bool,
+            residual: Cell,
+        }
+        impl Card {
+            pub fn from_cell(value: Cell) -> Self {
+                let Cell::Object(mut fields) = value else {
+                    return Self { residual: value, ..Self::default() };
+                };
+                let mut card = Self { object: true, ..Self::default() };
+                if fields.is_empty() { return card; }
+                let mut rest = Vec::new();
+                for (name, slot) in fields.iter_mut() {
+                    let value = slot.take();
+                    let unusual = match name {
+                        $($wire => {
+                            let key = Key::$key.bit();
+                            card.present |= key;
+                            let (v, remainder) = <$ty>::decode(value);
+                            card.$field = v;
+                            if remainder.is_some() { card.exceptional |= key; }
+                            remainder
+                        },)+
+                        _ => Some(value),
+                    };
+                    if let Some(v) = unusual { rest.push((name, v)); }
+                }
+                if !rest.is_empty() { card.residual = Cell::Object(Fields::from_entries(&mut rest)); }
+                card
+            }
+            pub fn to_cell(&self) -> Cell {
+                if !self.object { return self.residual.clone(); }
+                let canonical = self.present & !self.exceptional;
+                let extra = self.residual.as_object();
+                if canonical == 0 {
+                    return Cell::Object(extra.cloned().unwrap_or_default());
+                }
+                let mut out = Vec::with_capacity(canonical.count_ones() as usize + extra.map_or(0, Fields::len));
+                if let Some(extra) = extra { out.extend(extra.iter().map(|(k, v)| (k, v.clone()))); }
+                $(if canonical & Key::$key.bit() != 0 {
+                    out.push(($wire, self.$field.encode()));
+                })+
+                Cell::Object(Fields::from_entries(&mut out))
+            }
+        }
+    }
+}
+card_fields! {
+    Id id: Text = "id", Guid guid: Text = "guid", Name name: Text = "name",
+    UpgradeCount upgrade_count: i32 = "upgradeCount", CustomizeCount customize_count: i32 = "customizeCount",
+    Path path: i32 = "customizePath", BaseUp base_up: i32 = "baseUpgradeCount",
+    EffectLevels effect_levels: i32 = "effectUpgradeLevels", Stamina stamina: i32 = "staminaCost",
+    Uid uid: i32 = "_uid", MoveTurn move_turn: i32 = "_moveEffectUsedTurn",
+    LessonValue lesson_value: i32 = "lessonValueAdd", LessonHits lesson_hits: i32 = "lessonHitAdd",
+    CustomValue custom_value: i32 = "_customLessonValueAdd", CustomHits custom_hits: i32 = "_customLessonHitAdd",
+    CustomKey custom_key: Text = "_customLessonModifierKey", GrowthKey growth_key: i32 = "_growthCheckKey",
+    GrowthEnchant growth_enchant: Text = "_growthEnchantId", Encore encore: bool = "_examEncoreRegistered",
+    HoldRelease hold_release: bool = "_holdReleaseOnRecycle", Upgraded upgraded: bool = "upgradedInExam",
+    Added added: List = "addedGrows", Captured captured: List = "customizeGrowEffectIds",
+    Dynamic dynamic: List = "dynamicGrowEffectIds", Entry entry: List = "_appliedEntryGrowIds",
+    Supports supports: List = "supportUpgradeIds", Fresh fresh: bool = "fresh", Custom custom: bool = "custom",
+}
+
+impl Card {
+    pub fn guid_str(&self) -> Option<&str> {
+        self.guid.as_deref()
+    }
+    pub fn fixed_deck_order(&self) -> i32 {
+        n(&self.residual["fixedDeckOrder"])
+    }
+    fn has(&self, key: Key) -> bool {
+        self.present & key.bit() != 0
+    }
+    fn exception(&self, key: Key) -> Option<&Cell> {
+        (self.exceptional & key.bit() != 0).then(|| &self.residual[key.name()])
+    }
+    fn nonnull(&self, key: Key) -> bool {
+        self.has(key) && !self.exception(key).is_some_and(Cell::is_null)
+    }
+    fn exact_i64(&self, key: Key, value: i32) -> Option<i64> {
+        if !self.has(key) {
+            None
+        } else if let Some(raw) = self.exception(key) {
+            raw.as_i64()
+        } else {
+            Some(i64::from(value))
+        }
+    }
+    fn wire<T: WireField>(&self, key: Key, value: &T) -> Cell {
+        self.exception(key)
+            .cloned()
+            .unwrap_or_else(|| value.encode())
+    }
+    fn clear_exception(&mut self, key: Key) {
+        if self.exceptional & key.bit() != 0 {
+            self.residual.as_object_mut().unwrap().remove(key.name());
+            self.exceptional &= !key.bit();
+        }
+    }
+    fn mark(&mut self, key: Key) {
+        self.clear_exception(key);
+        if !self.object {
+            // A null input can become a record. Other malformed card inputs used to
+            // fail at the first property write; never silently manufacture a card.
+            let shape = match self.residual {
+                Cell::Null => None,
+                Cell::Bool(_) => Some("boolean"),
+                Cell::Number(_) => Some("number"),
+                Cell::String(_) => Some("string"),
+                Cell::Array(_) => Some("array"),
+                Cell::Object(_) => unreachable!(),
+            };
+            if let Some(shape) = shape {
+                panic!("cannot access key {:?} in JSON {shape}", key.name());
+            }
+            self.object = true;
+        }
+        self.present |= key.bit();
+    }
+    fn forget(&mut self, key: Key) {
+        self.clear_exception(key);
+        self.present &= !key.bit();
+    }
+    fn set_text_wire(&mut self, key: Key, value: Cell) -> Text {
+        self.mark(key);
+        let (v, raw) = Text::decode(value);
+        if let Some(raw) = raw {
+            self.exceptional |= key.bit();
+            if self.residual.is_null() {
+                self.residual = Cell::Object(Fields::new());
+            }
+            self.residual
+                .as_object_mut()
+                .unwrap()
+                .insert(key.name().to_owned(), raw);
+        }
+        v
+    }
+    pub fn audit_cell(&self) -> Cell {
+        let mut out = [const { ("", Cell::Null) }; 8];
+        let mut used = 0;
+        macro_rules! emit {
+            ($key:ident, $v:expr) => {{
+                let key = Key::$key;
+                if self.has(key) {
+                    out[used] = (key.name(), self.wire(key, &$v));
+                    used += 1;
+                }
+            }};
+        }
+        emit!(Id, self.id);
+        emit!(Guid, self.guid);
+        emit!(UpgradeCount, self.upgrade_count);
+        emit!(CustomizeCount, self.customize_count);
+        emit!(Captured, self.captured);
+        emit!(Uid, self.uid);
+        if let Some(extra) = self.residual.as_object() {
+            for k in ["upgrade", "fixedDeckOrder"] {
+                if let Some(v) = extra.get(k) {
+                    out[used] = (k, v.clone());
+                    used += 1;
+                }
+            }
+        }
+        Cell::Object(Fields::from_entries(&mut out[..used]))
+    }
+    pub fn id(&self) -> &str {
+        self.id.as_deref().unwrap_or("")
+    }
+    pub(crate) fn shared_id(&self) -> Option<Arc<str>> {
+        self.id.clone()
+    }
+    pub(crate) fn id_truthy(&self) -> bool {
+        self.exception(Key::Id)
+            .map_or_else(|| !self.id().is_empty(), b)
+    }
+    pub(crate) fn id_cell(&self) -> Cell {
+        self.wire(Key::Id, &self.id)
+    }
+    pub fn guid_cell(&self) -> Cell {
+        self.wire(Key::Guid, &self.guid)
+    }
+    pub(crate) fn guid_or_id(&self) -> &str {
+        self.guid
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| self.id())
+    }
+    pub(crate) fn set_guid(&mut self, value: Cell) {
+        self.guid = self.set_text_wire(Key::Guid, value);
+    }
+    pub fn upgrade_count(&self) -> i32 {
+        self.upgrade_count
+    }
+    pub fn customize_count(&self) -> i32 {
+        self.customize_count
+    }
+    pub(crate) fn customize_path(&self, initial: bool) -> Option<i32> {
+        (self.nonnull(Key::Path)
+            && !(initial && self.exception(Key::Path).and_then(Cell::as_str) == Some("")))
+        .then_some(self.path)
+    }
+    pub(crate) fn base_upgrade_count(&self) -> Option<i32> {
+        self.nonnull(Key::BaseUp).then_some(self.base_up)
+    }
+    pub(crate) fn effect_levels(&self) -> i32 {
+        self.effect_levels
+    }
+    pub(crate) fn set_base_upgrade_count(&mut self, v: i32) {
+        self.mark(Key::BaseUp);
+        self.base_up = v;
+    }
+    pub(crate) fn set_upgrade_count(&mut self, v: i32) {
+        self.mark(Key::UpgradeCount);
+        self.upgrade_count = v;
+    }
+    pub(crate) fn finish_upgrade(&mut self) {
+        self.mark(Key::EffectLevels);
+        self.effect_levels = 1;
+        self.mark(Key::Upgraded);
+        self.upgraded = true;
+    }
+    pub(crate) fn support_normalized(&self) -> bool {
+        self.exact_i64(Key::UpgradeCount, self.upgrade_count) == Some(i64::from(self.upgrade_count))
+            && self.exact_i64(Key::EffectLevels, self.effect_levels) == Some(0)
+            && !self.has(Key::BaseUp)
+            && !self.has(Key::Supports)
+    }
+    pub(crate) fn clear_support_upgrades(&mut self, up: i32) {
+        self.set_upgrade_count(up);
+        self.mark(Key::EffectLevels);
+        self.effect_levels = 0;
+        self.forget(Key::BaseUp);
+        self.base_up = 0;
+        self.forget(Key::Supports);
+        self.supports = None;
+    }
+    pub(crate) fn has_support_upgrades(&self) -> bool {
+        self.supports.as_ref().is_some_and(|v| !v.is_empty())
+    }
+    pub(crate) fn push_support(&mut self, id: Cell) {
+        self.mark(Key::Supports);
+        push_list(&mut self.supports, id);
+    }
+    pub(crate) fn pop_support(&mut self) {
+        if let Some(ids) = self.supports.as_mut().filter(|ids| !ids.is_empty()) {
+            Arc::make_mut(ids).pop();
+        }
+    }
+    pub(crate) fn has_uid(&self) -> bool {
+        self.nonnull(Key::Uid)
+    }
+    pub(crate) fn set_uid(&mut self, uid: i32) {
+        self.mark(Key::Uid);
+        self.uid = uid;
+    }
+    pub(crate) fn move_effect_used_turn(&self) -> Option<i64> {
+        self.exact_i64(Key::MoveTurn, self.move_turn)
+    }
+    pub(crate) fn set_move_effect_used_turn(&mut self, v: i32) {
+        self.mark(Key::MoveTurn);
+        self.move_turn = v;
+    }
+    pub(crate) fn has_hold_release(&self) -> bool {
+        self.has(Key::HoldRelease)
+    }
+    pub(crate) fn clear_hold_release(&mut self) {
+        self.forget(Key::HoldRelease);
+        self.hold_release = false;
+    }
+    pub(crate) fn encore_registered(&self) -> bool {
+        self.encore
+    }
+    pub(crate) fn set_encore_registered(&mut self, v: bool) {
+        self.mark(Key::Encore);
+        self.encore = v;
+    }
+    pub(crate) fn added_grows(&self) -> &[Cell] {
+        self.added.as_deref().map_or(&[], Vec::as_slice)
+    }
+    pub(crate) fn captured_ids(&self) -> Option<&[Cell]> {
+        self.captured.as_deref().map(Vec::as_slice)
+    }
+    pub(crate) fn dynamic_ids(&self) -> &[Cell] {
+        self.dynamic.as_deref().map_or(&[], Vec::as_slice)
+    }
+    pub(crate) fn entry_ids(&self) -> &[Cell] {
+        self.entry.as_deref().map_or(&[], Vec::as_slice)
+    }
+    pub(crate) fn push_added_grow(&mut self, m: Cell) {
+        self.mark(Key::Added);
+        push_list(&mut self.added, m);
+    }
+    pub(crate) fn mark_entry(&mut self, id: &str) {
+        if !self.entry_ids().iter().any(|v| crate::s(v) == id) {
+            self.mark(Key::Entry);
+            push_list(&mut self.entry, Cell::from(id));
+        }
+    }
+    pub(crate) fn growth_key(&self) -> Option<i64> {
+        self.exact_i64(Key::GrowthKey, self.growth_key)
+    }
+    pub(crate) fn set_growth_key(&mut self, v: i32) {
+        self.mark(Key::GrowthKey);
+        self.growth_key = v;
+    }
+    pub(crate) fn growth_enchant(&self) -> &str {
+        self.growth_enchant.as_deref().unwrap_or("")
+    }
+    pub(crate) fn set_growth_enchant(&mut self, id: Arc<str>) {
+        self.mark(Key::GrowthEnchant);
+        self.growth_enchant = Some(id);
+    }
+    pub(crate) fn custom_lesson_key(&self) -> Option<&str> {
+        self.custom_key.as_deref()
+    }
+    pub(crate) fn set_custom_lesson(&mut self, key: String, value: i32, hits: i32) {
+        self.add_lesson_value(value - self.custom_value);
+        self.add_lesson_hits(hits - self.custom_hits);
+        self.mark(Key::CustomValue);
+        self.custom_value = value;
+        self.mark(Key::CustomHits);
+        self.custom_hits = hits;
+        self.mark(Key::CustomKey);
+        self.custom_key = Some(key.into());
+    }
+    pub(crate) fn lesson_value_add(&self) -> i32 {
+        self.lesson_value
+    }
+    pub(crate) fn lesson_hit_add(&self) -> i32 {
+        self.lesson_hits
+    }
+    pub(crate) fn add_lesson_value(&mut self, n: i32) {
+        self.mark(Key::LessonValue);
+        self.lesson_value += n;
+    }
+    pub(crate) fn add_lesson_hits(&mut self, n: i32) {
+        self.mark(Key::LessonHits);
+        self.lesson_hits += n;
+    }
+    pub(crate) fn stamina_cost(&self) -> i32 {
+        self.stamina
+    }
+    pub(crate) fn fresh(id: Arc<str>, up: i32) -> Self {
+        Self {
+            object: true,
+            id: Some(id),
+            upgrade_count: up,
+            fresh: true,
+            present: Key::Id.bit()
+                | Key::UpgradeCount.bit()
+                | Key::Fresh.bit()
+                | Key::CustomizeCount.bit(),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn created(id: &str, up: i32, row: &Cell) -> Self {
+        let id: Arc<str> = id.into();
+        let name = match &row["name"] {
+            Cell::String(n) if !n.is_empty() => n.clone(),
+            _ => id.clone(),
+        };
+        Self {
+            object: true,
+            id: Some(id),
+            name: Some(name),
+            custom: true,
+            upgrade_count: up,
+            stamina: row_stamina(row),
+            present: Key::Id.bit()
+                | Key::Name.bit()
+                | Key::Custom.bit()
+                | Key::UpgradeCount.bit()
+                | Key::Stamina.bit(),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn duplicate(&self) -> Self {
+        let mut copy = self.clone();
+        for key in [Key::Uid, Key::MoveTurn, Key::HoldRelease, Key::Guid] {
+            copy.forget(key);
+        }
+        copy.uid = 0;
+        copy.move_turn = 0;
+        copy.hold_release = false;
+        copy.guid = None;
+        copy.set_upgrade_count(self.upgrade_count);
+        copy
+    }
+    pub(crate) fn fill_copy_defaults(&mut self, row: &Cell) {
+        if !self
+            .exception(Key::Name)
+            .map_or_else(|| self.name.as_deref().is_some_and(|n| !n.is_empty()), b)
+        {
+            let value = if b(&row["name"]) {
+                row["name"].clone()
+            } else {
+                self.id_cell()
+            };
+            self.name = self.set_text_wire(Key::Name, value);
+        }
+        if !self.nonnull(Key::Stamina) {
+            self.mark(Key::Stamina);
+            self.stamina = row_stamina(row);
+        }
+    }
+}
+fn push_list(list: &mut List, value: Cell) {
+    Arc::make_mut(list.get_or_insert_with(|| Arc::new(Vec::new()))).push(value);
+}
+fn row_stamina(row: &Cell) -> i32 {
+    let v = n(&row["stamina"]);
+    if v == 0 {
+        n(&row["forceStamina"])
+    } else {
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data;
+    #[test]
+    fn roundtrip_preserves_wire_types_and_missing_keys() {
+        let raw = data!({"id":"a", "guid":false, "upgrade":"+", "upgradeCount":"02", "fixedDeckOrder":null,
+            "customizeGrowEffectIds":null, "growIds":["original"], "customizePath":"", "addedGrows":false, "extra":{"nested":9}});
+        let mut card = Card::from_cell(raw.clone());
+        assert_eq!(card.to_cell(), raw);
+        assert_eq!(card.upgrade_count(), 2);
+        assert_eq!(card.customize_path(true), None);
+        assert_eq!(card.customize_path(false), Some(0));
+        assert_eq!(
+            card.audit_cell(),
+            data!({"id":"a", "guid":false,"upgrade":"+","upgradeCount":"02","fixedDeckOrder":null,"customizeGrowEffectIds":null})
+        );
+        card.push_added_grow(data!({"value":2}));
+        card.set_upgrade_count(2);
+        let mut expected = raw;
+        expected["addedGrows"] = data!([{"value":2}]);
+        expected["upgradeCount"] = 2.into();
+        assert_eq!(card.to_cell(), expected);
+        assert_eq!(Card::default().to_cell(), Cell::Null);
+    }
+    #[test]
+    #[should_panic(expected = "cannot access key \"_uid\" in JSON string")]
+    fn a_scalar_card_is_not_silently_replaced_on_write() {
+        Card::from_cell(Cell::from("not a card")).set_uid(1);
+    }
+    #[test]
+    fn growing_or_copying_a_fork_leaves_its_parent_intact() {
+        let raw = data!({"id":"a","guid":"g","_uid":3,"_moveEffectUsedTurn":1,"_holdReleaseOnRecycle":true,
+            "upgradeCount":1,"baseUpgradeCount":0,"addedGrows":[{"value":2}],"supportUpgradeIds":["s"],"meta":[1,2]});
+        let original = Arc::new(Card::from_cell(raw.clone()));
+        let mut fork = original.clone();
+        let card = Arc::make_mut(&mut fork);
+        assert!(Arc::ptr_eq(
+            card.added.as_ref().unwrap(),
+            original.added.as_ref().unwrap()
+        ));
+        card.push_added_grow(data!({"value":4}));
+        card.clear_support_upgrades(0);
+        let copy = card.duplicate();
+        assert_eq!(copy.added_grows().len(), 2);
+        assert!(!copy.has_uid());
+        assert!(copy.to_cell().get("guid").is_none());
+        assert_eq!(card.guid_cell(), data!("g"));
+        assert_eq!(original.to_cell(), raw);
+    }
+}

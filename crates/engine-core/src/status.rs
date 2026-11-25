@@ -1,0 +1,679 @@
+use crate::{b, n, Cell, Fields};
+use std::{
+    ops::{Deref, DerefMut},
+    slice,
+    sync::{Arc, OnceLock},
+};
+
+// Known names are stored as a byte on the live board. Unknown names remain
+// distinct and lossless, including the empty string versus a missing kind.
+macro_rules! status_kinds {
+    ($($name:ident),+ $(,)?) => {
+        #[allow(non_camel_case_types)]
+        #[repr(u8)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Kind { $($name,)+ End }
+        impl Kind {
+            fn parse(name: &str) -> Option<Self> {
+                match name { $(stringify!($name) => Some(Self::$name),)+ _ => None }
+            }
+            fn name(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name),)+ Self::End => unreachable!() }
+            }
+        }
+    }
+}
+status_kinds!(
+    aggressiveAddFix,
+    aggressiveAddMultiple,
+    antiDebuff,
+    blockAddDown,
+    blockAddDownFix,
+    blockAddDownRestriction,
+    blockRestriction,
+    buffConsumptionAdd,
+    buffConsumptionDown,
+    cardCostFix,
+    cardPlayLimit,
+    concentration,
+    concentrationLessonAdditive,
+    drawDown,
+    effectPlayCountBuff,
+    enthusiastic,
+    enthusiasticAddFix,
+    enthusiasticMultiple,
+    fullPower,
+    fullPowerLessonAdditive,
+    fullPowerPointAddFix,
+    fullPowerPointAdditive,
+    itemFireLimitAdd,
+    lessonBuffAddFix,
+    lessonBuffAdditive,
+    lessonBuffMultiple,
+    lessonDebuff,
+    lessonMultipleDown,
+    lessonParameterMultiple,
+    metamorphoseAfter,
+    metamorphoseBefore,
+    parameterBuff,
+    parameterBuffAddFix,
+    parameterBuffAdditive,
+    parameterBuffPerTurn,
+    parameterDebuff,
+    playableValueAdd,
+    preservation,
+    pride,
+    review,
+    reviewAddFix,
+    reviewAdditive,
+    reviewCountAdd,
+    reviewMultiple,
+    slump,
+    staminaConsumptionAdd,
+    staminaConsumptionAddDown,
+    staminaConsumptionAddFix,
+    staminaConsumptionDown,
+    staminaConsumptionDownAdd,
+    staminaConsumptionDownFix,
+    staminaRecoverRestriction,
+    staminaReduceChange,
+    stanceLock,
+    stanceLockConcentration,
+    stanceLockFullPower,
+    stanceLockPreservation,
+    uplifting,
+    zeal,
+);
+
+#[derive(Clone, Default)]
+enum Name {
+    #[default]
+    Absent,
+    Known(Kind),
+    Other(Arc<str>),
+}
+
+impl Name {
+    fn new(s: &str) -> Self {
+        Kind::parse(s).map_or_else(|| Self::Other(Arc::from(s)), Self::Known)
+    }
+    fn read(cell: &Cell) -> Self {
+        match cell {
+            Cell::String(s) => Kind::parse(s).map_or_else(|| Self::Other(s.clone()), Self::Known),
+            _ => Self::Absent,
+        }
+    }
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Absent => None,
+            Self::Known(k) => Some(k.name()),
+            Self::Other(s) => Some(s),
+        }
+    }
+    fn cell(&self) -> Cell {
+        match self {
+            Self::Known(k) => {
+                static WIRE_NAMES: [OnceLock<Arc<str>>; Kind::End as usize] =
+                    [const { OnceLock::new() }; Kind::End as usize];
+                Cell::String(
+                    WIRE_NAMES[*k as usize]
+                        .get_or_init(|| Arc::from(k.name()))
+                        .clone(),
+                )
+            }
+            Self::Other(s) => Cell::String(s.clone()),
+            Self::Absent => Cell::Null,
+        }
+    }
+}
+
+// Presence is independent of the native projection: e.g. a null turns field
+// counts as present to growth expiry, but not to reduce_status_turns. Only a
+// noncanonical input representation or unrecognized field needs wire storage.
+macro_rules! status_fields {
+    ($($slot:ident => $key:literal),+) => {
+        #[derive(Copy, Clone)]
+        enum Slot { $($slot),+ }
+        impl Slot {
+            const ALL: &'static [Self] = &[$(Self::$slot),+];
+            fn parse(k: &str) -> Option<Self> {
+                match k { $($key => Some(Self::$slot),)+ _ => None }
+            }
+            fn key(self) -> &'static str { match self { $(Self::$slot => $key),+ } }
+            const fn bit(self) -> u16 { 1 << self as u8 }
+        }
+    };
+}
+status_fields!(Id => "id", Kind => "kind", Value => "value", Turns => "turns",
+    Uses => "uses", Used => "used", GrantedTurn => "grantedTurn", SearchId => "searchId",
+    ItemGrant => "itemGrant", TurnStartGrant => "turnStartGrant", TickOnGrant => "tickOnGrant",
+    Snapshot => "snapshot");
+
+#[derive(Clone)]
+enum Extra {
+    Attrs(Fields),
+    NonObject(Arc<Cell>),
+}
+
+#[derive(Clone, Default)]
+enum SearchId {
+    #[default]
+    Null,
+    Text(Arc<str>),
+    // A nonstring selector still compares by its exact wire value when grants merge.
+    Other(Cell),
+}
+
+#[derive(Clone, Default)]
+pub struct Status {
+    id: Name,
+    kind: Name,
+    search_id: SearchId,
+    extra: Option<Extra>,
+    granted_turn: i64,
+    uses: i64,
+    value: i32,
+    turns: i32,
+    used: i32,
+    present: u16,
+    irregular: u16,
+    truth: u16,
+    turns_non_null: bool,
+}
+
+impl Status {
+    const BASE: u16 = Slot::Id.bit() | Slot::Kind.bit() | Slot::Value.bit() | Slot::Turns.bit();
+
+    pub fn new(id: &str, kind: &str, value: i32, turns: i32, granted_turn: Option<i64>) -> Self {
+        let kind_name = Name::new(kind);
+        let id = if id == kind {
+            kind_name.clone()
+        } else {
+            Name::new(id)
+        };
+        let mut present = Self::BASE;
+        if granted_turn.is_some() {
+            present |= Slot::GrantedTurn.bit()
+        }
+        Self {
+            id,
+            kind: kind_name,
+            value,
+            turns,
+            granted_turn: granted_turn.unwrap_or(0),
+            present,
+            turns_non_null: true,
+            ..Self::default()
+        }
+    }
+    pub fn from_cell(c: &Cell) -> Self {
+        let mut status = Self::default();
+        if c.is_object() {
+            status.overlay(c);
+        } else {
+            status.extra = Some(Extra::NonObject(Arc::new(c.clone())));
+        }
+        status
+    }
+    fn attrs_mut(&mut self) -> &mut Fields {
+        if let Some(Extra::NonObject(v)) = &self.extra {
+            assert!(v.is_null(), "cannot assign a status field to a non-object");
+            self.extra = None;
+        }
+        let Extra::Attrs(fields) = self
+            .extra
+            .get_or_insert_with(|| Extra::Attrs(Fields::new()))
+        else {
+            unreachable!()
+        };
+        fields
+    }
+    fn canonical(&mut self, slot: Slot) {
+        let bit = slot.bit();
+        if self.irregular & bit != 0 {
+            let fields = self.attrs_mut();
+            fields.remove(slot.key());
+            if fields.is_empty() {
+                self.extra = None
+            }
+            self.irregular &= !bit;
+        } else if self.present == 0 {
+            // As with indexing a wire input, null may become an object; other
+            // scalar/array rows cannot acquire object fields implicitly.
+            if let Some(Extra::NonObject(v)) = &self.extra {
+                assert!(v.is_null(), "cannot assign a status field to a non-object");
+                self.extra = None;
+            }
+        }
+        self.present |= bit;
+    }
+    fn set_flag(&mut self, slot: Slot, v: bool) {
+        if v {
+            self.truth |= slot.bit()
+        } else {
+            self.truth &= !slot.bit()
+        }
+    }
+    pub(crate) fn overlay(&mut self, c: &Cell) {
+        let Some(fields) = c.as_object() else { return };
+        for (key, v) in fields.iter() {
+            let Some(slot) = Slot::parse(key) else {
+                *self.attrs_mut().entry(key) = v.clone();
+                continue;
+            };
+            let exact = match slot {
+                Slot::Id | Slot::Kind => {
+                    let name = Name::read(v);
+                    let exact = !matches!(name, Name::Absent);
+                    if matches!(slot, Slot::Kind) {
+                        self.kind = name
+                    } else {
+                        self.id = name
+                    }
+                    exact
+                }
+                Slot::Value | Slot::Turns | Slot::Used => {
+                    let i = n(v);
+                    match slot {
+                        Slot::Value => self.value = i,
+                        Slot::Turns => {
+                            self.turns = i;
+                            self.turns_non_null = !v.is_null();
+                        }
+                        _ => self.used = i,
+                    }
+                    v.as_i64() == Some(i64::from(i))
+                }
+                Slot::Uses | Slot::GrantedTurn => {
+                    let wide = v.as_i64();
+                    let i = wide.unwrap_or_else(|| i64::from(n(v)));
+                    if matches!(slot, Slot::Uses) {
+                        self.uses = i;
+                        self.set_flag(slot, b(v));
+                    } else {
+                        self.granted_turn = i
+                    }
+                    wide.is_some()
+                }
+                Slot::SearchId => {
+                    self.search_id = match v {
+                        Cell::Null => SearchId::Null,
+                        Cell::String(s) => SearchId::Text(s.clone()),
+                        other => SearchId::Other(other.clone()),
+                    };
+                    true
+                }
+                Slot::ItemGrant | Slot::TurnStartGrant | Slot::TickOnGrant | Slot::Snapshot => {
+                    self.set_flag(slot, b(v));
+                    v.as_bool().is_some()
+                }
+            };
+            if exact {
+                self.canonical(slot);
+            } else {
+                *self.attrs_mut().entry(key) = v.clone();
+                self.present |= slot.bit();
+                self.irregular |= slot.bit();
+            }
+        }
+    }
+    pub fn to_cell(&self) -> Cell {
+        if self.extra.is_none() {
+            if self.present == Self::BASE {
+                return crate::data!({"id":self.id.cell(),"kind":self.kind.cell(),
+                    "value":self.value,"turns":self.turns});
+            }
+            if self.present == Self::BASE | Slot::GrantedTurn.bit() {
+                return crate::data!({"id":self.id.cell(),"kind":self.kind.cell(),
+                    "value":self.value,"turns":self.turns,"grantedTurn":self.granted_turn});
+            }
+        }
+        let extras = match &self.extra {
+            Some(Extra::NonObject(c)) => return (**c).clone(),
+            Some(Extra::Attrs(fields)) => Some(fields),
+            None => None,
+        };
+        let mut pairs = [const { ("", Cell::Null) }; Slot::ALL.len()];
+        let mut len = 0;
+        let native = self.present & !self.irregular;
+        for &slot in Slot::ALL {
+            if native & slot.bit() == 0 {
+                continue;
+            }
+            let v = match slot {
+                Slot::Id => self.id.cell(),
+                Slot::Kind => self.kind.cell(),
+                Slot::Value => self.value.into(),
+                Slot::Turns => self.turns.into(),
+                Slot::Used => self.used.into(),
+                Slot::Uses => self.uses.into(),
+                Slot::GrantedTurn => self.granted_turn.into(),
+                Slot::SearchId => match &self.search_id {
+                    SearchId::Null => Cell::Null,
+                    SearchId::Text(s) => Cell::String(s.clone()),
+                    SearchId::Other(v) => v.clone(),
+                },
+                _ => Cell::Bool(self.truth & slot.bit() != 0),
+            };
+            pairs[len] = (slot.key(), v);
+            len += 1;
+        }
+        if let Some(extras) = extras {
+            if len == 0 {
+                return Cell::Object(extras.clone());
+            }
+            let mut all = Vec::with_capacity(len + extras.len());
+            all.extend(pairs.into_iter().take(len));
+            all.extend(extras.iter().map(|(key, v)| (key, v.clone())));
+            Cell::Object(Fields::from_entries(&mut all))
+        } else {
+            Cell::Object(Fields::from_entries(&mut pairs[..len]))
+        }
+    }
+    pub fn kind(&self) -> &str {
+        self.kind.text().unwrap_or("")
+    }
+    pub fn is_kind(&self, k: &str) -> bool {
+        self.kind.text() == Some(k)
+    }
+    pub fn value(&self) -> i32 {
+        self.value
+    }
+    pub fn turns(&self) -> i32 {
+        self.turns
+    }
+    pub fn has_turns(&self) -> bool {
+        self.present & Slot::Turns.bit() != 0
+    }
+    pub fn granted_turn(&self) -> i32 {
+        self.granted_turn as i32
+    }
+    pub fn used(&self) -> i32 {
+        self.used
+    }
+    pub fn uses(&self) -> i32 {
+        self.uses as i32
+    }
+    pub fn uses_truthy(&self) -> bool {
+        self.truth & Slot::Uses.bit() != 0
+    }
+    pub fn search_id(&self) -> &str {
+        if let SearchId::Text(s) = &self.search_id {
+            s
+        } else {
+            ""
+        }
+    }
+    pub(crate) fn matches_search_id(&self, v: &Cell) -> bool {
+        match &self.search_id {
+            SearchId::Null => v.is_null(),
+            SearchId::Text(s) => Some(s.as_ref()) == v.as_str(),
+            SearchId::Other(raw) => raw == v,
+        }
+    }
+    pub(crate) fn turns_non_null(&self) -> bool {
+        self.turns_non_null
+    }
+    pub(crate) fn granted_turn_i64(&self) -> Option<i64> {
+        ((self.present & !self.irregular) & Slot::GrantedTurn.bit() != 0)
+            .then_some(self.granted_turn)
+    }
+    pub(crate) fn uses_i64(&self) -> Option<i64> {
+        ((self.present & !self.irregular) & Slot::Uses.bit() != 0).then_some(self.uses)
+    }
+    pub(crate) fn ticks_on_grant(&self) -> bool {
+        self.truth & (Slot::TurnStartGrant.bit() | Slot::ItemGrant.bit()) != 0
+    }
+    pub fn set_value(&mut self, v: i32) {
+        self.canonical(Slot::Value);
+        self.value = v
+    }
+    pub(crate) fn set_turns(&mut self, v: i32) {
+        self.canonical(Slot::Turns);
+        self.turns = v;
+        self.turns_non_null = true;
+    }
+    pub(crate) fn set_uses(&mut self, v: i64) {
+        self.canonical(Slot::Uses);
+        self.uses = v;
+        self.set_flag(Slot::Uses, v != 0);
+    }
+    pub fn add_used(&mut self, v: i32) {
+        self.canonical(Slot::Used);
+        self.used += v
+    }
+    pub(crate) fn mark_turn_start(&mut self) {
+        self.canonical(Slot::TurnStartGrant);
+        self.set_flag(Slot::TurnStartGrant, true);
+    }
+    pub(crate) fn metamorphose(&mut self) {
+        self.canonical(Slot::Kind);
+        self.kind = Name::Known(Kind::metamorphoseAfter);
+        self.set_turns(999);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Totals {
+    count: usize,
+    value: i32,
+    turns: i32,
+    multiple: f32,
+    live_multiple: f32,
+    value_overflow: bool,
+    turns_overflow: bool,
+}
+const EMPTY: Totals = Totals {
+    count: 0,
+    value: 0,
+    turns: 0,
+    multiple: 1.0,
+    live_multiple: 1.0,
+    value_overflow: false,
+    turns_overflow: false,
+};
+type Index = [Totals; Kind::End as usize];
+
+// An untouched fork shares both the rows and their lazily built totals. A
+// writer copies only the rows, never the old index or any sparse field payloads.
+#[derive(Default)]
+struct StatusStore {
+    rows: Vec<Status>,
+    index: OnceLock<Index>,
+}
+impl Clone for StatusStore {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            index: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct StatusList(Arc<StatusStore>);
+
+impl StatusList {
+    pub fn to_cell(&self) -> Cell {
+        Cell::array(self.iter().map(Status::to_cell).collect())
+    }
+    pub(crate) fn find_mut(&mut self, f: impl FnMut(&Status) -> bool) -> Option<&mut Status> {
+        let i = self.iter().position(f)?;
+        Some(&mut self[i])
+    }
+    pub(crate) fn rfind_mut(&mut self, f: impl FnMut(&Status) -> bool) -> Option<&mut Status> {
+        let i = self.iter().rposition(f)?;
+        Some(&mut self[i])
+    }
+    pub(crate) fn from_first_mut(&mut self, f: impl FnMut(&Status) -> bool) -> &mut [Status] {
+        match self.iter().position(f) {
+            Some(i) => &mut self[i..],
+            None => &mut [],
+        }
+    }
+    pub(crate) fn through_last_mut(&mut self, f: impl FnMut(&Status) -> bool) -> &mut [Status] {
+        match self.iter().rposition(f) {
+            Some(i) => &mut self[..=i],
+            None => &mut [],
+        }
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&Status) -> bool) {
+        let Some(first) = self.iter().position(|s| !keep(s)) else {
+            return;
+        };
+        let mut i = 0;
+        self.deref_mut().retain(|s| {
+            let retain = i < first || (i > first && keep(s));
+            i += 1;
+            retain
+        });
+    }
+    fn totals(&self, key: &str) -> Option<&Totals> {
+        let kind = Kind::parse(key)?;
+        let index = self.0.index.get_or_init(|| {
+            let mut index = [EMPTY; Kind::End as usize];
+            for row in self.iter() {
+                let Name::Known(kind) = row.kind else {
+                    continue;
+                };
+                let t = &mut index[kind as usize];
+                let value = row.value;
+                let turns = row.turns;
+                t.count += 1;
+                // Defer a potentially overflowing sum to its own query. Merely
+                // asking whether a different status exists must never overflow.
+                let (v, vo) = t.value.overflowing_add(value);
+                let (d, dt) = t.turns.overflowing_add(turns);
+                t.value = v;
+                t.turns = d;
+                t.value_overflow |= vo;
+                t.turns_overflow |= dt;
+                // Do not derive these from the integer sum: rounding at each f32
+                // addition, in insertion order, is part of the simulation.
+                let p = value as f32 / 1000.0;
+                t.multiple += p;
+                if turns > 0 {
+                    t.live_multiple += p;
+                }
+            }
+            index
+        });
+        Some(&index[kind as usize])
+    }
+    fn matching<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Status> + 'a {
+        self.iter().filter(move |row| row.is_kind(key))
+    }
+    pub(crate) fn count(&self, key: &str) -> i32 {
+        self.totals(key)
+            .map_or_else(|| self.matching(key).count() as i32, |t| t.count as i32)
+    }
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.totals(key)
+            .map_or_else(|| self.matching(key).next().is_some(), |t| t.count != 0)
+    }
+    pub(crate) fn value(&self, key: &str) -> i32 {
+        self.totals(key)
+            .filter(|t| !t.value_overflow)
+            .map_or_else(|| self.matching(key).map(Status::value).sum(), |t| t.value)
+    }
+    pub(crate) fn turns(&self, key: &str) -> i32 {
+        self.totals(key)
+            .filter(|t| !t.turns_overflow)
+            .map_or_else(|| self.matching(key).map(Status::turns).sum(), |t| t.turns)
+    }
+    pub(crate) fn multiple(&self, key: &str, live: bool) -> f32 {
+        self.totals(key).map_or_else(
+            || {
+                self.matching(key)
+                    .filter(|row| !live || row.turns > 0)
+                    .fold(1.0, |m, row| m + row.value as f32 / 1000.0)
+            },
+            |t| if live { t.live_multiple } else { t.multiple },
+        )
+    }
+}
+
+impl Deref for StatusList {
+    type Target = Vec<Status>;
+    fn deref(&self) -> &Vec<Status> {
+        &self.0.rows
+    }
+}
+impl DerefMut for StatusList {
+    fn deref_mut(&mut self) -> &mut Vec<Status> {
+        let store = Arc::make_mut(&mut self.0);
+        store.index.take();
+        &mut store.rows
+    }
+}
+impl<'a> IntoIterator for &'a StatusList {
+    type Item = &'a Status;
+    type IntoIter = slice::Iter<'a, Status>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a> IntoIterator for &'a mut StatusList {
+    type Item = &'a mut Status;
+    type IntoIter = slice::IterMut<'a, Status>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data;
+
+    #[test]
+    fn irregular_fields_survive_until_their_own_native_write() {
+        let wire = data!({"id":null,"kind":"futureStatus","value":4294967298_i64,"turns":null,
+            "uses":"0","searchId":{"nested":[true]},"grantedTurn":4.5,"other":[null,"x"]});
+        let mut status = Status::from_cell(&wire);
+        assert_eq!(status.to_cell(), wire);
+        assert_eq!(status.value(), 2);
+        assert!(status.has_turns() && !status.turns_non_null() && status.uses_truthy());
+        assert_eq!(status.uses_i64(), None);
+        assert_eq!(status.granted_turn(), 4);
+        assert_eq!(status.granted_turn_i64(), None);
+        assert!(status.matches_search_id(&wire["searchId"]));
+        status.set_value(2);
+        status.set_turns(0);
+        status.set_uses(0);
+        let mut expected = wire;
+        expected["turns"] = 0.into();
+        expected["value"] = 2.into();
+        expected["uses"] = 0.into();
+        assert_eq!(status.to_cell(), expected);
+        assert!(status.turns_non_null() && !status.uses_truthy());
+        let absent = Status::from_cell(&data!({}));
+        assert!(!absent.has_turns() && !absent.is_kind(""));
+        assert_eq!(absent.to_cell(), data!({}));
+    }
+
+    #[test]
+    fn fork_shares_index_until_a_real_write_and_preserves_addition_order() {
+        let mut list = StatusList::default();
+        let mut multiple = 1.0_f32;
+        let mut live = 1.0_f32;
+        for (v, t) in [(i32::MAX, 0), (1, 1), (-i32::MAX, 2), (0, 0)] {
+            list.push(Status::new("review", "review", v, t, None));
+            let p = v as f32 / 1000.0;
+            multiple += p;
+            if t > 0 {
+                live += p
+            }
+        }
+        assert_eq!(list.multiple("review", false).to_bits(), multiple.to_bits());
+        assert_eq!(list.multiple("review", true).to_bits(), live.to_bits());
+        let mut fork = list.clone();
+        fork.retain(|s| s.is_kind("review"));
+        assert!(fork.find_mut(|s| s.is_kind("missing")).is_none());
+        assert!(Arc::ptr_eq(&list.0, &fork.0));
+        fork.retain(|s| s.value() != i32::MAX);
+        assert_eq!(fork.count("review"), 3);
+        assert_eq!(list.count("review"), 4);
+        assert_eq!(list[0].value(), i32::MAX);
+    }
+}

@@ -1,0 +1,9 @@
+/target/
+/gakumasu-diff/
+**/*.gkmp
+**/*.gkc
+**/*.gko
+**/*.jsonl
+!tests/**/*.jsonl
+.DS_Store
+Thumbs.db

@@ -1,0 +1,566 @@
+use crate::effects::{EffectProgram, EffectView};
+use crate::*;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{LazyLock, OnceLock, RwLock};
+
+#[path = "rule_types.rs"]
+mod rule_types;
+use rule_types::{GrowCatalog, Profile};
+
+struct Table {
+    rows: Box<[Cell]>,
+    by_id: HashMap<Arc<str>, usize>,
+}
+struct Form {
+    row: usize,
+    custom: usize,
+    plays: Range<usize>,
+    effects: OnceLock<Cell>,
+    // The ordered captured operands can include structured grow rows, not just IDs.
+    // Use the borrowed slice on hits: no JSON key formatting or effect-tree clones.
+    captured: RwLock<HashMap<i32, HashMap<Box<[Cell]>, Arc<Cell>>>>,
+}
+struct Forms {
+    first: i32,
+    levels: Vec<(i32, usize)>,
+    // Include profiles from shadowed duplicate form rows, as captured upgrades
+    // can originate from any source row for this card ID.
+    source_profiles: Vec<usize>,
+}
+impl Forms {
+    fn exact(&self, up: i32) -> Option<usize> {
+        self.levels
+            .binary_search_by_key(&up, |&(level, _)| level)
+            .ok()
+            .map(|i| self.levels[i].1)
+    }
+}
+// Raw slice access is retained for callers inspecting wire metadata. Execution
+// walks the linked indices and does not materialize that slice.
+struct EffectList {
+    indices: Box<[usize]>,
+    rows: OnceLock<Box<[Cell]>>,
+}
+impl EffectList {
+    fn rows(&self, table: &Table) -> &[Cell] {
+        self.rows.get_or_init(|| {
+            self.indices
+                .iter()
+                .map(|&i| table.rows[i].clone())
+                .collect()
+        })
+    }
+}
+fn index_effect_lists(
+    table: &Table,
+    key: &str,
+    link: impl Fn(&str) -> Option<usize>,
+) -> HashMap<String, EffectList> {
+    table
+        .rows
+        .iter()
+        .map(|row| {
+            let indices = refs(&row[key], "id")
+                .into_iter()
+                .filter_map(&link)
+                .collect();
+            (
+                s(&row["id"]).to_owned(),
+                EffectList {
+                    indices,
+                    rows: OnceLock::new(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Immutable, versioned rule pack. Indices and derived forms are shared by all branches.
+pub struct Master {
+    tables: HashMap<String, Table>,
+    card_table: Table,
+    effect_table: Table,
+    programs: Box<[EffectProgram]>,
+    item_table: Table,
+    item_programs: Box<[EffectProgram]>,
+    // Dense execution spans omit missing references. The source plays remain
+    // available for the exact diagnostic when a span is shorter than its source.
+    play_indices: Box<[usize]>,
+    cards: HashMap<String, Forms>,
+    forms: Box<[Form]>,
+    profiles: Vec<Profile>,
+    grows: GrowCatalog,
+    item_effects: HashMap<String, EffectList>,
+    drink_effects: HashMap<String, EffectList>,
+    item_by_enchant: HashMap<String, usize>,
+    pub(crate) rules: Cell,
+    empty_custom: Cell,
+    pub(crate) selection: OnceLock<crate::selection::SelectionTables>,
+}
+
+pub(crate) fn grow_modifier(row: &Cell) -> Cell {
+    static EMPTY_TEXT: LazyLock<Cell> = LazyLock::new(|| Cell::from(""));
+    static EMPTY_IDS: LazyLock<Cell> = LazyLock::new(|| Cell::array(Vec::new()));
+    let field = |keys: &[&str]| {
+        keys.iter()
+            .map(|&key| &row[key])
+            .find(|v| !s(v).is_empty())
+            .unwrap_or(&EMPTY_TEXT)
+    };
+    let targets = |raw: &str, normalized: &str| {
+        let ids = if row[raw].is_array() {
+            &row[raw]
+        } else {
+            &row[normalized]
+        };
+        let list = match ids.as_array() {
+            Some(a) if a.iter().all(|v| !s(v).is_empty()) => return ids.clone(),
+            Some(a) => a.as_slice(),
+            None => std::slice::from_ref(ids),
+        };
+        // Same precedence as refs(ids, "id"), retaining the selected source atoms.
+        let selected: Vec<_> = list
+            .iter()
+            .filter_map(|v| {
+                if !s(v).is_empty() {
+                    Some(v)
+                } else if !s(&v["id"]).is_empty() {
+                    Some(&v["id"])
+                } else if !s(&v["__ref"]).is_empty() {
+                    Some(&v["__ref"])
+                } else {
+                    None
+                }
+            })
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            EMPTY_IDS.clone()
+        } else {
+            Cell::array(selected)
+        }
+    };
+    data!({"growEffectId":field(&["id","growEffectId"]),"growType":field(&["effectType","growType"]),
+        "value":n(&row["value"]),"effectId":field(&["playProduceExamEffectId","effectId"]),
+        "targetEffectIds":targets("targetPlayProduceExamEffectIds", "targetEffectIds"),
+        "statusEnchantId":field(&["produceCardStatusEnchantId","statusEnchantId"]),
+        "triggerId":field(&["playProduceExamTriggerId","playEffectProduceExamTriggerId","triggerId"]),
+        "targetTriggerIds":targets("targetPlayEffectProduceExamTriggerIds", "targetTriggerIds"),
+        "movePositionType":field(&["playMovePositionType","movePositionType"])})
+}
+
+impl Master {
+    /// Open from a `.gkmp` binary pack, raw JSON pack file, or directly from a master directory.
+    pub fn open(path: &std::path::Path) -> R<Self> {
+        if path.is_dir() {
+            let (bytes, _) = crate::master_pack::build_pack_bytes(path, 3)?;
+            return Self::from_bytes(&bytes);
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
+    /// Load either a `.gkmp` binary pack (starts with `GKMP`) or raw UTF-8 JSON pack.
+    pub fn from_bytes(bytes: &[u8]) -> R<Self> {
+        if bytes.starts_with(crate::master_pack::MASTER_PACK_MAGIC) {
+            let raw = crate::master_pack::decode_pack_bytes(bytes)?;
+            return Self::from_json(&raw);
+        }
+        Self::from_json(bytes)
+    }
+    pub fn from_json(bytes: &[u8]) -> R<Self> {
+        Self::from_pack(
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid rule pack: {e}"))?,
+        )
+    }
+    pub fn from_pack(mut pack: Cell) -> R<Self> {
+        let ver = n(&pack["version"]);
+        if (ver != 1 && ver != crate::master_pack::MASTER_PACK_VERSION as i32)
+            || !pack["rules"].is_object()
+        {
+            return Err("expected version 1 or 2 master pack with default rules".into());
+        }
+        let Cell::Object(data) = pack["tables"].take() else {
+            return Err("missing master tables".into());
+        };
+        let mut tables = HashMap::with_capacity(data.len());
+        for (name, rows) in data {
+            let Some(mut rows) = rows.into_array() else {
+                return Err(format!("master table {name} must be an array"));
+            };
+            let mut by_id = HashMap::with_capacity(rows.len());
+            for (i, row) in rows.iter_mut().enumerate() {
+                if name == "ProduceExamEffect" {
+                    if let Some(kind) = row["effectType"]
+                        .as_str()
+                        .filter(|v| !v.is_empty() && !v.starts_with("ProduceExamEffectType_"))
+                    {
+                        row["effectType"] = format!("ProduceExamEffectType_{kind}").into();
+                    }
+                }
+                if let Cell::String(id) = &row["id"] {
+                    by_id.insert(Arc::clone(id), i);
+                }
+            }
+            tables.insert(
+                name,
+                Table {
+                    rows: rows.into_boxed_slice(),
+                    by_id,
+                },
+            );
+        }
+        for key in [
+            "ExamSetting",
+            "ProduceCard",
+            "ProduceExamEffect",
+            "ProduceExamTrigger",
+            "ProduceExamStatusEnchant",
+            "ProduceCardStatusEnchant",
+            "ProduceCardGrowEffect",
+            "ProduceCardCustomize",
+            "ProduceCardSearch",
+            "ProduceCardPool",
+            "ProduceItem",
+            "ProduceItemEffect",
+            "ProduceDrink",
+            "ProduceDrinkEffect",
+            "ProduceExamGimmickEffectGroup",
+            "EffectGroup",
+            "ProduceEffect",
+            "ProduceExamAutoCardSelectEvaluation",
+            "ProduceExamAutoTriggerEvaluation",
+            "ProduceExamAutoPlayProduceCardEvaluation",
+        ] {
+            if !tables.contains_key(key) {
+                return Err(format!("missing master table {key}"));
+            }
+        }
+        let card_table = tables.remove("ProduceCard").unwrap();
+        let effect_table = tables.remove("ProduceExamEffect").unwrap();
+        let item_table = tables.remove("ProduceItemEffect").unwrap();
+        let (grows, path_by_id) = GrowCatalog::import(
+            &tables["ProduceCardGrowEffect"].rows,
+            &tables["ProduceCardCustomize"].rows,
+        );
+        let programs = effect_table
+            .rows
+            .iter()
+            .map(EffectProgram::compile)
+            .collect();
+        let item_programs = item_table.rows.iter().map(EffectProgram::compile).collect();
+        let item_effects =
+            index_effect_lists(&tables["ProduceItem"], "produceItemEffectIds", |id| {
+                item_table.by_id.get(id).copied()
+            });
+        let drinks = &tables["ProduceDrinkEffect"];
+        let drink_effects =
+            index_effect_lists(&tables["ProduceDrink"], "produceDrinkEffectIds", |id| {
+                let exam_id = drinks
+                    .by_id
+                    .get(id)
+                    .and_then(|&i| drinks.rows[i]["produceExamEffectId"].as_str())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(id);
+                effect_table.by_id.get(exam_id).copied()
+            });
+        let mut groups = HashMap::<Vec<usize>, usize>::new();
+        let mut profiles = Vec::new();
+        let mut cards = HashMap::<String, Forms>::new();
+        let mut forms = Vec::with_capacity(card_table.rows.len());
+        let mut play_indices = Vec::new();
+        for (i, row) in card_table.rows.iter().enumerate() {
+            let id = s(&row["id"]);
+            let up = n(&row["upgradeCount"]);
+            let paths: Vec<_> = refs(&row["produceCardCustomizeIds"], "id")
+                .into_iter()
+                .map(|id| path_by_id.get(id).copied().unwrap_or(0))
+                .collect();
+            let custom = *groups.entry(paths).or_insert_with_key(|paths| {
+                let i = profiles.len();
+                profiles.push(grows.profile(paths));
+                i
+            });
+            let start = play_indices.len();
+            play_indices.extend(arr(&row["playEffects"]).iter().filter_map(|p| {
+                effect_table
+                    .by_id
+                    .get(s(&p["produceExamEffectId"]))
+                    .copied()
+            }));
+            forms.push(Form {
+                row: i,
+                plays: start..play_indices.len(),
+                custom,
+                effects: OnceLock::new(),
+                captured: RwLock::default(),
+            });
+            let family = cards.entry(id.to_owned()).or_insert_with(|| Forms {
+                first: up,
+                levels: Vec::new(),
+                source_profiles: Vec::new(),
+            });
+            match family.levels.binary_search_by_key(&up, |&(n, _)| n) {
+                Ok(pos) => family.levels[pos].1 = i,
+                Err(pos) => family.levels.insert(pos, (up, i)),
+            }
+            if !family.source_profiles.contains(&custom) {
+                family.source_profiles.push(custom);
+            }
+        }
+        let item_by_enchant = item_table
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let id = r["produceExamStatusEnchantId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r["ProduceExamStatusEnchant"]["__ref"].as_str())?;
+                Some((id.to_owned(), i))
+            })
+            .collect();
+        Ok(Self {
+            card_table,
+            effect_table,
+            programs,
+            play_indices: play_indices.into_boxed_slice(),
+            forms: forms.into_boxed_slice(),
+            cards,
+            profiles,
+            grows,
+            item_by_enchant,
+            item_effects,
+            drink_effects,
+            item_table,
+            item_programs,
+            tables,
+            rules: pack["rules"].take(),
+            empty_custom: data!({"effects":[],"candidates":[],"modifiers":[],"ambiguous":false}),
+            selection: OnceLock::new(),
+        })
+    }
+    fn named_table(&self, name: &str) -> Option<&Table> {
+        match name {
+            "ProduceCard" => Some(&self.card_table),
+            "ProduceExamEffect" => Some(&self.effect_table),
+            "ProduceItemEffect" => Some(&self.item_table),
+            _ => self.tables.get(name),
+        }
+    }
+    pub fn table(&self, table: &str) -> &[Cell] {
+        self.named_table(table)
+            .map(|t| t.rows.as_ref())
+            .unwrap_or_default()
+    }
+    pub fn row(&self, table: &str, id: &str) -> &Cell {
+        self.named_table(table)
+            .and_then(|t| t.by_id.get(id).map(|i| &t.rows[*i]))
+            .unwrap_or(&Cell::Null)
+    }
+    pub(crate) fn captured_grows(
+        &self,
+        id: &str,
+        up: i32,
+        count: i32,
+        ids: &[Cell],
+        build: impl FnOnce() -> R<Cell>,
+    ) -> R<Arc<Cell>> {
+        let Some(form) = self.form(id, up) else {
+            return build().map(Arc::new);
+        };
+        if let Some(hit) = form
+            .captured
+            .read()
+            .unwrap()
+            .get(&count)
+            .and_then(|v| v.get(ids))
+        {
+            return Ok(Arc::clone(hit));
+        }
+        // A miss only blocks readers of this form; the builder reads immutable master rows.
+        let mut slots = form.captured.write().unwrap();
+        let variants = slots.entry(count).or_default();
+        if let Some(hit) = variants.get(ids) {
+            return Ok(Arc::clone(hit));
+        }
+        let value = Arc::new(build()?);
+        variants.insert(ids.into(), Arc::clone(&value));
+        Ok(value)
+    }
+    fn form(&self, id: &str, up: i32) -> Option<&Form> {
+        let forms = self.cards.get(id)?;
+        forms
+            .exact(up)
+            .or_else(|| forms.exact(forms.first))
+            .map(|i| &self.forms[i])
+    }
+    pub fn card(&self, id: &str, up: i32) -> &Cell {
+        self.form(id, up)
+            .map(|f| &self.card_table.rows[f.row])
+            .unwrap_or(&Cell::Null)
+    }
+    pub fn card_can_upgrade(&self, id: &str, up: i32) -> Option<bool> {
+        let forms = self.cards.get(id)?;
+        forms.exact(up).map(|_| forms.exact(up + 1).is_some())
+    }
+    fn resolved<'a>(&'a self, form: &'a Form) -> &'a Cell {
+        form.effects.get_or_init(|| {
+            let row = &self.card_table.rows[form.row];
+            let plays = arr(&row["playEffects"]);
+            let indices = &self.play_indices[form.plays.clone()];
+            let mut effects = Vec::with_capacity(indices.len());
+            let mut unresolved = Vec::new();
+            for (k, play) in plays.iter().enumerate() {
+                let index = if indices.len() == plays.len() {
+                    Some(indices[k])
+                } else {
+                    self.effect_index(s(&play["produceExamEffectId"]))
+                };
+                let Some(index) = index else {
+                    let id = s(&play["produceExamEffectId"]);
+                    unresolved.push(if play.is_null() {
+                        "<missing play effect payload>"
+                    } else if id.is_empty() {
+                        "<missing play effect id>"
+                    } else {
+                        id
+                    });
+                    continue;
+                };
+                let mut effect = self.effect_table.rows[index].clone();
+                let trigger = s(&play["produceExamTriggerId"]);
+                if !trigger.is_empty() {
+                    effect["_produceExamTriggerId"] = play["produceExamTriggerId"].clone();
+                }
+                effects.push(effect);
+            }
+            let mut resolved = data!({
+                "unresolved": unresolved,
+                "moveEffectIds": refs(&row["moveProduceExamEffectIds"], "produceExamEffectId"),
+            });
+            resolved["effects"] = Cell::array(effects);
+            resolved
+        })
+    }
+    pub fn card_effects(&self, id: &str, up: i32) -> &Cell {
+        self.form(id, up)
+            .map(|f| self.resolved(f))
+            .unwrap_or(&Cell::Null)
+    }
+    pub(crate) fn card_effect_views<'a>(
+        &'a self,
+        id: &str,
+        up: i32,
+    ) -> impl ExactSizeIterator<Item = EffectView<'a>> + Clone + 'a {
+        let (rows, indices) = self.form(id, up).map_or((&[][..], &[][..]), |form| {
+            (
+                arr(&self.resolved(form)["effects"]),
+                &self.play_indices[form.plays.clone()],
+            )
+        });
+        rows.iter()
+            .zip(indices)
+            .map(move |(row, &i)| self.programs[i].bind(row))
+    }
+    pub(crate) fn effect_index(&self, id: &str) -> Option<usize> {
+        self.effect_table.by_id.get(id).copied()
+    }
+    pub(crate) fn effect_at(&self, index: usize) -> EffectView<'_> {
+        self.programs[index].bind(&self.effect_table.rows[index])
+    }
+    pub(crate) fn effect_view(&self, id: &str) -> Option<EffectView<'_>> {
+        self.effect_index(id).map(|i| self.effect_at(i))
+    }
+    pub fn effect(&self, id: &str) -> &Cell {
+        self.effect_index(id)
+            .map(|i| &self.effect_table.rows[i])
+            .unwrap_or(&Cell::Null)
+    }
+    pub fn enchant(&self, id: &str) -> &Cell {
+        let r = self.row("ProduceExamStatusEnchant", id);
+        if r.is_null() {
+            self.row("ProduceCardStatusEnchant", id)
+        } else {
+            r
+        }
+    }
+    pub fn trigger(&self, id: &str) -> &Cell {
+        self.row("ProduceExamTrigger", id)
+    }
+    pub fn search(&self, id: &str) -> &Cell {
+        self.row("ProduceCardSearch", id)
+    }
+    pub fn grow(&self, id: &str) -> &Cell {
+        self.grows.get(id)
+    }
+    pub fn item_effects(&self, id: &str) -> &[Cell] {
+        self.item_effects
+            .get(id)
+            .map(|l| l.rows(&self.item_table))
+            .unwrap_or_default()
+    }
+    pub fn drink_effects(&self, id: &str) -> &[Cell] {
+        self.drink_effects
+            .get(id)
+            .map(|l| l.rows(&self.effect_table))
+            .unwrap_or_default()
+    }
+    pub(crate) fn consumable_effect_views<'a>(
+        &'a self,
+        id: &str,
+        drink: bool,
+    ) -> impl Iterator<Item = EffectView<'a>> + 'a {
+        let (table, programs, list) = if drink {
+            (
+                &self.effect_table,
+                &self.programs,
+                self.drink_effects.get(id),
+            )
+        } else {
+            (
+                &self.item_table,
+                &self.item_programs,
+                self.item_effects.get(id),
+            )
+        };
+        let indices = list.map(|l| l.indices.as_ref()).unwrap_or_default();
+        indices
+            .iter()
+            .map(move |&i| programs[i].bind(&table.rows[i]))
+    }
+    pub fn item_effect_for_enchant(&self, id: &str) -> &Cell {
+        self.item_by_enchant
+            .get(id)
+            .map(|i| &self.item_table.rows[*i])
+            .unwrap_or(&Cell::Null)
+    }
+    pub(crate) fn rebind_grows<'a>(
+        &'a self,
+        id: &str,
+        up: i32,
+        count: i32,
+        captured: &[&str],
+    ) -> R<Option<Vec<&'a str>>> {
+        let Some(form) = self.form(id, up) else {
+            return Ok(None);
+        };
+        let sources = self.cards[id]
+            .source_profiles
+            .iter()
+            .map(|&i| &self.profiles[i]);
+        self.grows
+            .rebind(sources, &self.profiles[form.custom], count, captured)
+            .map_err(|()| format!("ambiguous upgraded customization: {id}"))
+    }
+    pub fn customization(&self, id: &str, up: i32, count: i32, path: Option<i32>) -> &Cell {
+        if count == 0 {
+            return &self.empty_custom;
+        }
+        let Some(f) = self.form(id, up) else {
+            return &Cell::Null;
+        };
+        self.grows
+            .customization(&self.profiles[f.custom], count, path)
+    }
+}
