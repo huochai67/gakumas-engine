@@ -1,0 +1,408 @@
+//! Strict blind-play local Judge for `gakumas-bench`.
+//!
+//! Enforces strict information isolation:
+//!   - `public_obs()` sorts `obs.deck` canonically so the policy NEVER sees true deck order.
+//!   - `obs` never contains RNG state, seed, or private engine handles.
+//!   - Every policy action is checked against `obs.legal`; illegal actions are rejected.
+//!   - Interactive `Select` prompts are handled via `SELECT_REQUIRED` replay-from-parent.
+use crate::problem::{build_problem_engine, BenchMasterIndex, BenchProblem, ProblemRuntimeMeta};
+use engine_core::{arr, n, s, Cell, Engine, R};
+use serde_json::{Map, Value};
+
+#[derive(Clone)]
+struct PendingSelect {
+    parent_engine: Engine,
+    action_code: i32,
+    collected: Vec<Vec<usize>>,
+    min: usize,
+    max: usize,
+    candidates: Vec<Value>,
+}
+
+pub struct LocalJudge {
+    engine: Engine,
+    meta: ProblemRuntimeMeta,
+    pub loadout: Value,
+    step_index: usize,
+    pending: Option<PendingSelect>,
+}
+
+fn stance_name(ty: i32) -> Option<&'static str> {
+    match ty {
+        1 => Some("Concentration"),
+        2 => Some("Preservation"),
+        3 => Some("FullPower"),
+        4 => Some("OverPreservation"),
+        _ => None,
+    }
+}
+
+fn engine_status_to_uobs(kind: &str) -> Option<(&'static str, bool)> {
+    // Returns (uobs_name, is_permil_float)
+    match kind {
+        "concentration" => Some(("lesson_buff", false)),
+        "review" => Some(("review", false)),
+        "enthusiastic" => Some(("aggressive", false)),
+        "zeal" => Some(("enthusiastic", false)),
+        "antiDebuff" => Some(("anti_debuff", false)),
+        "parameterBuff" => Some(("parameter_buff", false)),
+        "parameterBuffPerTurn" => Some(("parameter_buff_multiple", false)),
+        "stanceLock" => Some(("stance_lock", false)),
+        "lessonDebuff" => Some(("lesson_debuff", false)),
+        "staminaConsumptionDown" => Some(("stamina_consumption_down", false)),
+        "staminaConsumptionAdd" => Some(("stamina_consumption_add", false)),
+        "staminaConsumptionDownFix" => Some(("stamina_consumption_down_fix", false)),
+        "staminaConsumptionAddFix" => Some(("stamina_consumption_add_fix", false)),
+        "blockRestriction" => Some(("block_restriction", false)),
+        "blockAddDown" => Some(("block_add_down", false)),
+        "blockAddDownFix" => Some(("block_add_down_fix", false)),
+        "staminaRecoverRestriction" => Some(("stamina_recover_restriction", false)),
+        "staminaRecoverAdd" => Some(("stamina_recover_add", false)),
+        "buffConsumptionAdd" => Some(("buff_consumption_add", false)),
+        "slump" => Some(("slump", false)),
+        "parameterDebuff" => Some(("gimmick_parameter_debuff", false)),
+        "drawDown" => Some(("card_draw_down", false)),
+        "lessonParameterMultiple" => Some(("lesson_parameter_multiple", true)),
+        "lessonMultipleDown" => Some(("lesson_parameter_multiple_down", true)),
+        "lessonBuffMultiple" => Some(("lesson_buff_multiple", true)),
+        "reviewMultiple" => Some(("review_multiple", true)),
+        "reviewCountAdd" => Some(("review_count_add", false)),
+        "fullPowerLessonAdditive" => Some(("full_power_lesson_multiple_add", true)),
+        "concentrationLessonAdditive" => Some(("concentration_lesson_multiple_add", true)),
+        "fullPowerPointAddFix" => Some(("full_power_point_add", false)),
+        "enthusiasticAddFix" => Some(("enthusiastic_add", false)),
+        "pride" => Some(("lesson_parameter_depend", false)),
+        "lessonBuffAdditive" => Some(("lesson_buff_gain_multiple", true)),
+        "parameterBuffAdditive" => Some(("parameter_buff_gain_multiple", true)),
+        "aggressiveAddMultiple" => Some(("aggressive_gain_multiple", true)),
+        "reviewAdditive" => Some(("review_gain_multiple", true)),
+        "lessonBuffAddFix" => Some(("lesson_buff_gain_fix", false)),
+        "aggressiveAddFix" => Some(("aggressive_gain_fix", false)),
+        "parameterBuffAddFix" => Some(("parameter_buff_gain_fix", false)),
+        "enthusiasticMultiple" => Some(("enthusiastic_gain_permil", true)),
+        "fullPowerPointAdditive" => Some(("full_power_point_gain_permil", true)),
+        _ => None,
+    }
+}
+
+fn card_cell_to_uobs(c: &Cell) -> Value {
+    let id = s(&c["id"]);
+    let u = n(&c["upgradeCount"]);
+    let customizes: Vec<Value> = arr(&c["_benchCustomizes"])
+        .iter()
+        .map(|pair| {
+            let a = arr(pair);
+            serde_json::json!([s(a.first().unwrap_or(&Cell::Null)), n(a.get(1).unwrap_or(&Cell::Null))])
+        })
+        .collect();
+    let mut grows: Vec<Value> = Vec::new();
+    for g in arr(&c["dynamicGrowEffectIds"]) {
+        if let Some(st) = g.as_str() {
+            grows.push(Value::String(st.to_owned()));
+        }
+    }
+    for g in arr(&c["addedGrows"]) {
+        let gid = s(&g["growEffectId"]);
+        if !gid.is_empty() {
+            grows.push(Value::String(gid.to_owned()));
+        }
+    }
+    let mut m = Map::new();
+    m.insert("id".into(), Value::String(id.to_owned()));
+    if u != 0 {
+        m.insert("u".into(), Value::from(u));
+    }
+    if !customizes.is_empty() {
+        m.insert("c".into(), Value::Array(customizes));
+    }
+    if !grows.is_empty() {
+        m.insert("g".into(), Value::Array(grows));
+    }
+    Value::Object(m)
+}
+
+fn card_sort_key(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+fn gen_combinations(n_items: usize, min_k: usize, max_k: usize, cap: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let max_k = max_k.min(n_items);
+    let min_k = min_k.min(max_k);
+    fn dfs(start: usize, n: usize, target: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>, cap: usize) {
+        if out.len() >= cap {
+            return;
+        }
+        if cur.len() == target {
+            out.push(cur.clone());
+            return;
+        }
+        for i in start..n {
+            if n - i < target - cur.len() {
+                break;
+            }
+            cur.push(i);
+            dfs(i + 1, n, target, cur, out, cap);
+            cur.pop();
+            if out.len() >= cap {
+                return;
+            }
+        }
+    }
+    for k in (min_k..=max_k).rev() {
+        let mut cur = Vec::with_capacity(k);
+        dfs(0, n_items, k, &mut cur, &mut out, cap);
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
+}
+
+impl LocalJudge {
+    pub fn new(idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32) -> R<Self> {
+        let (engine, meta) = build_problem_engine(idx, problem, seed)?;
+        Ok(Self {
+            engine,
+            meta,
+            loadout: problem.loadout.clone(),
+            step_index: 0,
+            pending: None,
+        })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.pending.is_none() && self.engine.is_finished()
+    }
+
+    pub fn score(&self) -> i32 {
+        self.engine.score_of()
+    }
+
+    /// Build a strictly public UIObs v1 observation (no seed, no RNG, sorted deck order!).
+    pub fn public_obs(&mut self) -> Value {
+        let snap = self.engine.snapshot(true);
+        let pool_uobs = |name: &str, sort: bool| -> Vec<Value> {
+            let mut list: Vec<Value> = arr(&snap["pools"][name])
+                .iter()
+                .map(card_cell_to_uobs)
+                .collect();
+            if sort {
+                list.sort_by_key(card_sort_key);
+            }
+            list
+        };
+
+        let mut drinks_expanded = Vec::new();
+        for d in &self.engine.drinks {
+            for _ in 0..d.uses.max(0) {
+                drinks_expanded.push(Value::String(d.id().to_owned()));
+            }
+        }
+
+        let mut statuses: Vec<Value> = Vec::new();
+        if self.engine.full_power_point > 0 {
+            statuses.push(serde_json::json!(["full_power_point", self.engine.full_power_point, -1]));
+        }
+        for st in arr(&snap["statuses"]) {
+            let kind = s(&st["kind"]);
+            let val = n(&st["value"]);
+            let turns = n(&st["turns"]);
+            if let Some((uobs_name, is_permil)) = engine_status_to_uobs(kind) {
+                let wire_val = if is_permil {
+                    Value::from(val as f64 / 1000.0)
+                } else {
+                    Value::from(val)
+                };
+                let wire_turns = if turns >= 999 { -1 } else { turns };
+                statuses.push(serde_json::json!([uobs_name, wire_val, wire_turns]));
+            }
+        }
+
+        let cur_turn = self.engine.turn;
+        let ench: Vec<Value> = self
+            .engine
+            .enchantments
+            .iter()
+            .filter(|e| !e.enchant_id().is_empty())
+            .map(|e| {
+                let rem_uses = e.remaining_uses().unwrap_or(-1);
+                let rem_turns = e
+                    .expires_turn()
+                    .map(|exp| (exp - cur_turn + 1).max(0))
+                    .unwrap_or(-1);
+                serde_json::json!([e.enchant_id(), rem_uses, rem_turns])
+            })
+            .collect();
+
+        let stance = stance_name(self.engine.stance.ty)
+            .map(|name| serde_json::json!([name, self.engine.stance.step]))
+            .unwrap_or(Value::Null);
+
+        let (legal, select_obj) = if let Some(p) = &self.pending {
+            let combos = gen_combinations(p.candidates.len(), p.min, p.max, 64);
+            let leg: Vec<Value> = combos
+                .into_iter()
+                .map(|c| serde_json::json!(["select", c]))
+                .collect();
+            let sel = serde_json::json!({
+                "min": p.min,
+                "max": p.max,
+                "cards": p.candidates,
+            });
+            (leg, Some(sel))
+        } else {
+            let mut leg = Vec::new();
+            for i in 0..self.engine.pools.hand.len() {
+                if self.engine.can_play_card(i).unwrap_or(false) {
+                    leg.push(serde_json::json!(["play", i]));
+                }
+            }
+            for (di, _) in drinks_expanded.iter().enumerate() {
+                leg.push(serde_json::json!(["drink", di]));
+            }
+            leg.push(serde_json::json!(["end"]));
+            (leg, None)
+        };
+
+        let mut obs = serde_json::json!({
+            "i": self.step_index,
+            "exam": {
+                "produce": self.meta.produce_id,
+                "idol": self.meta.idol_card_id,
+                "plan": self.meta.plan_num,
+                "step": self.meta.obs_step,
+                "turn": self.engine.turn,
+                "limit": self.engine.limit_turn,
+                "types": self.meta.turn_types_int,
+                "permil": self.meta.permils,
+            },
+            "num": {
+                "score": self.engine.score_of(),
+                "stamina": self.engine.stamina,
+                "max_stamina": self.engine.max_stamina,
+                "block": self.engine.block,
+                "plays": self.engine.play_count,
+                "playable": self.engine.remaining_plays(),
+            },
+            "stance": stance,
+            "hand": pool_uobs("hand", false),
+            "deck": pool_uobs("deck", true), // SORTED! Zero deck-order leakage!
+            "grave": pool_uobs("grave", false),
+            "hold": pool_uobs("hold", false),
+            "lost": pool_uobs("lost", false),
+            "drinks": drinks_expanded,
+            "status": statuses,
+            "ench": ench,
+            "legal": legal,
+        });
+        if let Some(sel) = select_obj {
+            obs.as_object_mut().unwrap().insert("select".into(), sel);
+        }
+        obs
+    }
+
+    /// Apply a policy action (`["play", idx]`, `["drink", idx]`, `["end"]`, or `["select", [...]]`).
+    pub fn step(&mut self, action: &Value) -> R<()> {
+        let arr_a = action.as_array().ok_or("action must be an array")?;
+        let op = arr_a.first().and_then(Value::as_str).ok_or("missing action op")?;
+
+        if let Some(mut pend) = self.pending.take() {
+            if op != "select" {
+                self.pending = Some(pend);
+                return Err(format!("expected `select` action, got `{op}`"));
+            }
+            let picks: Vec<usize> = arr_a
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or("select action missing index array")?
+                .iter()
+                .map(|v| v.as_u64().map(|x| x as usize).ok_or("invalid select index"))
+                .collect::<Result<Vec<_>, _>>()?;
+            pend.collected.push(picks);
+            let mut trial = pend.parent_engine.clone();
+            match trial.step_with_selects(pend.action_code, pend.collected.clone()) {
+                Ok(()) => {
+                    self.engine = trial;
+                    self.step_index += 1;
+                    return Ok(());
+                }
+                Err(e) if e.starts_with("SELECT_REQUIRED ") => {
+                    let next = parse_select_required(&e, pend.parent_engine, pend.action_code, pend.collected)?;
+                    self.pending = Some(next);
+                    self.step_index += 1;
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(format!("select replay failed: {e}"));
+                }
+            }
+        }
+
+        let action_code = match op {
+            "end" => -1i32,
+            "play" => {
+                let idx = arr_a.get(1).and_then(Value::as_u64).ok_or("play missing index")? as i32;
+                idx
+            }
+            "drink" => {
+                let obs_slot = arr_a.get(1).and_then(Value::as_u64).ok_or("drink missing slot")? as usize;
+                // Map expanded per-copy drink slot to deduped Engine.drinks slot
+                let mut cur = 0usize;
+                let mut found = None;
+                for (di, d) in self.engine.drinks.iter().enumerate() {
+                    let u = d.uses.max(0) as usize;
+                    if obs_slot < cur + u {
+                        found = Some(di);
+                        break;
+                    }
+                    cur += u;
+                }
+                let dedup = found.ok_or_else(|| format!("illegal drink slot {obs_slot}"))?;
+                -2 - (dedup as i32)
+            }
+            other => return Err(format!("illegal action op `{other}`")),
+        };
+
+        let parent = self.engine.clone();
+        let mut trial = self.engine.clone();
+        match trial.step_with_selects(action_code, Vec::new()) {
+            Ok(()) => {
+                self.engine = trial;
+                self.step_index += 1;
+                Ok(())
+            }
+            Err(e) if e.starts_with("SELECT_REQUIRED ") => {
+                let next = parse_select_required(&e, parent, action_code, Vec::new())?;
+                self.pending = Some(next);
+                self.step_index += 1;
+                Ok(())
+            }
+            Err(e) => Err(format!("action {action} failed: {e}")),
+        }
+    }
+}
+
+fn parse_select_required(
+    err: &str,
+    parent_engine: Engine,
+    action_code: i32,
+    collected: Vec<Vec<usize>>,
+) -> R<PendingSelect> {
+    let json_str = err
+        .strip_prefix("SELECT_REQUIRED ")
+        .ok_or("not a SELECT_REQUIRED error")?;
+    let cell: Cell = serde_json::from_str(json_str)
+        .map_err(|e| format!("parse SELECT_REQUIRED payload: {e}"))?;
+    let min = n(&cell["min"]).max(0) as usize;
+    let max = n(&cell["max"]).max(min as i32) as usize;
+    let candidates: Vec<Value> = arr(&cell["candidates"]).iter().map(card_cell_to_uobs).collect();
+    Ok(PendingSelect {
+        parent_engine,
+        action_code,
+        collected,
+        min,
+        max,
+        candidates,
+    })
+}

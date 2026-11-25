@@ -522,6 +522,65 @@ impl Engine {
     pub fn status_value_by_kind(&self, kind: &str) -> i32 {
         self.status_value(kind)
     }
+    pub fn next_rand_u32(state: &mut u32, bound: u32) -> u32 {
+        next_rand(state, bound)
+    }
+    pub fn remaining_plays(&self) -> i32 {
+        let base_left = (self.play_per_turn - self.base_plays_spent).max(0);
+        let extra = self.status_value("playableValueAdd").max(0);
+        base_left + extra
+    }
+    /// Run audition exam-entry pipeline: ExamStartExam enchants -> Initial-aware opening deal
+    /// -> support-card upgrades -> ExamStartTurn / ExamTurnTimer / StartExamPlay enchants.
+    pub fn fire_opening_audition_entry(&mut self) -> R {
+        self.x.in_turn_start = true;
+        let res = (|| -> R {
+            self.fire_phase_enchants(&["ProduceExamPhaseType_ExamStartExam"], &Cell::Null)?;
+            let count = self.draw_per_turn.max(1) as usize;
+            let mut initials = Vec::new();
+            let mut rest = Vec::new();
+            let deck_copy = std::mem::take(&mut self.pools.deck);
+            for c in deck_copy {
+                if self.is_initial_card(c)? {
+                    initials.push(c);
+                } else {
+                    rest.push(c);
+                }
+            }
+            initials.reverse();
+            let take_init = initials.len().min(count);
+            let fill = (count - take_init).min(rest.len());
+            let mut hand = Vec::with_capacity(take_init + fill);
+            hand.extend_from_slice(&initials[..take_init]);
+            hand.extend_from_slice(&rest[..fill]);
+            let mut new_deck = Vec::with_capacity(initials.len() - take_init + rest.len() - fill);
+            new_deck.extend_from_slice(&initials[take_init..]);
+            new_deck.extend_from_slice(&rest[fill..]);
+            self.pools.hand = hand;
+            self.pools.deck = new_deck;
+            if !self.pools.hand.is_empty() && !self.config.support_cards.is_empty() {
+                let dealt = self.pools.hand.clone();
+                self.check_support_card_upgrades(&dealt)?;
+            }
+            self.fire_phase_enchants(
+                &[
+                    "ProduceExamPhaseType_ExamStartTurn",
+                    "ProduceExamPhaseType_ExamTurnTimer",
+                    "ProduceExamPhaseType_StartExamPlay",
+                ],
+                &Cell::Null,
+            )?;
+            Ok(())
+        })();
+        self.x.in_turn_start = false;
+        res
+    }
+    /// Execute a command with explicit `Select` choices (`selects: []` probes whether a Select
+    /// prompt is required, returning `Err("SELECT_REQUIRED {...}")`).
+    pub fn step_with_selects(&mut self, action: i32, selects: Vec<Vec<usize>>) -> R {
+        self.set_choices(selects);
+        self.step(action)
+    }
     pub fn step(&mut self, action: i32) -> R {
         match action {
             -1 => self.end_turn_inner(false, true)?,

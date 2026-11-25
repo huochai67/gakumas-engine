@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/engine-core",
     "crates/engine-corpus",
+    "crates/engine-bench",
     "crates/engine-ffi",
     "crates/engine-cli",
 ]
@@ -22,6 +23,7 @@ sha2 = "0.10"
 rayon = "1.10"
 crossbeam-channel = "0.5"
 clap = { version = "4", features = ["derive"] }
+ureq = { version = "2", features = ["json"] }
 
 [profile.release]
 lto = "thin"

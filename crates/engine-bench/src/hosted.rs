@@ -1,0 +1,329 @@
+//! Online Hosted Evaluation client for `https://gakumas.wiki` (`gakumas-bench`).
+//!
+//! Anti-spam & safety guardrails:
+//!   - Reads `GKBENCH_TOKEN` from environment ONLY; never writes or logs the token.
+//!   - `--mode dev` (default) locks a single reusable debug `mergeKey` (`gakumas-engine-pimc-dev`,
+//!     fixed params, capped to <= 4 episodes by default) so repeated alignment checks overwrite
+//!     one single dev row without polluting the leaderboard.
+//!   - `--mode formal` requires explicit `confirm_formal = true`, a non-empty `family`, and `label`.
+//!   - Automatically clamps local think budget to leave safe RTT headroom below `step_seconds`.
+use crate::policy::{decide_action, ObsTracker, PimcConfig};
+use crate::problem::BenchMasterIndex;
+use crate::runner::{load_jsonl_rows, EpisodeRow};
+use engine_core::R;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_BASE_URL: &str = "https://gakumas.wiki";
+
+#[derive(Debug, Clone)]
+pub struct HostedConfig {
+    pub base_url: String,
+    pub mode: String, // "dev" | "formal"
+    pub confirm_formal: bool,
+    pub set: String,
+    pub label: String,
+    pub family: String,
+    pub seeds: usize,
+    pub step_seconds: f64,
+    pub max_episodes: usize,
+    pub only: Vec<String>,
+    pub resume_eval_id: Option<String>,
+    pub pimc: PimcConfig,
+}
+
+fn read_token() -> R<String> {
+    let tok = std::env::var("GKBENCH_TOKEN")
+        .map_err(|_| "GKBENCH_TOKEN environment variable is required for hosted eval".to_owned())?;
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return Err("GKBENCH_TOKEN is empty".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn api_request(
+    agent: &ureq::Agent,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> R<Value> {
+    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let req = agent
+        .request(method, &url)
+        .set("Authorization", &format!("Bearer {token}"));
+    let resp = match body {
+        Some(b) => req.send_json(b.clone()),
+        None => req.call(),
+    };
+    match resp {
+        Ok(r) => {
+            let text = r
+                .into_string()
+                .map_err(|e| format!("{method} {path} read body: {e}"))?;
+            serde_json::from_str(&text)
+                .map_err(|e| format!("{method} {path} invalid JSON: {e} ({text})"))
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Err(format!("{method} {path} -> HTTP {code}: {text}"))
+        }
+        Err(ureq::Error::Transport(e)) => Err(format!("{method} {path} transport error: {e}")),
+    }
+}
+
+pub fn run_hosted_eval(
+    idx: &BenchMasterIndex,
+    cfg: &HostedConfig,
+    out_path: Option<&Path>,
+) -> R<Vec<EpisodeRow>> {
+    let token = read_token()?;
+    let is_dev = cfg.mode == "dev";
+    if !is_dev && !cfg.confirm_formal {
+        return Err(
+            "formal hosted eval writes permanent leaderboard rows; pass `--confirm-formal` explicitly"
+                .into(),
+        );
+    }
+
+    // Clamp local thinking budget for safe network RTT headroom.
+    let max_safe_ms = ((cfg.step_seconds * 1000.0) - 1400.0).max(200.0) as u64;
+    let mut pimc = cfg.pimc.clone();
+    if pimc.budget_ms > max_safe_ms {
+        eprintln!(
+            "Clamping local PIMC budget {}ms -> {}ms to leave RTT headroom under step_seconds={}",
+            pimc.budget_ms, max_safe_ms, cfg.step_seconds
+        );
+        pimc.budget_ms = max_safe_ms;
+    }
+
+    let label = if is_dev {
+        "gakumas-engine-pimc-dev".to_owned()
+    } else {
+        cfg.label.clone()
+    };
+    let family = if cfg.family.is_empty() {
+        "gakumas-engine-pimc".to_owned()
+    } else {
+        cfg.family.clone()
+    };
+    let step_seconds = if is_dev { 5.0 } else { cfg.step_seconds };
+    let seeds = if is_dev { 1 } else { cfg.seeds.max(1) };
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build();
+
+    let (eval_id, slots): (String, Vec<Value>) = if let Some(ref eid) = cfg.resume_eval_id {
+        let info = api_request(&agent, &cfg.base_url, &token, "GET", &format!("/api/evals/{eid}"), None)?;
+        let pending = info
+            .get("pending")
+            .or_else(|| info.get("slots"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        eprintln!("Resumed hosted eval={eid}, pending_slots={}", pending.len());
+        (eid.clone(), pending)
+    } else {
+        let params = if is_dev {
+            // Fixed params so repeated dev checks always merge into the exact same single row!
+            serde_json::json!({ "channel": "dev", "engine": "gakumas-engine" })
+        } else {
+            serde_json::json!({
+                "mode": pimc.mode,
+                "worlds": pimc.worlds,
+                "budget_ms": pimc.budget_ms,
+                "threads": pimc.threads,
+                "level": pimc.level,
+                "inner_iter": pimc.inner_iter,
+            })
+        };
+        let mut eval_body = serde_json::json!({
+            "set": cfg.set,
+            "label": label,
+            "algo": format!("external:{label}"),
+            "step_seconds": step_seconds,
+            "seeds": seeds,
+            "params": params,
+            "about": {
+                "family": family,
+                "summary": "Pure-Rust gakumas-engine multi-threaded GNRPA+PIMC blind-play solver",
+                "detail": [
+                    "Strictly consumes UIObs v1 public observation and opening loadout only.",
+                    format!("Samples {} reshuffled worlds per step and solves via in-process multi-threaded Rust GNRPA ({}, {}ms/step).", pimc.worlds, pimc.mode, pimc.budget_ms),
+                ],
+                "sees": "screen",
+            },
+        });
+        if !cfg.only.is_empty() {
+            eval_body
+                .as_object_mut()
+                .unwrap()
+                .insert("only".into(), serde_json::json!(cfg.only));
+        }
+        let ev = api_request(&agent, &cfg.base_url, &token, "POST", "/api/evals", Some(&eval_body))?;
+        let eid = ev
+            .get("eval")
+            .and_then(Value::as_str)
+            .ok_or("POST /api/evals missing `eval` id")?
+            .to_owned();
+        let all_slots = ev
+            .get("slots")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        eprintln!(
+            "Created hosted eval={eid} mode={} label={label} total_slots={}",
+            cfg.mode,
+            all_slots.len()
+        );
+        (eid, all_slots)
+    };
+
+    let cap = if cfg.max_episodes > 0 {
+        cfg.max_episodes
+    } else if is_dev {
+        4
+    } else {
+        slots.len()
+    };
+    let run_slots = &slots[..slots.len().min(cap)];
+
+    let mut done_keys: HashSet<(String, usize)> = HashSet::new();
+    let mut rows = Vec::new();
+    if let Some(p) = out_path {
+        if p.is_file() {
+            rows = load_jsonl_rows(p)?;
+            for r in &rows {
+                done_keys.insert((r.id.clone(), r.slot));
+            }
+        }
+    }
+
+    for (si, slot_obj) in run_slots.iter().enumerate() {
+        let prob_id = slot_obj.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        let slot_num = slot_obj.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if done_keys.contains(&(prob_id.clone(), slot_num)) {
+            continue;
+        }
+        let ep_t0 = Instant::now();
+        let open = api_request(
+            &agent,
+            &cfg.base_url,
+            &token,
+            "POST",
+            &format!("/api/evals/{eval_id}/episodes"),
+            Some(&serde_json::json!({ "id": prob_id, "slot": slot_num })),
+        )?;
+        let ep_id = open
+            .get("episode")
+            .and_then(Value::as_str)
+            .ok_or("POST episodes missing `episode` id")?
+            .to_owned();
+        let mut obs = open.get("obs").cloned().unwrap_or(Value::Null);
+        let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
+        let mut tracked = ObsTracker::default();
+        let mut world_rng: u32 = 0x574f_524c ^ ((slot_num as u32).wrapping_mul(0x9e37_79b9));
+        let mut step_ms = Vec::new();
+        let mut total_rollouts = 0u64;
+        let mut final_score = 0i32;
+        let mut finished = false;
+        let mut err_msg = None;
+
+        for _ in 0..300 {
+            tracked.observe(&obs);
+            let dec = match decide_action(idx, &obs, &loadout, &tracked, &mut world_rng, &pimc) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
+                    err_msg = Some(e);
+                    break;
+                }
+            };
+            step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
+            total_rollouts += dec.rollouts;
+            let rep = match api_request(
+                &agent,
+                &cfg.base_url,
+                &token,
+                "POST",
+                &format!("/api/episodes/{ep_id}/step"),
+                Some(&serde_json::json!({
+                    "action": dec.action,
+                    "meta": dec.meta,
+                    "client_ms": (dec.elapsed_ms * 100.0).round() / 100.0,
+                })),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
+                    err_msg = Some(e);
+                    break;
+                }
+            };
+            if rep.get("done").and_then(Value::as_bool).unwrap_or(false) {
+                finished = true;
+                final_score = rep
+                    .pointer("/final/score")
+                    .or_else(|| rep.get("score"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32;
+                break;
+            }
+            obs = rep.get("obs").cloned().unwrap_or(Value::Null);
+        }
+
+        let row = EpisodeRow {
+            id: prob_id.clone(),
+            slot: slot_num,
+            seed: 0,
+            plan: String::new(),
+            stage: String::new(),
+            score: final_score,
+            finished,
+            steps: step_ms.len(),
+            errors: usize::from(err_msg.is_some()),
+            illegal: 0,
+            over_steps: 0,
+            rollouts: total_rollouts,
+            elapsed_ms: ep_t0.elapsed().as_secs_f64() * 1000.0,
+            step_ms,
+            error: err_msg,
+        };
+        if let Some(p) = out_path {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut f, &row).map_err(|e| e.to_string())?;
+            f.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        eprintln!(
+            "[hosted {:>3}/{}] {}#{} score={:<7} steps={:<2} {:.2}s{}",
+            si + 1,
+            run_slots.len(),
+            row.id,
+            row.slot,
+            row.score,
+            row.steps,
+            ep_t0.elapsed().as_secs_f64(),
+            row.error.as_deref().map(|e| format!(" ERR={e}")).unwrap_or_default()
+        );
+        rows.push(row);
+    }
+
+    Ok(rows)
+}

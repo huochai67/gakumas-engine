@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 engine-core = { path = "../engine-core" }
 engine-corpus = { path = "../engine-corpus" }
+engine-bench = { path = "../engine-bench" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

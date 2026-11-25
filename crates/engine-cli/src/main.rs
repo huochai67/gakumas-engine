@@ -6,10 +6,16 @@
 //!   - `solve`                        Open-info multi-threaded GNRPA solver
 //!   - `bench`                        Multi-threaded fork+step / fork+line throughput benchmark
 use clap::{Parser, Subcommand};
+use engine_bench::{
+    generate_cases, load_cases, load_jsonl_rows, load_problems, print_comparison_report,
+    run_hosted_eval, run_offline_eval, run_offline_oracle, BenchMasterIndex, HostedConfig,
+    PimcConfig, DEFAULT_BASE_URL,
+};
 use engine_core::{master_pack, Engine, Master, R};
 use engine_corpus::{
     audit_archive, audit_directory, extract_clean_opening, pack_directory, GkcArchive, PackOptions,
 };
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -97,6 +103,169 @@ enum Commands {
         /// Thread counts to benchmark (e.g. `1,6,12,24`)
         #[arg(long, default_value = "1,6,12,24")]
         threads: String,
+    },
+    /// `gakumas-bench` blind-play evaluation, oracle generator, comparator & hosted runner
+    Gkbench {
+        #[command(subcommand)]
+        action: GkbenchCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum GkbenchCmd {
+    /// Run local offline blind-play evaluation (strict publicObs isolation)
+    Eval {
+        /// Path to gakumas-bench problem JSON (`hif-problems.json`, etc.)
+        #[arg(short, long)]
+        problems: PathBuf,
+        /// Path to `.gkmp` master pack (built with Produce/IdolCard/SupportCard/Audition tables) or master dir
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Optional case list JSON (`dev.json`, `core.json`)
+        #[arg(short, long)]
+        cases: Option<PathBuf>,
+        /// Use only core problems when `--cases` is omitted
+        #[arg(long, default_value_t = true)]
+        core_only: bool,
+        /// Seeds per problem when `--cases` is omitted
+        #[arg(long, default_value_t = 2)]
+        seeds: usize,
+        /// Optional limit on episodes to run
+        #[arg(long)]
+        limit: Option<usize>,
+        /// PIMC mode (`hybrid` | `vote` | `eval`)
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+        /// Think budget per step in milliseconds
+        #[arg(short, long, default_value_t = 300)]
+        budget_ms: u64,
+        /// Sampled worlds per step
+        #[arg(short, long, default_value_t = 16)]
+        worlds: usize,
+        /// Worker threads per decision
+        #[arg(short = 'j', long, default_value_t = 16)]
+        threads: usize,
+        /// GNRPA nesting level (1 or 2)
+        #[arg(long, default_value_t = 2)]
+        level: u8,
+        /// Inner NRPA iterations
+        #[arg(long, default_value_t = 20)]
+        inner: usize,
+        /// Optional step timeout limit in seconds (counts `over_steps`)
+        #[arg(long)]
+        step_seconds: Option<f64>,
+        /// Output JSONL file path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Resume from existing `--out` JSONL
+        #[arg(long)]
+        resume: bool,
+        /// Optional oracle JSONL for `geo_vs_oracle` report
+        #[arg(long)]
+        oracle: Option<PathBuf>,
+        /// Optional baseline JSONL for `geo_vs_base` report
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Label shown in report
+        #[arg(long, default_value = "rust-gnrpa-pimc")]
+        label: String,
+    },
+    /// Generate local open-information GNRPA oracle upper-bound JSONL
+    Oracle {
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        #[arg(short, long)]
+        cases: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        core_only: bool,
+        #[arg(long, default_value_t = 2)]
+        seeds: usize,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(short, long, default_value_t = 1500)]
+        budget_ms: u64,
+        #[arg(short = 'j', long, default_value_t = 16)]
+        threads: usize,
+        #[arg(long, default_value_t = 2)]
+        level: u8,
+        #[arg(long, default_value_t = 20)]
+        inner: usize,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Compare a candidate JSONL run against oracle and/or baseline JSONL
+    Compare {
+        /// Candidate JSONL file
+        candidate: PathBuf,
+        /// Optional oracle JSONL file
+        #[arg(long)]
+        oracle: Option<PathBuf>,
+        /// Optional baseline JSONL file
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long, default_value = "candidate")]
+        label: String,
+        #[arg(long, default_value = "baseline")]
+        baseline_label: String,
+    },
+    /// Run online hosted evaluation against `https://gakumas.wiki` (requires GKBENCH_TOKEN env var)
+    Hosted {
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Server base URL
+        #[arg(long, default_value = DEFAULT_BASE_URL)]
+        base_url: String,
+        /// `dev` (safe fixed mergeKey, max 4 eps) or `formal` (requires `--confirm-formal`)
+        #[arg(long, default_value = "dev")]
+        mode: String,
+        /// Explicit confirmation required for `--mode formal`
+        #[arg(long)]
+        confirm_formal: bool,
+        /// Problem set (`hif` | `nia` | `hajime`)
+        #[arg(long, default_value = "hif")]
+        set: String,
+        /// Run label (ignored in `dev` mode which locks `gakumas-engine-pimc-dev`)
+        #[arg(long, default_value = "gakumas-engine-pimc-v1")]
+        label: String,
+        /// Leaderboard family grouping
+        #[arg(long, default_value = "gakumas-engine-pimc")]
+        family: String,
+        /// Seeds per problem (`formal` mode)
+        #[arg(long, default_value_t = 8)]
+        seeds: usize,
+        /// Per-step server limit in seconds
+        #[arg(long, default_value_t = 5.0)]
+        step_seconds: f64,
+        /// Max episodes to run (0 = default: 4 in dev, all in formal)
+        #[arg(long, default_value_t = 0)]
+        max_episodes: usize,
+        /// Comma-separated problem IDs to restrict to
+        #[arg(long, default_value = "")]
+        only: String,
+        /// Resume an existing hosted eval ID
+        #[arg(long)]
+        resume: Option<String>,
+        /// PIMC search mode (`hybrid` | `vote` | `eval`)
+        #[arg(long, default_value = "hybrid")]
+        pimc_mode: String,
+        /// Local think budget per step in ms (auto-clamped for RTT headroom)
+        #[arg(short, long, default_value_t = 3000)]
+        budget_ms: u64,
+        #[arg(short, long, default_value_t = 16)]
+        worlds: usize,
+        #[arg(short = 'j', long, default_value_t = 16)]
+        threads: usize,
+        #[arg(long, default_value_t = 2)]
+        level: u8,
+        #[arg(long, default_value_t = 20)]
+        inner: usize,
+        /// Optional local JSONL log path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -456,6 +625,185 @@ fn run() -> R<i32> {
             threads,
         } => {
             run_bench(&input, &master, openings, reps, &threads)?;
+            Ok(0)
+        }
+        Commands::Gkbench { action } => run_gkbench(action),
+    }
+}
+
+fn run_gkbench(action: GkbenchCmd) -> R<i32> {
+    match action {
+        GkbenchCmd::Eval {
+            problems,
+            master,
+            cases,
+            core_only,
+            seeds,
+            limit,
+            mode,
+            budget_ms,
+            worlds,
+            threads,
+            level,
+            inner,
+            step_seconds,
+            out,
+            resume,
+            oracle,
+            baseline,
+            label,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let idx = BenchMasterIndex::build(master);
+            let prob_list = load_problems(&problems)?;
+            let mut case_list = if let Some(cp) = cases {
+                load_cases(&cp)?
+            } else {
+                generate_cases(&prob_list, core_only, seeds)
+            };
+            if let Some(lim) = limit {
+                case_list.truncate(lim);
+            }
+            let prob_map: HashMap<String, _> =
+                prob_list.into_iter().map(|p| (p.id.clone(), p)).collect();
+            let cfg = PimcConfig {
+                mode,
+                budget_ms,
+                worlds,
+                threads,
+                level,
+                inner_iter: inner,
+            };
+            let rows = run_offline_eval(
+                &idx,
+                &prob_map,
+                &case_list,
+                &cfg,
+                step_seconds.map(|s| s * 1000.0),
+                out.as_deref(),
+                resume,
+            )?;
+            let orc = oracle.as_deref().map(load_jsonl_rows).transpose()?;
+            let base = baseline.as_deref().map(load_jsonl_rows).transpose()?;
+            print_comparison_report(
+                &label,
+                &rows,
+                orc.as_deref(),
+                base.as_deref().map(|b| ("baseline", b)),
+            );
+            Ok(0)
+        }
+        GkbenchCmd::Oracle {
+            problems,
+            master,
+            cases,
+            core_only,
+            seeds,
+            limit,
+            budget_ms,
+            threads,
+            level,
+            inner,
+            out,
+            resume,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let idx = BenchMasterIndex::build(master);
+            let prob_list = load_problems(&problems)?;
+            let mut case_list = if let Some(cp) = cases {
+                load_cases(&cp)?
+            } else {
+                generate_cases(&prob_list, core_only, seeds)
+            };
+            if let Some(lim) = limit {
+                case_list.truncate(lim);
+            }
+            let prob_map: HashMap<String, _> =
+                prob_list.into_iter().map(|p| (p.id.clone(), p)).collect();
+            let rows = run_offline_oracle(
+                &idx,
+                &prob_map,
+                &case_list,
+                budget_ms,
+                threads,
+                level,
+                inner,
+                Some(&out),
+                resume,
+            )?;
+            print_comparison_report("oracle", &rows, None, None);
+            Ok(0)
+        }
+        GkbenchCmd::Compare {
+            candidate,
+            oracle,
+            baseline,
+            label,
+            baseline_label,
+        } => {
+            let rows = load_jsonl_rows(&candidate)?;
+            let orc = oracle.as_deref().map(load_jsonl_rows).transpose()?;
+            let base = baseline.as_deref().map(load_jsonl_rows).transpose()?;
+            print_comparison_report(
+                &label,
+                &rows,
+                orc.as_deref(),
+                base.as_deref().map(|b| (baseline_label.as_str(), b)),
+            );
+            Ok(0)
+        }
+        GkbenchCmd::Hosted {
+            master,
+            base_url,
+            mode,
+            confirm_formal,
+            set,
+            label,
+            family,
+            seeds,
+            step_seconds,
+            max_episodes,
+            only,
+            resume,
+            pimc_mode,
+            budget_ms,
+            worlds,
+            threads,
+            level,
+            inner,
+            out,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let idx = BenchMasterIndex::build(master);
+            let only_vec: Vec<String> = only
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let cfg = HostedConfig {
+                base_url,
+                mode,
+                confirm_formal,
+                set,
+                label,
+                family,
+                seeds,
+                step_seconds,
+                max_episodes,
+                only: only_vec,
+                resume_eval_id: resume,
+                pimc: PimcConfig {
+                    mode: pimc_mode,
+                    budget_ms,
+                    worlds,
+                    threads,
+                    level,
+                    inner_iter: inner,
+                },
+            };
+            let rows = run_hosted_eval(&idx, &cfg, out.as_deref())?;
+            print_comparison_report("hosted", &rows, None, None);
             Ok(0)
         }
     }

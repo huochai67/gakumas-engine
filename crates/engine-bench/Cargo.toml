@@ -1,0 +1,14 @@
+[package]
+name = "engine-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+engine-corpus = { path = "../engine-corpus" }
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+ureq.workspace = true

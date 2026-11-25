@@ -155,6 +155,15 @@ pub struct Scheduled {
 }
 
 impl Enchant {
+    pub fn enchant_id(&self) -> &str {
+        self.rule.as_deref().map_or("", |r| r.id.as_ref())
+    }
+    pub fn remaining_uses(&self) -> Option<i32> {
+        self.charges
+    }
+    pub fn expires_turn(&self) -> Option<i32> {
+        self.rule.as_deref().and_then(|r| r.expires_turn)
+    }
     pub(crate) fn new(rule: EnchantRule, registered_turn: i32, charges: Option<i32>) -> Self {
         Self {
             rule: Some(Arc::new(rule)),

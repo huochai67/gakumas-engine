@@ -42,7 +42,15 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "ProduceExamAutoPlayProduceCardEvaluation",
 ];
 
-pub const OPTIONAL_TABLES: &[&str] = &["ProduceCustomizeItem"];
+pub const OPTIONAL_TABLES: &[&str] = &[
+    "ProduceCustomizeItem",
+    "Produce",
+    "IdolCard",
+    "SupportCard",
+    "MemoryAbility",
+    "ProduceSkill",
+    "ProduceStepAuditionDifficulty",
+];
 
 #[derive(Debug, Clone)]
 pub struct MasterPackHeader {

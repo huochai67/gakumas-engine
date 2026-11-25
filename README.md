@@ -19,6 +19,7 @@ gakumas-engine/
 └── crates/
     ├── engine-core/            # 核心状态机、MasterPack (.gkmp) 编译器/加载器、GNRPA/PIMC 求解器
     ├── engine-corpus/          # .gkc Zstd 语料归档、ProduceHistory protobuf 解码、开局提取、纯 Rust 严格审计
+    ├── engine-bench/           # gakumas-bench 盲牌评测套件（本地 Judge、PIMC 策略、Oracle/统计对比、Hosted 客户端）
     ├── engine-ffi/             # C ABI 动态库 (cdylib: gakumas_engine)
     └── engine-cli/             # 统一命令行工具 `gakumas`
 ```
@@ -123,6 +124,27 @@ cargo test --release --workspace
 
 # 多线程 fork+step / fork+line 吞吐测试
 .\target\release\gakumas.exe bench data\review.gkc -m data\master.gkmp --openings 8 --reps 400 --threads 1,6,12,24
+```
+
+### 5. `gakumas-bench` 盲牌评测套件（`gkbench`）
+
+内置严格信息隔离的本地盲牌 Judge（`obs.deck` 规范化排序，策略层无法看到真实牌序与种子）、纯 Rust GNRPA+PIMC 策略、Oracle 上限生成、统计对比器（`geo_vs_oracle ± SE`、配对胜率、按流派分层、分位耗时）以及带防刷屏护栏的 `gakumas.wiki` Hosted 评测客户端：
+
+```powershell
+# 1. 本地离线盲牌评测（支持 --resume 断点续跑、--oracle / --baseline 自动出统计报告）
+.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c data\bench\dev.json --budget-ms 300 --worlds 16 -j 16 --out data\bench\dev-300ms.jsonl --oracle data\bench\oracle-core.jsonl --baseline data\bench\v0-dev.jsonl
+
+# 2. 生成本地明牌 GNRPA Oracle 上限
+.\target\release\gakumas.exe gkbench oracle -p data\bench\hif-problems.json -m data\master.gkmp -c data\bench\dev.json --budget-ms 1500 -j 16 -o data\bench\oracle-dev.jsonl
+
+# 3. 任意两份 JSONL 结果统计对比
+.\target\release\gakumas.exe gkbench compare data\bench\dev-300ms.jsonl --oracle data\bench\oracle-core.jsonl --baseline data\bench\v0-dev.jsonl
+
+# 4. 线上 Hosted 对齐验证（默认 --mode dev 锁定单一 mergeKey 最多 4 局，不污染榜单；读取环境变量 GKBENCH_TOKEN）
+.\target\release\gakumas.exe gkbench hosted -m data\master.gkmp --mode dev --set hif --budget-ms 3000 --worlds 16 -j 16
+
+# 5. 正式榜单提交（必须显式传 --mode formal --confirm-formal）
+.\target\release\gakumas.exe gkbench hosted -m data\master.gkmp --mode formal --confirm-formal --set hif --seeds 8 --label gakumas-engine-pimc-v1 --family gakumas-engine-pimc --budget-ms 3000 --worlds 16 -j 16 --out data\bench\hosted-v1.jsonl
 ```
 
 ---
