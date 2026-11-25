@@ -26,7 +26,7 @@ impl Default for PimcConfig {
         Self {
             mode: "hybrid".into(),
             budget_ms: 300,
-            worlds: 16,
+            worlds: 0, // 0 = auto dynamic scaling (24w@200ms, 32w@300ms, 64w@1000ms, 96w@2500ms)
             threads: 16,
             level: 2,
             inner_iter: 20,
@@ -1023,7 +1023,22 @@ pub fn decide_action(
     let deck_len = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
     let grave_len = obs.get("grave").and_then(Value::as_array).map_or(0, Vec::len);
     let deterministic = deck_len <= 1 && grave_len == 0;
-    let w_count = if deterministic { 1 } else { cfg.worlds.max(1) };
+    let w_count = if deterministic {
+        1
+    } else if cfg.worlds == 0 {
+        // Dynamic world scaling with thinking budget (kills fixed-16w saturation at >=500ms).
+        if cfg.budget_ms <= 250 {
+            24
+        } else if cfg.budget_ms <= 500 {
+            32
+        } else if cfg.budget_ms <= 1200 {
+            64
+        } else {
+            96
+        }
+    } else {
+        cfg.worlds.max(1)
+    };
     let mut world_seeds = Vec::with_capacity(w_count);
     for _ in 0..w_count {
         let mut s = *world_rng;

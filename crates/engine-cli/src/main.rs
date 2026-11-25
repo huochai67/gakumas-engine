@@ -139,8 +139,8 @@ enum GkbenchCmd {
         /// Think budget per step in milliseconds
         #[arg(short, long, default_value_t = 300)]
         budget_ms: u64,
-        /// Sampled worlds per step
-        #[arg(short, long, default_value_t = 16)]
+        /// Sampled worlds per step (0 = auto dynamic scaling with budget)
+        #[arg(short, long, default_value_t = 0)]
         worlds: usize,
         /// Worker threads per decision
         #[arg(short = 'j', long, default_value_t = 16)]
@@ -249,13 +249,14 @@ enum GkbenchCmd {
         /// Resume an existing hosted eval ID
         #[arg(long)]
         resume: Option<String>,
-        /// PIMC search mode (`hybrid` | `vote` | `eval`)
+        /// PIMC search mode (`hybrid` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         pimc_mode: String,
         /// Local think budget per step in ms (auto-clamped for RTT headroom)
         #[arg(short, long, default_value_t = 3000)]
         budget_ms: u64,
-        #[arg(short, long, default_value_t = 16)]
+        /// Sampled worlds per step (0 = auto dynamic scaling with budget)
+        #[arg(short, long, default_value_t = 0)]
         worlds: usize,
         #[arg(short = 'j', long, default_value_t = 16)]
         threads: usize,
