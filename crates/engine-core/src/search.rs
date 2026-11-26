@@ -1166,6 +1166,85 @@ pub fn pimc_search_board(
     .unwrap_or_else(|_| legal_actions.first().copied().unwrap_or(-1))
 }
 
+/// Single-threaded paired-CRN multi-world action evaluator for 24-thread counterfactual data generation.
+/// Evaluates EVERY legal action on the exact same `world_seeds` and returns `mean_ln_score` per action.
+pub fn eval_actions_fast_pimc(
+    base: &Engine,
+    legal_actions: &[i32],
+    world_seeds: &[u32],
+    ms_per_action_world: u64,
+    level: u8,
+    inner_iter: usize,
+) -> Vec<f32> {
+    let n_act = legal_actions.len();
+    if n_act == 0 {
+        return Vec::new();
+    }
+    let slice_ms = ms_per_action_world.max(2);
+    let mut sum_ln = vec![0.0f64; n_act];
+    let mut cnt = vec![0usize; n_act];
+    for &wsd in world_seeds {
+        let world = sample_world(base, wsd);
+        for (ai, &act) in legal_actions.iter().enumerate() {
+            let forced = [act];
+            let deadline = Instant::now() + Duration::from_millis(slice_ms);
+            let sd = wsd.wrapping_mul(2654435761) ^ ((ai as u32 + 1).wrapping_mul(0x9e37_79b9));
+            let (best, _) = search_world_gnrpa(&world, sd, deadline, level, inner_iter, Some(&forced));
+            if best.rank.score > i32::MIN {
+                sum_ln[ai] += (best.rank.score.max(1) as f64).ln();
+                cnt[ai] += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n_act);
+    for i in 0..n_act {
+        out.push(if cnt[i] > 0 {
+            (sum_ln[i] / cnt[i] as f64) as f32
+        } else {
+            0.0
+        });
+    }
+    out
+}
+
+/// Optional `GKNet` Policy + Advantage + Value guidance for `nn`, `nn-1step`, and `nn-hybrid` modes.
+pub struct NnGuidance<'a> {
+    pub net: &'a crate::nn::GkNet,
+    pub vocab: &'a crate::nn::NnVocab,
+    pub val_weight: f32,
+    pub pol_weight: f32,
+}
+
+/// Evaluate 1-step post-action expected value `E_w[V_nn(s_after_a)]` across up to `n_worlds` worlds.
+fn nn_eval_post_actions(
+    worlds: &[Engine],
+    actions: &[i32],
+    nn: &NnGuidance<'_>,
+    n_worlds: usize,
+) -> Vec<f32> {
+    let nw = n_worlds.clamp(1, worlds.len());
+    let mut out = Vec::with_capacity(actions.len());
+    for &act in actions {
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for w in worlds.iter().take(nw) {
+            let mut trial = w.clone();
+            if trial.step(act).is_ok() {
+                let v = if trial.is_finished() {
+                    (trial.score_of().max(1) as f32).ln()
+                } else {
+                    let st = nn.vocab.extract_state(&mut trial, None);
+                    nn.net.forward(&st).1
+                };
+                sum += v;
+                cnt += 1;
+            }
+        }
+        out.push(if cnt > 0 { sum / cnt as f32 } else { 0.0 });
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pimc_search_on_board(
     base: &Engine,
@@ -1177,6 +1256,33 @@ pub fn pimc_search_on_board(
     level: u8,
     inner_iter: usize,
     t0: Instant,
+) -> R<Cell> {
+    pimc_search_on_board_nn(
+        base,
+        legal_actions,
+        world_seeds,
+        budget_ms,
+        threads,
+        mode,
+        level,
+        inner_iter,
+        t0,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pimc_search_on_board_nn(
+    base: &Engine,
+    legal_actions: &[i32],
+    world_seeds: &[u32],
+    budget_ms: u64,
+    threads: usize,
+    mode: &str,
+    level: u8,
+    inner_iter: usize,
+    t0: Instant,
+    nn: Option<&NnGuidance<'_>>,
 ) -> R<Cell> {
     if legal_actions.is_empty() {
         return Err("pimc_search requires at least one legal action".into());
@@ -1202,6 +1308,110 @@ pub fn pimc_search_on_board(
     let mode = if mode.is_empty() { "hybrid" } else { mode };
     let level = level.clamp(1, 2);
     let inner_iter = inner_iter.clamp(4, 64);
+
+    // Pure GKNet policy / advantage mode (`< 0.1ms/step`, zero rollouts)
+    if mode == "nn" {
+        let g = nn.ok_or("mode `nn` requires --nn-model")?;
+        let mut root_clone = base.clone();
+        let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
+        let (logits, advs, root_v) = g.net.forward_v2(&st);
+        let logp = crate::nn::GkNet::log_softmax(&logits);
+        let mut best_i = 0usize;
+        let mut best_sc = f32::NEG_INFINITY;
+        for i in 0..legal_actions.len() {
+            let sc = if g.net.has_adv_head && g.val_weight.abs() > 1e-6 {
+                g.val_weight * advs[i] + g.pol_weight * logp[i]
+            } else {
+                logits[i]
+            };
+            if sc > best_sc {
+                best_sc = sc;
+                best_i = i;
+            }
+        }
+        return Ok(data!({
+            "action": legal_actions[best_i],
+            "mode": if g.net.has_adv_head && g.val_weight.abs() > 1e-6 { "nn-adv" } else { "nn" },
+            "earlyStop": true,
+            "worlds": 0,
+            "rollouts": 0,
+            "steps": 0,
+            "rootVal": root_v as f64,
+            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
+        }));
+    }
+
+    // UIHorizon-style 1-step exact lookahead (`~2-4ms/step`, zero rollouts)
+    if mode == "nn-1step" {
+        let g = nn.ok_or("mode `nn-1step` requires --nn-model")?;
+        let mut root_clone = base.clone();
+        let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
+        let (logits, root_v) = g.net.forward(&st);
+        let log_probs = crate::nn::GkNet::log_softmax(&logits);
+        let n_w = world_seeds.len().min(8);
+        let worlds: Vec<Engine> = world_seeds[..n_w]
+            .iter()
+            .map(|&sd| sample_world(base, sd))
+            .collect();
+        let v_after = nn_eval_post_actions(&worlds, legal_actions, g, n_w);
+        let mut best_i = 0usize;
+        let mut best_sc = f32::NEG_INFINITY;
+        for i in 0..legal_actions.len() {
+            let sc = g.val_weight * v_after[i] + g.pol_weight * log_probs[i];
+            if sc > best_sc {
+                best_sc = sc;
+                best_i = i;
+            }
+        }
+        return Ok(data!({
+            "action": legal_actions[best_i],
+            "mode": "nn-1step",
+            "earlyStop": true,
+            "worlds": n_w as i32,
+            "rollouts": 0,
+            "steps": 0,
+            "rootVal": root_v as f64,
+            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
+        }));
+    }
+
+    // Precompute root GKNet log-probabilities & counterfactual advantages for `nn-hybrid` (~0.06ms)
+    let use_nn_hybrid = mode == "nn-hybrid" && nn.is_some();
+    let (nn_root_logp, nn_root_adv, nn_top_actions): (HashMap<i32, f32>, HashMap<i32, f32>, Vec<i32>) =
+        if use_nn_hybrid {
+            let g = nn.unwrap();
+            let mut root_clone = base.clone();
+            let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
+            let (logits, advs, _) = g.net.forward_v2(&st);
+            let logp = crate::nn::GkNet::log_softmax(&logits);
+            let logp_map: HashMap<i32, f32> = legal_actions
+                .iter()
+                .copied()
+                .zip(logp.iter().copied())
+                .collect();
+            let adv_map: HashMap<i32, f32> = legal_actions
+                .iter()
+                .copied()
+                .zip(advs.iter().copied())
+                .collect();
+            let mut ranked_nn: Vec<(i32, f32)> = legal_actions
+                .iter()
+                .enumerate()
+                .map(|(i, &a)| {
+                    let s = if g.net.has_adv_head {
+                        advs[i] + 0.08 * logp[i]
+                    } else {
+                        logp[i]
+                    };
+                    (a, s)
+                })
+                .collect();
+            ranked_nn.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let tops = ranked_nn.into_iter().map(|(a, _)| a).collect();
+            (logp_map, adv_map, tops)
+        } else {
+            (HashMap::new(), HashMap::new(), Vec::new())
+        };
 
     let worlds: Vec<Engine> = world_seeds.iter().map(|&sd| sample_world(base, sd)).collect();
     let mut total_rollouts = 0u64;
@@ -1301,7 +1511,7 @@ pub fn pimc_search_on_board(
     }
 
     let vote_budget_ms = if mode == "vote" || legal_actions.len() <= 2 {
-        if mode == "hybrid" && legal_actions.len() <= 2 {
+        if (mode == "hybrid" || mode == "nn-hybrid") && legal_actions.len() <= 2 {
             0
         } else {
             budget_ms
@@ -1384,12 +1594,18 @@ pub fn pimc_search_on_board(
     });
 
     let total_votes: usize = ranked.iter().map(|x| x.1).sum();
-    let unanimous_early = mode == "hybrid"
+    let nn_agrees_top1 = !use_nn_hybrid
+        || nn_top_actions.first().copied() == ranked.first().map(|x| x.0);
+    let unanimous_early = (mode == "hybrid" || mode == "nn-hybrid")
+        && nn_agrees_top1
         && !ranked.is_empty()
         && total_votes >= 8
         && ranked[0].1 * 100 >= total_votes * 90;
 
-    if mode == "vote" || unanimous_early || (vote_budget_ms > 0 && ranked.len() <= 1) {
+    if mode == "vote"
+        || unanimous_early
+        || (!use_nn_hybrid && vote_budget_ms > 0 && ranked.len() <= 1)
+    {
         let best_action = ranked.first().map(|x| x.0).unwrap_or(legal_actions[0]);
         let votes_json: Vec<Cell> = ranked
             .iter()
@@ -1397,7 +1613,7 @@ pub fn pimc_search_on_board(
             .collect();
         return Ok(data!({
             "action": best_action,
-            "mode": if mode == "vote" { "vote" } else { "hybrid-early" },
+            "mode": if mode == "vote" { "vote" } else if use_nn_hybrid { "nn-hybrid-early" } else { "hybrid-early" },
             "earlyStop": unanimous_early,
             "worlds": worlds.len() as i32,
             "rollouts": total_rollouts as i64,
@@ -1408,11 +1624,25 @@ pub fn pimc_search_on_board(
     }
 
     let max_fin = if budget_ms >= 600 { 4 } else { 3 };
-    let finalists: Vec<i32> = if ranked.is_empty() {
+    let mut finalists: Vec<i32> = if ranked.is_empty() {
         legal_actions.iter().copied().take(max_fin).collect()
     } else {
         ranked.iter().take(max_fin).map(|x| x.0).collect()
     };
+    // In `nn-hybrid`, guarantee NN's top-1 action (and top-2 if slot allows) is evaluated in Phase 2
+    // so non-clairvoyant plays missed by clairvoyant Phase-1 voting still enter Paired-CRN evaluation!
+    if use_nn_hybrid {
+        let inject_k = if budget_ms >= 300 { 2 } else { 1 };
+        for &na in nn_top_actions.iter().take(inject_k) {
+            if !finalists.contains(&na) {
+                if finalists.len() < (max_fin + 1).min(4) {
+                    finalists.push(na);
+                } else if let Some(last) = finalists.last_mut() {
+                    *last = na;
+                }
+            }
+        }
+    }
     // Sample FRESH disjoint worlds for Phase 2 so selection from Phase 1 has zero bias!
     let eval_seeds: Vec<u32> = world_seeds
         .iter()
@@ -1440,26 +1670,64 @@ pub fn pimc_search_on_board(
     );
     total_rollouts += r;
     total_steps += s;
+
+    // For GKNN0002, use zero-cost calibrated counterfactual Advantage `A_nn(s, a)` directly!
+    // For legacy GKNN0001, fall back to 1-step post-action `V_nn(s')`.
+    let nn_v_after: Vec<f32> = if use_nn_hybrid {
+        let g = nn.unwrap();
+        if g.net.has_adv_head {
+            finalists
+                .iter()
+                .map(|a| nn_root_adv.get(a).copied().unwrap_or(-0.5))
+                .collect()
+        } else if g.val_weight.abs() > 1e-6 {
+            nn_eval_post_actions(&eval_worlds, &finalists, g, 8)
+        } else {
+            vec![0.0; finalists.len()]
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut best_action = finalists[0];
-    let mut best_geo = f64::NEG_INFINITY;
+    let mut best_metric = f64::NEG_INFINITY;
     let mut expected = Vec::with_capacity(finalists.len());
     for (i, &act) in finalists.iter().enumerate() {
         let scs = &scores[i];
-        let geo = if scs.is_empty() {
-            0.0
+        let (ln_geo, geo) = if scs.is_empty() {
+            (0.0, 0.0)
         } else {
-            let sum_log: f64 = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum();
-            (sum_log / scs.len() as f64).exp()
+            let mean_ln = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum::<f64>() / scs.len() as f64;
+            (mean_ln, mean_ln.exp())
         };
-        if geo > best_geo {
-            best_geo = geo;
+        let metric = if use_nn_hybrid {
+            let g = nn.unwrap();
+            let v_term = (g.val_weight as f64) * (nn_v_after[i] as f64);
+            let p_term = (g.pol_weight as f64)
+                * (nn_root_logp.get(&act).copied().unwrap_or(-5.0) as f64);
+            ln_geo + v_term + p_term
+        } else {
+            ln_geo
+        };
+        if metric > best_metric {
+            best_metric = metric;
             best_action = act;
         }
-        expected.push(data!({"action": act, "geo": geo.round() as i64, "n": scs.len() as i32}));
+        if use_nn_hybrid {
+            expected.push(data!({
+                "action": act,
+                "geo": geo.round() as i64,
+                "n": scs.len() as i32,
+                "nnV": nn_v_after[i] as f64,
+                "nnLogP": nn_root_logp.get(&act).copied().unwrap_or(-5.0) as f64
+            }));
+        } else {
+            expected.push(data!({"action": act, "geo": geo.round() as i64, "n": scs.len() as i32}));
+        }
     }
     Ok(data!({
         "action": best_action,
-        "mode": "hybrid-eval",
+        "mode": if use_nn_hybrid { "nn-hybrid-eval" } else { "hybrid-eval" },
         "earlyStop": false,
         "worlds": eval_worlds.len() as i32,
         "rollouts": total_rollouts as i64,

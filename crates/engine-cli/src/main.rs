@@ -7,9 +7,10 @@
 //!   - `bench`                        Multi-threaded fork+step / fork+line throughput benchmark
 use clap::{Parser, Subcommand};
 use engine_bench::{
-    generate_cases, load_cases, load_jsonl_rows, load_problems, print_comparison_report,
-    run_hosted_eval, run_offline_eval, run_offline_oracle, BenchMasterIndex, HostedConfig,
-    PimcConfig, DEFAULT_BASE_URL,
+    generate_adv_training_dataset, generate_cases, generate_corpus_training_dataset,
+    generate_training_dataset, load_cases, load_jsonl_rows, load_problems,
+    print_comparison_report, run_hosted_eval, run_offline_eval, run_offline_oracle,
+    BenchMasterIndex, GenDataConfig, HostedConfig, NnBundle, PimcConfig, DEFAULT_BASE_URL,
 };
 use engine_core::{master_pack, Engine, Master, R};
 use engine_corpus::{
@@ -133,9 +134,18 @@ enum GkbenchCmd {
         /// Optional limit on episodes to run
         #[arg(long)]
         limit: Option<usize>,
-        /// PIMC mode (`hybrid` | `vote` | `eval`)
+        /// PIMC mode (`hybrid` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         mode: String,
+        /// Optional `.gknn` neural network weights path (for `nn`, `nn-1step`, `nn-hybrid`)
+        #[arg(long)]
+        nn_model: Option<PathBuf>,
+        /// NN value/advantage head blend weight (in ln-score units)
+        #[arg(long, default_value_t = 0.20)]
+        nn_val_weight: f32,
+        /// NN policy log-prob blend weight
+        #[arg(long, default_value_t = 0.02)]
+        nn_pol_weight: f32,
         /// Think budget per step in milliseconds
         #[arg(short, long, default_value_t = 300)]
         budget_ms: u64,
@@ -249,9 +259,18 @@ enum GkbenchCmd {
         /// Resume an existing hosted eval ID
         #[arg(long)]
         resume: Option<String>,
-        /// PIMC search mode (`hybrid` | `is` | `vote` | `eval`)
+        /// PIMC search mode (`hybrid` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         pimc_mode: String,
+        /// Optional `.gknn` neural network weights path
+        #[arg(long)]
+        nn_model: Option<PathBuf>,
+        /// NN value/advantage head blend weight
+        #[arg(long, default_value_t = 0.20)]
+        nn_val_weight: f32,
+        /// NN policy log-prob blend weight
+        #[arg(long, default_value_t = 0.02)]
+        nn_pol_weight: f32,
         /// Local think budget per step in ms (auto-clamped for RTT headroom)
         #[arg(short, long, default_value_t = 3000)]
         budget_ms: u64,
@@ -267,6 +286,106 @@ enum GkbenchCmd {
         /// Optional local JSONL log path
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Generate `.gkds` training dataset for `GKNet` strictly from non-core problems
+    GenData {
+        /// One or more gakumas-bench problem JSON files
+        #[arg(short, long, required = true, num_args = 1..)]
+        problems: Vec<PathBuf>,
+        /// Path to `.gkmp` master pack or raw master dir
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Seeds per non-core problem
+        #[arg(long, default_value_t = 32)]
+        seeds: usize,
+        /// Open-info oracle GNRPA budget per episode in ms
+        #[arg(short, long, default_value_t = 160)]
+        budget_ms: u64,
+        /// Parallel worker threads (1 episode per thread)
+        #[arg(short = 'j', long, default_value_t = 24)]
+        threads: usize,
+        /// Extra fraction of short noisy episodes for Value diversity (`pol_weight = 0.0`)
+        #[arg(long, default_value_t = 0.15)]
+        noisy_ratio: f32,
+        /// Allow `core == true` problems (DEFAULT FALSE — never enable for Core-120 eval!)
+        #[arg(long, default_value_t = false)]
+        include_core: bool,
+        /// Output `.gkds` binary dataset path
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Generate `.gkds` training dataset directly from a `.gkc` leaderboard capture archive
+    /// (strictly excludes any capture matching `core == true` deck fingerprints in `--exclude-core`)
+    GenCorpusData {
+        /// Path to `.gkc` archive (e.g. `data/examcapture-full.gkc`)
+        #[arg(short, long)]
+        corpus: PathBuf,
+        /// Path to `.gkmp` master pack or raw master dir
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Problem JSON file(s) whose `core == true` problems must be strictly excluded
+        #[arg(long, num_args = 0..)]
+        exclude_core: Vec<PathBuf>,
+        /// Open-info oracle GNRPA budget per capture in ms
+        #[arg(short, long, default_value_t = 160)]
+        budget_ms: u64,
+        /// Parallel worker threads
+        #[arg(short = 'j', long, default_value_t = 24)]
+        threads: usize,
+        /// Extra fraction of short noisy episodes for Value diversity (`pol_weight = 0.0`)
+        #[arg(long, default_value_t = 0.15)]
+        noisy_ratio: f32,
+        /// Minimum `source.json` `producerLevel` (PLv) to keep (filters out low-level card pools)
+        #[arg(long, default_value_t = 60)]
+        min_plv: i32,
+        /// Minimum recorded capture score to keep (0 = no score floor)
+        #[arg(long, default_value_t = 0)]
+        min_score: i32,
+        /// Minimum exam turn limit to keep (9 includes all H.I.F midterms & finals)
+        #[arg(long, default_value_t = 9)]
+        min_turns: i32,
+        /// Optional cap on number of archive captures to process
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output `.gkds` binary dataset path
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Generate on-policy blind-play counterfactual multi-world Advantage (`GKDS0002`) dataset
+    /// strictly from non-core problems (evaluates ALL legal actions per step across paired worlds)
+    GenAdvData {
+        /// One or more gakumas-bench problem JSON files (strictly filters `!p.core`)
+        #[arg(short, long, required = true, num_args = 1..)]
+        problems: Vec<PathBuf>,
+        /// Path to `.gkmp` master pack or raw master dir
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Episodes (seeds) per non-core problem
+        #[arg(long, default_value_t = 5)]
+        seeds: usize,
+        /// Paired reshuffled worlds evaluated per decision step
+        #[arg(short, long, default_value_t = 6)]
+        worlds: usize,
+        /// Milliseconds per `(action, world)` Level-2 GNRPA slice
+        #[arg(long, default_value_t = 3)]
+        ms_per_slice: u64,
+        /// Parallel worker threads
+        #[arg(short = 'j', long, default_value_t = 24)]
+        threads: usize,
+        /// Output `.gkds2` binary dataset path
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Verify pure-Rust `.gknn` forward outputs against Python PyTorch reference JSON
+    NnParity {
+        #[arg(short, long)]
+        master: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        ref_json: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
     },
 }
 
@@ -642,6 +761,9 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             seeds,
             limit,
             mode,
+            nn_model,
+            nn_val_weight,
+            nn_pol_weight,
             budget_ms,
             worlds,
             threads,
@@ -656,6 +778,10 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
         } => {
             let master = Arc::new(Master::open(&master)?);
             let idx = BenchMasterIndex::build(master);
+            let nn = nn_model
+                .as_deref()
+                .map(|p| NnBundle::load(&idx, p))
+                .transpose()?;
             let prob_list = load_problems(&problems)?;
             let mut case_list = if let Some(cp) = cases {
                 load_cases(&cp)?
@@ -674,6 +800,9 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 threads,
                 level,
                 inner_iter: inner,
+                nn_val_weight,
+                nn_pol_weight,
+                nn,
             };
             let rows = run_offline_eval(
                 &idx,
@@ -767,6 +896,9 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             only,
             resume,
             pimc_mode,
+            nn_model,
+            nn_val_weight,
+            nn_pol_weight,
             budget_ms,
             worlds,
             threads,
@@ -776,6 +908,10 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
         } => {
             let master = Arc::new(Master::open(&master)?);
             let idx = BenchMasterIndex::build(master);
+            let nn = nn_model
+                .as_deref()
+                .map(|p| NnBundle::load(&idx, p))
+                .transpose()?;
             let only_vec: Vec<String> = only
                 .split(',')
                 .map(str::trim)
@@ -801,11 +937,163 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                     threads,
                     level,
                     inner_iter: inner,
+                    nn_val_weight,
+                    nn_pol_weight,
+                    nn,
                 },
             };
             let rows = run_hosted_eval(&idx, &cfg, out.as_deref())?;
             print_comparison_report("hosted", &rows, None, None);
             Ok(0)
+        }
+        GkbenchCmd::GenData {
+            problems,
+            master,
+            seeds,
+            budget_ms,
+            threads,
+            noisy_ratio,
+            include_core,
+            out,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let idx = BenchMasterIndex::build(master);
+            let mut all_probs = Vec::new();
+            for p_path in &problems {
+                let mut ps = load_problems(p_path)?;
+                all_probs.append(&mut ps);
+            }
+            let cfg = GenDataConfig {
+                seeds_per_problem: seeds,
+                oracle_budget_ms: budget_ms,
+                threads,
+                include_core,
+                include_suboptimal_value_ratio: noisy_ratio,
+            };
+            generate_training_dataset(&idx, &all_probs, &cfg, &out)?;
+            Ok(0)
+        }
+        GkbenchCmd::GenCorpusData {
+            corpus,
+            master,
+            exclude_core,
+            budget_ms,
+            threads,
+            noisy_ratio,
+            min_plv,
+            min_score,
+            min_turns,
+            limit,
+            out,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let idx = BenchMasterIndex::build(master);
+            let mut excl_probs = Vec::new();
+            for p_path in &exclude_core {
+                let mut ps = load_problems(p_path)?;
+                excl_probs.append(&mut ps);
+            }
+            let cfg = GenDataConfig {
+                seeds_per_problem: 1,
+                oracle_budget_ms: budget_ms,
+                threads,
+                include_core: false,
+                include_suboptimal_value_ratio: noisy_ratio,
+            };
+            generate_corpus_training_dataset(
+                &idx,
+                &corpus,
+                &excl_probs,
+                &cfg,
+                min_plv,
+                min_score,
+                min_turns,
+                limit,
+                &out,
+            )?;
+            Ok(0)
+        }
+        GkbenchCmd::GenAdvData {
+            problems,
+            master,
+            seeds,
+            worlds,
+            ms_per_slice,
+            threads,
+            out,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let idx = BenchMasterIndex::build(master);
+            let mut all_probs = Vec::new();
+            for p_path in &problems {
+                let mut ps = load_problems(p_path)?;
+                all_probs.append(&mut ps);
+            }
+            generate_adv_training_dataset(
+                &idx,
+                &all_probs,
+                seeds,
+                worlds,
+                ms_per_slice,
+                threads,
+                &out,
+            )?;
+            Ok(0)
+        }
+        GkbenchCmd::NnParity {
+            master,
+            model,
+            ref_json,
+            data,
+        } => {
+            let master = Arc::new(Master::open(&master)?);
+            let vocab = engine_core::nn::NnVocab::from_master(&master);
+            let net = engine_core::nn::GkNet::load(&model, Some(vocab.vocab_hash))?;
+            let ref_text = fs::read_to_string(&ref_json)
+                .map_err(|e| format!("read {}: {e}", ref_json.display()))?;
+            let ref_rows: Vec<serde_json::Value> =
+                serde_json::from_str(&ref_text).map_err(|e| format!("parse ref_json: {e}"))?;
+            let samples = engine_core::nn::read_gkds_samples(&data, ref_rows.len())?;
+            let mut max_logit_diff = 0.0f32;
+            let mut max_adv_diff = 0.0f32;
+            let mut max_val_diff = 0.0f32;
+            for (i, (st, rrow)) in samples.iter().zip(ref_rows.iter()).enumerate() {
+                let (logits, advs, val) = net.forward_v2(st);
+                let py_val = rrow["value"].as_f64().unwrap_or(0.0) as f32;
+                max_val_diff = max_val_diff.max((val - py_val).abs());
+                let py_logits = rrow["logits"].as_array().ok_or("missing logits")?;
+                if py_logits.len() != logits.len() {
+                    return Err(format!(
+                        "sample {i}: logits len mismatch rust={} py={}",
+                        logits.len(),
+                        py_logits.len()
+                    ));
+                }
+                for (&rl, plv) in logits.iter().zip(py_logits.iter()) {
+                    let pl = plv.as_f64().unwrap_or(0.0) as f32;
+                    max_logit_diff = max_logit_diff.max((rl - pl).abs());
+                }
+                if let Some(py_advs) = rrow.get("advs").and_then(|v| v.as_array()) {
+                    for (&ra, pav) in advs.iter().zip(py_advs.iter()) {
+                        let pa = pav.as_f64().unwrap_or(0.0) as f32;
+                        max_adv_diff = max_adv_diff.max((ra - pa).abs());
+                    }
+                }
+            }
+            println!(
+                "PyTorch <-> Rust GKNet parity ({} samples, has_adv={}): max_val={:.2e} | max_logit={:.2e} | max_adv={:.2e} -> {}",
+                samples.len(),
+                net.has_adv_head,
+                max_val_diff,
+                max_logit_diff,
+                max_adv_diff,
+                if max_val_diff < 1e-4 && max_logit_diff < 1e-4 && max_adv_diff < 1e-4 {
+                    "EXACT PASS"
+                } else {
+                    "MISMATCH"
+                }
+            );
+            Ok(if max_val_diff < 1e-4 && max_logit_diff < 1e-4 && max_adv_diff < 1e-4 { 0 } else { 1 })
         }
     }
 }

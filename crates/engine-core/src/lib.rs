@@ -14,6 +14,7 @@ mod growth;
 mod master;
 pub mod master_pack;
 mod model;
+pub mod nn;
 mod pools;
 mod replay;
 pub mod search;

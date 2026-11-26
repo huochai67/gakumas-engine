@@ -1,9 +1,13 @@
 /target/
 /data/
 /gakumasu-diff/
+/.venv-nn/
 **/*.gkmp
 **/*.gkc
 **/*.gko
+**/*.gkds
+**/*.gkds2
+**/*.pt
 **/*.jsonl
 !tests/**/*.jsonl
 .DS_Store

@@ -225,7 +225,27 @@ pub fn run_hosted_eval(
                 "threads": pimc.threads,
                 "level": pimc.level,
                 "inner_iter": pimc.inner_iter,
+                "nn": pimc.nn.is_some(),
+                "nn_val_weight": pimc.nn_val_weight,
+                "nn_pol_weight": pimc.nn_pol_weight,
             })
+        };
+        let (summary_str, detail_arr) = if pimc.nn.is_some() {
+            (
+                "Pure-Rust gakumas-engine GKNet-v2 (Counterfactual Advantage NN) + multi-threaded GNRPA+PIMC hybrid solver",
+                vec![
+                    "Strictly consumes UIObs v1 public observation and opening loadout only (trained strictly on non-core problems & PLv>=60 leaderboard captures with zero Core-120 overlap).".to_owned(),
+                    format!("Combines <0.1ms pure-Rust GKNet-v2 counterfactual advantage & policy priors (w_adv={}, w_pol={}) with {} reshuffled-world multi-threaded Rust GNRPA ({}, {}ms/step).", pimc.nn_val_weight, pimc.nn_pol_weight, pimc.worlds, pimc.mode, pimc.budget_ms),
+                ],
+            )
+        } else {
+            (
+                "Pure-Rust gakumas-engine multi-threaded GNRPA+PIMC blind-play solver",
+                vec![
+                    "Strictly consumes UIObs v1 public observation and opening loadout only.".to_owned(),
+                    format!("Samples {} reshuffled worlds per step and solves via in-process multi-threaded Rust GNRPA ({}, {}ms/step).", pimc.worlds, pimc.mode, pimc.budget_ms),
+                ],
+            )
         };
         let mut eval_body = serde_json::json!({
             "set": cfg.set,
@@ -236,11 +256,8 @@ pub fn run_hosted_eval(
             "params": params,
             "about": {
                 "family": family,
-                "summary": "Pure-Rust gakumas-engine multi-threaded GNRPA+PIMC blind-play solver",
-                "detail": [
-                    "Strictly consumes UIObs v1 public observation and opening loadout only.",
-                    format!("Samples {} reshuffled worlds per step and solves via in-process multi-threaded Rust GNRPA ({}, {}ms/step).", pimc.worlds, pimc.mode, pimc.budget_ms),
-                ],
+                "summary": summary_str,
+                "detail": detail_arr,
                 "sees": "screen",
             },
         });

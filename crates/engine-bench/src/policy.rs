@@ -3,22 +3,61 @@
 //! Strictly consumes ONLY `publicObs` (UIObs v1) and public `loadout`.
 //! Has zero access to true deck order, RNG seed, or judge internals.
 use crate::problem::{round_to_step_enum, BenchMasterIndex};
+use engine_core::nn::{GkNet, NnVocab};
 use engine_core::{n, s, Cell, Engine, R};
 use engine_corpus::capture::compile_gimmick_group;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Loaded `GKNet` weights + matching `NnVocab` for zero-overhead inference across episodes.
+pub struct NnBundle {
+    pub net: GkNet,
+    pub vocab: NnVocab,
+}
+
+impl std::fmt::Debug for NnBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NnBundle")
+            .field("n_cards", &self.net.n_cards)
+            .field("trunk_hid", &self.net.trunk_hid)
+            .field("vocab_hash", &format_args!("{:#x}", self.net.vocab_hash))
+            .finish()
+    }
+}
+
+impl NnBundle {
+    pub fn load(idx: &BenchMasterIndex, path: &Path) -> R<Arc<Self>> {
+        let vocab = NnVocab::from_master(&idx.master);
+        let net = GkNet::load(path, Some(vocab.vocab_hash))?;
+        Ok(Arc::new(Self { net, vocab }))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PimcConfig {
-    pub mode: String, // "hybrid" | "vote" | "eval"
+    pub mode: String, // "hybrid" | "nn-hybrid" | "nn" | "nn-1step" | "vote" | "eval" | "is"
     pub budget_ms: u64,
     pub worlds: usize,
     pub threads: usize,
     pub level: u8,
     pub inner_iter: usize,
+    #[serde(default = "default_nn_val_weight")]
+    pub nn_val_weight: f32,
+    #[serde(default = "default_nn_pol_weight")]
+    pub nn_pol_weight: f32,
+    #[serde(skip)]
+    pub nn: Option<Arc<NnBundle>>,
+}
+
+fn default_nn_val_weight() -> f32 {
+    0.20
+}
+fn default_nn_pol_weight() -> f32 {
+    0.02
 }
 
 impl Default for PimcConfig {
@@ -30,6 +69,9 @@ impl Default for PimcConfig {
             threads: 16,
             level: 2,
             inner_iter: 20,
+            nn_val_weight: default_nn_val_weight(),
+            nn_pol_weight: default_nn_pol_weight(),
+            nn: None,
         }
     }
 }
@@ -924,6 +966,38 @@ fn decide_select_pimc(
         }
 
         if cand_boards.len() >= 2 {
+            // For pure NN modes (`nn` / `nn-1step`), score post-select states directly via Value Head (<1ms)!
+            if (cfg.mode == "nn" || cfg.mode == "nn-1step") && cfg.nn.is_some() {
+                let bundle = cfg.nn.as_ref().unwrap();
+                let mut best_ci = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (ci, b) in cand_boards.iter().enumerate() {
+                    let mut bc = b.clone();
+                    let v = if bc.is_finished() {
+                        (bc.score_of().max(1) as f32).ln()
+                    } else {
+                        let st = bundle.vocab.extract_state(&mut bc, None);
+                        bundle.net.forward(&st).1
+                    };
+                    if v > best_v {
+                        best_v = v;
+                        best_ci = ci;
+                    }
+                }
+                let chosen_li = cand_legal_idx[best_ci];
+                return Decision {
+                    action: legal[chosen_li].clone(),
+                    meta: serde_json::json!({
+                        "mode": "select-nn",
+                        "candidates": cand_boards.len(),
+                        "bestVal": best_v as f64,
+                    }),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    rollouts: 0,
+                    early_stop: false,
+                };
+            }
+
             let deck_len = cand_boards[0].pools.deck.len();
             let grave_len = cand_boards[0].pools.grave.len();
             let w_count = if deck_len <= 1 && grave_len == 0 {
@@ -1058,7 +1132,13 @@ pub fn decide_action(
         });
     }
 
-    let res_cell = engine_core::search::pimc_search_on_board(
+    let nn_guidance = cfg.nn.as_ref().map(|b| engine_core::search::NnGuidance {
+        net: &b.net,
+        vocab: &b.vocab,
+        val_weight: cfg.nn_val_weight,
+        pol_weight: cfg.nn_pol_weight,
+    });
+    let res_cell = engine_core::search::pimc_search_on_board_nn(
         &base,
         &legal_int,
         &world_seeds,
@@ -1068,6 +1148,7 @@ pub fn decide_action(
         cfg.level,
         cfg.inner_iter,
         t0,
+        nn_guidance.as_ref(),
     )?;
     let chosen_code = n(&res_cell["action"]);
     let action = int_to_obs
