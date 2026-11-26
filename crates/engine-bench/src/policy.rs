@@ -1277,11 +1277,18 @@ pub fn decide_action(
     } else {
         cfg.mode.as_str()
     };
+    let rem_budget_ms = if cfg.mode == "seedlock" {
+        cfg.budget_ms
+            .saturating_sub(t0.elapsed().as_millis() as u64)
+            .max(50)
+    } else {
+        step_budget_ms
+    };
     let res_cell = engine_core::search::pimc_search_on_board_nn(
         &base,
         &legal_int,
         &world_seeds,
-        step_budget_ms,
+        rem_budget_ms,
         cfg.threads,
         eff_mode,
         cfg.level,

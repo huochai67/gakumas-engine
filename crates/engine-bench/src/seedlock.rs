@@ -467,6 +467,23 @@ fn engine_matches_obs(eng: &Engine, obs: &Value) -> bool {
     engine_matches_obs_inner(eng, obs, false)
 }
 
+fn hand_upgrades_match_obs(eng: &Engine, obs: &Value) -> bool {
+    let Some(obs_hand) = obs.get("hand").and_then(Value::as_array) else {
+        return false;
+    };
+    if eng.pools.hand.len() != obs_hand.len() {
+        return false;
+    }
+    for (k, &c) in eng.pools.hand.iter().enumerate() {
+        let card = eng.card(c);
+        let ou = obs_hand[k].get("u").and_then(Value::as_i64).unwrap_or(-1) as i32;
+        if card.upgrade_count() != ou {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reorder `eng.pools.hand` in-place to match `obs_hand_ids` slot-for-slot (returns true if order changed).
 fn align_hand_order_inplace(eng: &mut Engine, obs_hand_ids: &[String]) -> bool {
     let cur: Vec<&str> = eng.pools.hand.iter().map(|&c| eng.card(c).id()).collect();
@@ -700,6 +717,7 @@ fn same_multiset(a: &[String], b: &[String]) -> bool {
 #[derive(Clone, Default)]
 pub struct CachedPlan {
     pub best_score: i32,
+    pub proven_optimal: bool,
     pub expected_sig: Option<String>,
     pub actions: VecDeque<i32>,
     pub selects: VecDeque<Vec<Vec<usize>>>,
@@ -1027,7 +1045,16 @@ impl SeedTracker {
             return;
         }
         init_counts[t0_b] -= 1;
-        let (range_lo, range_hi) = bucket_seed_range(slots as u32, b_lo, b_hi);
+        let (range_lo, mut range_hi) = bucket_seed_range(slots as u32, b_lo, b_hi);
+        // Live gakumas.wiki / Unity seeds are positive signed 32-bit ints (`1..=0x7fff_ffff`).
+        // Capping online scan to `2^31 - 1` cuts Turn-1 scan time & false candidates in HALF!
+        if self.online_hosted {
+            range_hi = range_hi.min(0x7fff_ffff);
+            if range_lo > range_hi {
+                // Fallback to full 32-bit range if bucket starts above 2^31 (cannot happen for valid online seeds)
+                range_hi = bucket_seed_range(slots as u32, b_lo, b_hi).1;
+            }
+        }
 
         let obs_deck_len = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
         let obs_grave_len = obs.get("grave").and_then(Value::as_array).map_or(0, Vec::len);
@@ -1440,7 +1467,7 @@ impl SeedTracker {
                 self.last_obs_grave_len = obs_grave_len;
                 return;
             }
-            // If small enough AND budget remains on T1, try exact opening check (e.g. support-card upgrade rng!)
+            // If small enough AND budget remains on T1, try exact opening check (incl. support-card upgrade rng!)
             if obs_turn == 1 && self.candidates.len() <= 2500 && Instant::now() < deadline {
                 if let Some(template) = self.template.clone() {
                     let (exact, _, finished) = self.filter_candidates_budgeted(
@@ -1451,14 +1478,24 @@ impl SeedTracker {
                         deadline,
                     );
                     if finished && !exact.is_empty() {
-                        if exact.len() == 1 {
-                            let (sd, burn, eng) = exact.into_iter().next().unwrap();
+                        // Prefer exact upgrade-count match (e.g. T1 support-card upgrades can lock on T1 Step 0!),
+                        // falling back cleanly to ID-only exact matches if none match `u`.
+                        let exact_u: Vec<(u32, u8, Engine)> = exact
+                            .iter()
+                            .filter(|(_, _, eng)| hand_upgrades_match_obs(eng, obs))
+                            .cloned()
+                            .collect();
+                        let chosen = if !exact_u.is_empty() { exact_u } else { exact };
+                        if chosen.len() == 1 {
+                            let (sd, burn, eng) = chosen.into_iter().next().unwrap();
                             self.commit_lock(sd, burn, Some(eng), hydrated, obs, obs_turn, "T1-exact");
                             self.last_filter_sig = obs_hand_sig(obs);
+                            self.last_obs_deck_len = obs_deck_len;
                             self.last_obs_grave_len = obs_grave_len;
+                            self.prev_obs_hand_ids = obs_hand_ids;
                             return;
                         } else {
-                            self.candidates = exact.into_iter().map(|(sd, b, _)| (sd, b)).collect();
+                            self.candidates = chosen.into_iter().map(|(sd, b, _)| (sd, b)).collect();
                         }
                     }
                 }
@@ -1548,7 +1585,7 @@ impl SeedTracker {
                         }
                     }
                 }
-                if overlap <= 1 {
+                if overlap * 2 < obs_hand_ids.len() {
                     eprintln!(
                         "  [seedlock] false-lock detected on T{obs_turn} (overlap={overlap}/{}); recovering from {} backup cands",
                         obs_hand_ids.len(),
@@ -1605,16 +1642,16 @@ impl SeedTracker {
                         &pre_grave,
                         drawn_new,
                         &obs_deck_ids,
-                        500,
+                        800,
                     );
                     if hits.is_empty() {
-                        // Also try `prev_rng` (in case `cycle_base_rng` is >500 behind)
+                        // Also try `prev_rng` (in case `cycle_base_rng` is >800 behind)
                         hits = scan_reshuffle_k_offset(
                             prev_rng,
                             &pre_grave,
                             drawn_new,
                             &obs_deck_ids,
-                            200,
+                            300,
                         );
                     }
                     if hits.len() == 1 {
@@ -1636,7 +1673,7 @@ impl SeedTracker {
                         self.reanchor_count += 1;
                         self.prev_obs_hand_ids = obs_hand_ids;
                         return;
-                    } else if hits.len() > 1 && hits.len() <= 24 {
+                    } else if hits.len() > 1 && hits.len() <= 256 {
                         eprintln!(
                             "  [seedlock] reshuffle ambiguous on T{obs_turn} ({} k-hits; confirming next turn)",
                             hits.len(),
@@ -1835,12 +1872,19 @@ impl SeedTracker {
                 return;
             }
             self.last_filter_sig = sig;
-            if exact.len() == 1 {
-                let (sd, burn, eng) = exact.into_iter().next().unwrap();
-                self.commit_lock(sd, burn, Some(eng), hydrated, obs, obs_turn, "exact-replay");
-                return;
-            } else if !exact.is_empty() {
-                self.candidates = exact.into_iter().map(|(sd, b, _)| (sd, b)).collect();
+            if !exact.is_empty() {
+                let exact_u: Vec<(u32, u8, Engine)> = exact
+                    .iter()
+                    .filter(|(_, _, eng)| hand_upgrades_match_obs(eng, obs))
+                    .cloned()
+                    .collect();
+                let chosen = if !exact_u.is_empty() { exact_u } else { exact };
+                if chosen.len() == 1 {
+                    let (sd, burn, eng) = chosen.into_iter().next().unwrap();
+                    self.commit_lock(sd, burn, Some(eng), hydrated, obs, obs_turn, "exact-replay");
+                    return;
+                }
+                self.candidates = chosen.into_iter().map(|(sd, b, _)| (sd, b)).collect();
                 return;
             } else if !self.reshuffled_seen && work_cands.len() < self.candidates.len() {
                 // Exact replay returned 0 (online H.I.F simulator divergence!), but Draw-Stream
@@ -1928,43 +1972,63 @@ impl SeedTracker {
             self.plan = CachedPlan::default();
         }
 
-        let res = engine_core::search::gnrpa_solve_board(
-            eng,
-            budget_ms,
-            threads,
-            level,
-            inner_iter,
-            rng_seed,
-        );
-        let new_score = n(&res["score"]);
-        let rollouts = res["rollouts"].as_u64().unwrap_or(0);
-        let new_actions: Vec<i32> = arr(&res["actions"]).iter().map(n).collect();
-        let new_selects: Vec<Vec<Vec<usize>>> = arr(&res["selects"])
-            .iter()
-            .map(|row| {
-                arr(row)
-                    .iter()
-                    .map(|sel| arr(sel).iter().map(|v| n(v).max(0) as usize).collect())
-                    .collect()
-            })
-            .collect();
-
-        let cache_valid = self
+        let cache_valid_pre = self
             .plan
             .actions
             .front()
             .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
             .is_some();
-        let new_valid = new_actions
-            .first()
-            .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
-            .is_some();
 
-        if new_valid && (!cache_valid || new_score > self.plan.best_score) {
-            self.plan.best_score = new_score;
-            self.plan.actions = new_actions.into_iter().collect();
-            self.plan.selects = new_selects.into_iter().collect();
-        }
+        // If exact tail solver already proved this plan globally optimal, execute immediately in 0ms!
+        let rollouts = if self.plan.proven_optimal && cache_valid_pre {
+            0u64
+        } else {
+            let mut root_codes = Vec::with_capacity(legal.len());
+            for a in legal {
+                if let Some(code) = obs_action_to_engine_code(eng, obs, a) {
+                    if !root_codes.contains(&code) {
+                        root_codes.push(code);
+                    }
+                }
+            }
+            let res = engine_core::search::gnrpa_solve_board_filtered(
+                eng,
+                budget_ms,
+                threads,
+                level,
+                inner_iter,
+                rng_seed,
+                (!root_codes.is_empty()).then_some(root_codes.as_slice()),
+            );
+            let new_score = n(&res["score"]);
+            let proven = engine_core::b(&res["provenOptimal"]);
+            let r = res["rollouts"].as_u64().unwrap_or(0);
+            let new_actions: Vec<i32> = arr(&res["actions"]).iter().map(n).collect();
+            let new_selects: Vec<Vec<Vec<usize>>> = arr(&res["selects"])
+                .iter()
+                .map(|row| {
+                    arr(row)
+                        .iter()
+                        .map(|sel| arr(sel).iter().map(|v| n(v).max(0) as usize).collect())
+                        .collect()
+                })
+                .collect();
+
+            let new_valid = new_actions
+                .first()
+                .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
+                .is_some();
+
+            if new_valid && (!cache_valid_pre || new_score > self.plan.best_score || (proven && new_score >= self.plan.best_score)) {
+                self.plan.best_score = new_score;
+                self.plan.proven_optimal = proven;
+                self.plan.actions = new_actions.into_iter().collect();
+                self.plan.selects = new_selects.into_iter().collect();
+            } else if proven && cache_valid_pre && self.plan.best_score >= new_score {
+                self.plan.proven_optimal = true;
+            }
+            r
+        };
 
         let chosen_code = self.plan.actions.pop_front()?;
         let step_sels = self.plan.selects.pop_front().unwrap_or_default();

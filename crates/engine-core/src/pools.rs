@@ -560,6 +560,13 @@ impl Engine {
             None
         };
         if shortage.is_some_and(|(_, max)| max <= 0) && !hooked {
+            if has_text(s(&row["orderType"]), "Random") {
+                let mut len = 0;
+                self.visit_candidates(master, row, effect_range, upgrade_only, |_, n| len += n)?;
+                for _ in 0..len {
+                    self.next_key();
+                }
+            }
             return Ok(Vec::new());
         }
         let order = s(&row["orderType"]);

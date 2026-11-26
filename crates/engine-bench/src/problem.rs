@@ -83,28 +83,51 @@ impl BenchMasterIndex {
     }
 
     pub fn resolve_audition(&self, prod_id: &str, idol_id: &str, step_type: &str, step_select_number: Option<i32>) -> Option<&Cell> {
-        let char_id = self
-            .idol_by_id
-            .get(idol_id)
-            .and_then(|r| r["characterId"].as_str())
-            .unwrap_or("shro");
-        let want_id = format!("p_step_audition_difficulty-{char_id}");
-        let cands: Vec<&Cell> = self
-            .aud_rows
-            .iter()
-            .filter(|r| {
-                s(&r["produceId"]) == prod_id
-                    && s(&r["stepType"]) == step_type
-                    && s(&r["id"]) == want_id
-            })
-            .collect();
-        if !cands.is_empty() {
+        fn pick_best<'a>(cands: &[&'a Cell], step_select_number: Option<i32>) -> Option<&'a Cell> {
+            if cands.is_empty() {
+                return None;
+            }
             if let Some(num) = step_select_number {
                 if let Some(&hit) = cands.iter().find(|r| n(&r["number"]) == num) {
                     return Some(hit);
                 }
             }
-            return cands.last().copied();
+            cands.last().copied()
+        }
+        // 1. Exact idol-card audition row (`p_step_audition_difficulty-{idol_card_id}`, used by produce-008!)
+        if !idol_id.is_empty() {
+            let want_idol = format!("p_step_audition_difficulty-{idol_id}");
+            let idol_cands: Vec<&Cell> = self
+                .aud_rows
+                .iter()
+                .filter(|r| {
+                    s(&r["produceId"]) == prod_id
+                        && s(&r["stepType"]) == step_type
+                        && s(&r["id"]) == want_idol
+                })
+                .collect();
+            if let Some(hit) = pick_best(&idol_cands, step_select_number) {
+                return Some(hit);
+            }
+        }
+        // 2. Character-level audition row (`p_step_audition_difficulty-{char_id}`, used by produce-007 / Hajime / NIA)
+        let char_id = self
+            .idol_by_id
+            .get(idol_id)
+            .and_then(|r| r["characterId"].as_str())
+            .unwrap_or("shro");
+        let want_char = format!("p_step_audition_difficulty-{char_id}");
+        let char_cands: Vec<&Cell> = self
+            .aud_rows
+            .iter()
+            .filter(|r| {
+                s(&r["produceId"]) == prod_id
+                    && s(&r["stepType"]) == step_type
+                    && s(&r["id"]) == want_char
+            })
+            .collect();
+        if let Some(hit) = pick_best(&char_cands, step_select_number) {
+            return Some(hit);
         }
         self.aud_rows
             .iter()
@@ -693,7 +716,17 @@ pub fn build_loadout_template_engine(
         })
         .collect();
 
+    // Match live server enchant registration order: main_item_enchant_ids -> produce_item_ids -> lesson_start_enchant_ids -> memory
     let mut items: Vec<Value> = Vec::new();
+    if let Some(eids) = loadout.get("main_item_enchant_ids").and_then(Value::as_array) {
+        let effs: Vec<Value> = eids
+            .iter()
+            .filter_map(|v| v.as_str().filter(|x| !x.is_empty()).map(|id| serde_json::json!({ "id": id })))
+            .collect();
+        if !effs.is_empty() {
+            items.push(serde_json::json!({ "id": "__main_item__", "effects": effs }));
+        }
+    }
     if let Some(pids) = loadout.get("produce_item_ids").and_then(Value::as_array) {
         for pidv in pids {
             let Some(pid) = pidv.as_str() else { continue; };
@@ -714,18 +747,13 @@ pub fn build_loadout_template_engine(
             }
         }
     }
-    for (bucket, field) in [
-        ("__main_item__", "main_item_enchant_ids"),
-        ("__lesson_start__", "lesson_start_enchant_ids"),
-    ] {
-        if let Some(eids) = loadout.get(field).and_then(Value::as_array) {
-            let effs: Vec<Value> = eids
-                .iter()
-                .filter_map(|v| v.as_str().filter(|x| !x.is_empty()).map(|id| serde_json::json!({ "id": id })))
-                .collect();
-            if !effs.is_empty() {
-                items.push(serde_json::json!({ "id": bucket, "effects": effs }));
-            }
+    if let Some(eids) = loadout.get("lesson_start_enchant_ids").and_then(Value::as_array) {
+        let effs: Vec<Value> = eids
+            .iter()
+            .filter_map(|v| v.as_str().filter(|x| !x.is_empty()).map(|id| serde_json::json!({ "id": id })))
+            .collect();
+        if !effs.is_empty() {
+            items.push(serde_json::json!({ "id": "__lesson_start__", "effects": effs }));
         }
     }
     if let Some(mids) = loadout.get("memory_ability_ids").and_then(Value::as_array) {

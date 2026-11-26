@@ -584,13 +584,14 @@ fn adapt(policy: &mut PolicyMap, seq: &[SeqStep], alpha: f32) {
     }
 }
 
-fn nrpa(
+fn nrpa_alpha(
     level: u8,
     policy: &PolicyMap,
     root: &Engine,
     prng: &mut u32,
     deadline: Instant,
     n_iter: usize,
+    alpha: f32,
     root_filter: Option<&[i32]>,
     stats: &mut SearchStats,
 ) -> BestLine {
@@ -604,13 +605,14 @@ fn nrpa(
         if i > 0 && Instant::now() >= deadline {
             break;
         }
-        let cand = nrpa(
+        let cand = nrpa_alpha(
             level - 1,
             &local_policy,
             root,
             prng,
             deadline,
             n_iter,
+            alpha,
             root_filter,
             stats,
         );
@@ -618,18 +620,33 @@ fn nrpa(
             best = cand;
         }
         if !best.seq.is_empty() {
-            adapt(&mut local_policy, &best.seq, 1.0);
+            adapt(&mut local_policy, &best.seq, alpha);
         }
     }
     best
 }
 
-fn search_world_gnrpa_warm(
+#[allow(dead_code)]
+fn nrpa(
+    level: u8,
+    policy: &PolicyMap,
+    root: &Engine,
+    prng: &mut u32,
+    deadline: Instant,
+    n_iter: usize,
+    root_filter: Option<&[i32]>,
+    stats: &mut SearchStats,
+) -> BestLine {
+    nrpa_alpha(level, policy, root, prng, deadline, n_iter, 1.0, root_filter, stats)
+}
+
+fn search_world_gnrpa_cfg(
     world: &Engine,
     prng_seed: u32,
     deadline: Instant,
     level: u8,
     inner_iter: usize,
+    alpha: f32,
     root_filter: Option<&[i32]>,
     warm_policy: Option<&PolicyMap>,
 ) -> (BestLine, SearchStats) {
@@ -649,13 +666,14 @@ fn search_world_gnrpa_warm(
         if round > 0 && Instant::now() >= deadline {
             break;
         }
-        let cand = nrpa(
+        let cand = nrpa_alpha(
             level,
             &policy,
             world,
             &mut prng,
             deadline,
             inner_iter,
+            alpha,
             root_filter,
             &mut stats,
         );
@@ -666,11 +684,10 @@ fn search_world_gnrpa_warm(
             stale_rounds += 1;
         }
         if stale_rounds >= 3 {
-            // Periodic random restart escapes local optima while retaining global_best.
             policy.clear();
             stale_rounds = 0;
         } else if !global_best.seq.is_empty() {
-            adapt(&mut policy, &global_best.seq, 0.5);
+            adapt(&mut policy, &global_best.seq, alpha * 0.5);
         }
         round += 1;
         if round >= 512 || Instant::now() >= deadline {
@@ -678,6 +695,18 @@ fn search_world_gnrpa_warm(
         }
     }
     (global_best, stats)
+}
+
+fn search_world_gnrpa_warm(
+    world: &Engine,
+    prng_seed: u32,
+    deadline: Instant,
+    level: u8,
+    inner_iter: usize,
+    root_filter: Option<&[i32]>,
+    warm_policy: Option<&PolicyMap>,
+) -> (BestLine, SearchStats) {
+    search_world_gnrpa_cfg(world, prng_seed, deadline, level, inner_iter, 1.0, root_filter, warm_policy)
 }
 
 fn search_world_gnrpa(
@@ -2151,9 +2180,289 @@ fn pimc_is_search_on_board(
     }))
 }
 
+// =========================================================================
+// Exact Last-<=2-Turns Endgame Solver (`solve_tail_exact`) with 64-bit TT
+// =========================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TailKey {
+    hash: u64,
+    score: i32,
+    stamina: i32,
+    block: i32,
+    turn_play: u32,
+}
+
+impl std::hash::Hash for TailKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+#[inline]
+fn mix64(mut h: u64, v: u64) -> u64 {
+    h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 27)
+}
+
+fn tail_state_key(e: &Engine) -> TailKey {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = mix64(h, e.rng as u64);
+    h = mix64(h, ((e.turn as u64) << 32) | ((e.play_count as u64) << 16) | (e.base_plays_spent as u64 & 0xffff));
+    h = mix64(h, ((e.stamina as u64) << 32) | (e.block as u64 & 0xffff_ffff));
+    h = mix64(h, ((e.score_of() as u64) << 32) | (e.full_power_point as u64 & 0xffff_ffff));
+    h = mix64(h, ((e.stance.ty as u64) << 16) | (e.stance.step as u64 & 0xffff));
+    for d in &e.drinks {
+        h = mix64(h, (d.uses as u64) ^ fnv1a(0x5566, d.id().as_bytes()));
+    }
+    h = mix64(
+        h,
+        ((e.pools.hand.len() as u64) << 48)
+            | ((e.pools.deck.len() as u64) << 32)
+            | ((e.pools.grave.len() as u64) << 16)
+            | (e.pools.hold.len() as u64),
+    );
+    h = mix64(h, e.pools.lost.len() as u64);
+    for &ch in &e.pools.hand {
+        let c = e.card(ch);
+        let chash = fnv1a(0x7788, c.id().as_bytes())
+            ^ ((c.upgrade_count() as u64) << 40)
+            ^ ((c.customize_count() as u64) << 32)
+            ^ ((c.effect_levels() as u64) << 24);
+        h = mix64(h, chash);
+    }
+    for &ch in e.pools.deck.iter().take(6) {
+        let c = e.card(ch);
+        h = mix64(h, fnv1a(0x99aa, c.id().as_bytes()) ^ (c.upgrade_count() as u64));
+    }
+    for st in e.statuses.iter() {
+        let sh = fnv1a(0xbbcc, st.kind().as_bytes())
+            ^ ((st.value() as u64) << 24)
+            ^ ((st.turns() as u64) & 0xffff);
+        h = mix64(h, sh);
+    }
+    for en in e.enchantments.iter() {
+        if !en.enchant_id().is_empty() {
+            let eh = fnv1a(0xddee, en.enchant_id().as_bytes())
+                ^ ((en.remaining_uses().unwrap_or(-1) as u64) << 16)
+                ^ (en.expires_turn().unwrap_or(-1) as u64 & 0xffff);
+            h = mix64(h, eh);
+        }
+    }
+    TailKey {
+        hash: h,
+        score: e.score_of(),
+        stamina: e.stamina,
+        block: e.block,
+        turn_play: ((e.turn as u32) << 16) | ((e.play_count as u32) & 0xff) | (((e.pools.hand.len() as u32) & 0xff) << 8),
+    }
+}
+
+fn gen_combinations(n: usize, min_k: usize, max_k: usize, cap: usize) -> (Vec<Vec<usize>>, bool) {
+    fn dfs(start: usize, n: usize, target_k: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>, cap: usize, trunc: &mut bool) {
+        if cur.len() == target_k {
+            if out.len() < cap {
+                out.push(cur.clone());
+            } else {
+                *trunc = true;
+            }
+            return;
+        }
+        if *trunc {
+            return;
+        }
+        let need = target_k - cur.len();
+        if start + need > n {
+            return;
+        }
+        for i in start..=(n - need) {
+            cur.push(i);
+            dfs(i + 1, n, target_k, cur, out, cap, trunc);
+            cur.pop();
+            if *trunc {
+                return;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut trunc = false;
+    let hi = max_k.min(n);
+    let lo = min_k.min(hi);
+    for k in (lo..=hi).rev() {
+        dfs(0, n, k, &mut cur, &mut out, cap, &mut trunc);
+        if trunc {
+            break;
+        }
+    }
+    (out, trunc)
+}
+
+fn expand_action_with_selects(
+    parent: &Engine,
+    action: i32,
+    prefix: &mut Vec<Vec<usize>>,
+    out: &mut Vec<(Engine, Vec<Vec<usize>>)>,
+    truncated: &mut bool,
+    depth: usize,
+) {
+    if depth > 3 || out.len() >= 32 {
+        if out.len() >= 32 {
+            *truncated = true;
+        }
+        return;
+    }
+    let mut trial = parent.clone();
+    trial.select_live = false;
+    match trial.step_with_selects(action, prefix.clone()) {
+        Ok(()) => {
+            out.push((trial, prefix.clone()));
+        }
+        Err(msg) => {
+            let Some(json_str) = msg.strip_prefix("SELECT_REQUIRED ") else {
+                return;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+                return;
+            };
+            let n_cands = val
+                .get("candidates")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            let min_k = val.get("min").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let max_k = val.get("max").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if n_cands == 0 && min_k > 0 {
+                return;
+            }
+            let (combos, trunc) = gen_combinations(n_cands, min_k, max_k, 24);
+            if trunc {
+                *truncated = true;
+            }
+            for picks in combos {
+                prefix.push(picks);
+                expand_action_with_selects(parent, action, prefix, out, truncated, depth + 1);
+                prefix.pop();
+                if out.len() >= 32 {
+                    *truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct TailCtx {
+    deadline: Instant,
+    nodes: u64,
+    node_cap: u64,
+    aborted: bool,
+    truncated: bool,
+    tt: HashMap<TailKey, (LineRank, Vec<RecordedCommand>), BuildHasherDefault<IdentityHasher>>,
+}
+
+fn tail_dfs(
+    e: &Engine,
+    depth: usize,
+    root_filter: Option<&[i32]>,
+    ctx: &mut TailCtx,
+) -> (LineRank, Vec<RecordedCommand>) {
+    if e.is_finished() || depth >= 48 {
+        return (LineRank::of(e), Vec::new());
+    }
+    ctx.nodes += 1;
+    if ctx.nodes >= ctx.node_cap || (ctx.nodes & 63 == 0 && Instant::now() >= ctx.deadline) {
+        ctx.aborted = true;
+        return (LineRank::MIN, Vec::new());
+    }
+    let key = tail_state_key(e);
+    if depth > 0 {
+        if let Some(cached) = ctx.tt.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let mut probe = e.clone();
+    let mut actions = Vec::with_capacity(12);
+    let _ = legal_actions_into(&mut probe, &mut actions);
+    if depth == 0 {
+        if let Some(rf) = root_filter {
+            if !rf.is_empty() {
+                let filtered: Vec<i32> = actions.iter().copied().filter(|a| rf.contains(a)).collect();
+                if !filtered.is_empty() {
+                    actions = filtered;
+                }
+            }
+        }
+    }
+    if actions.is_empty() {
+        return (LineRank::of(e), Vec::new());
+    }
+    // Order plays & drinks before `-1` (end turn) so strong lines are found immediately even if capped!
+    actions.sort_by_key(|&a| if a == -1 { 2 } else if a >= 0 { 0 } else { 1 });
+
+    let mut best_rank = LineRank::MIN;
+    let mut best_cmds: Vec<RecordedCommand> = Vec::new();
+    let mut children = Vec::with_capacity(4);
+    let mut sel_buf = Vec::new();
+
+    for act in actions {
+        children.clear();
+        sel_buf.clear();
+        expand_action_with_selects(e, act, &mut sel_buf, &mut children, &mut ctx.truncated, 0);
+        for (child, sels) in children.drain(..) {
+            let (r, mut tail_cmds) = tail_dfs(&child, depth + 1, None, ctx);
+            if ctx.aborted {
+                return (best_rank, best_cmds);
+            }
+            if r > best_rank {
+                best_rank = r;
+                let mut full = Vec::with_capacity(1 + tail_cmds.len());
+                full.push(RecordedCommand {
+                    action: act,
+                    selects: sels,
+                });
+                full.append(&mut tail_cmds);
+                best_cmds = full;
+            }
+        }
+    }
+
+    if !ctx.aborted && depth > 0 && ctx.tt.len() < 250_000 {
+        ctx.tt.insert(key, (best_rank, best_cmds.clone()));
+    }
+    (best_rank, best_cmds)
+}
+
+fn solve_tail_exact(
+    base: &Engine,
+    tail_budget_ms: u64,
+    root_filter: Option<&[i32]>,
+) -> (BestLine, u64, bool) {
+    let mut ctx = TailCtx {
+        deadline: Instant::now() + Duration::from_millis(tail_budget_ms.max(10)),
+        nodes: 0,
+        node_cap: 300_000,
+        aborted: false,
+        truncated: false,
+        tt: HashMap::with_capacity_and_hasher(8192, BuildHasherDefault::default()),
+    };
+    let (rank, commands) = tail_dfs(base, 0, root_filter, &mut ctx);
+    let proven = !ctx.aborted && !ctx.truncated && !commands.is_empty() && rank > LineRank::MIN;
+    let first_action = commands.first().map_or(-1, |c| c.action);
+    let line = BestLine {
+        rank,
+        first_action,
+        commands,
+        seq: Vec::new(),
+    };
+    (line, ctx.nodes, proven)
+}
+
 /// Open-information GNRPA solver directly on an existing GexBoard (no deck reshuffle).
-/// Returns full executable commands (actions + exact per-step Select index arrays)
-/// and secondary metrics for cap-aware exams.
+/// Automatically activates Exact Last-<=2-Turns DFS + Transposition Table when `limit_turn - turn <= 1`,
+/// and runs multi-alpha / multi-level diverse 16-thread GNRPA otherwise.
 pub fn gnrpa_solve_board(
     base: &Engine,
     budget_ms: u64,
@@ -2162,35 +2471,89 @@ pub fn gnrpa_solve_board(
     inner_iter: usize,
     seed: u32,
 ) -> Cell {
+    gnrpa_solve_board_filtered(base, budget_ms, threads, level, inner_iter, seed, None)
+}
+
+/// Same as `gnrpa_solve_board`, restricting the root move to `root_filter` when provided.
+pub fn gnrpa_solve_board_filtered(
+    base: &Engine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+) -> Cell {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(budget_ms.max(10));
     let t_count = threads.clamp(1, 32);
     let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
-    let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
-        vec![search_world_gnrpa(base, seed, deadline, level, inner_iter, None)]
-    } else {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(t_count);
-            for ti in 0..t_count {
-                let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
-                handles.push(scope.spawn(move || {
-                    search_world_gnrpa(base, s, deadline, level, inner_iter, None)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
-    };
+    let rem_turns = base.limit_turn - base.turn;
+    let rf_opt = root_filter.filter(|rf| !rf.is_empty());
 
     let mut total_rollouts = 0u64;
     let mut total_steps = 0u64;
     let mut best = BestLine::empty(-1);
-    for (line, st) in results {
-        total_rollouts += st.rollouts;
-        total_steps += st.steps;
-        if line.rank > best.rank {
-            best = line;
+    let mut proven_optimal = false;
+
+    // Last <=2 turns: run exact DFS + 64-bit Transposition Table first!
+    // If proved globally optimal within budget, return immediately (0ms on remaining steps!).
+    if rem_turns <= 1 {
+        let tail_ms = if rem_turns <= 0 {
+            (budget_ms * 75 / 100).min(1500).max(20)
+        } else {
+            (budget_ms * 45 / 100).min(1000).max(20)
+        };
+        let (tail_line, tail_nodes, proven) = solve_tail_exact(base, tail_ms, rf_opt);
+        total_steps += tail_nodes;
+        if tail_line.rank > best.rank && !tail_line.commands.is_empty() {
+            best = tail_line;
+        }
+        if proven {
+            proven_optimal = true;
         }
     }
+
+    if !proven_optimal && Instant::now() < deadline {
+        // Diversify worker threads across `(alpha, inner_iter, level)` for deeper combo discovery!
+        let alphas = [1.0f32, 0.70, 1.30, 0.85];
+        let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
+            vec![search_world_gnrpa_cfg(base, seed, deadline, level, inner_iter, 1.0, rf_opt, None)]
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(t_count);
+                for ti in 0..t_count {
+                    let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
+                    let alpha = alphas[ti % alphas.len()];
+                    // On high-budget early/mid-game (>=1200ms, >=3 turns left), assign 4 of 16 threads
+                    // to level-3 nested NRPA (inner=10) to uncover deeper multi-turn Logic/Anomaly combos!
+                    let (t_lvl, t_iter) = if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
+                        (3u8, 10usize)
+                    } else {
+                        let it = match ti % 3 {
+                            0 => inner_iter,
+                            1 => (inner_iter * 3 / 2).min(36),
+                            _ => (inner_iter * 4 / 5).max(12),
+                        };
+                        (level, it)
+                    };
+                    handles.push(scope.spawn(move || {
+                        search_world_gnrpa_cfg(base, s, deadline, t_lvl, t_iter, alpha, rf_opt, None)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+
+        for (line, st) in results {
+            total_rollouts += st.rollouts;
+            total_steps += st.steps;
+            if line.rank > best.rank {
+                best = line;
+            }
+        }
+    }
+
     let actions: Vec<Cell> = best.commands.iter().map(|c| data!(c.action)).collect();
     let selects: Vec<Cell> = best
         .commands
@@ -2208,6 +2571,7 @@ pub fn gnrpa_solve_board(
     let capped = base.limit_border > 0 && best.rank.score >= base.limit_border;
     data!({
         "score": best.rank.score,
+        "provenOptimal": proven_optimal,
         "drinksUsed": drinks_used,
         "drinksRemaining": best.rank.drinks_remaining,
         "stamina": best.rank.stamina,
