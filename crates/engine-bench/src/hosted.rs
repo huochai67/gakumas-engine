@@ -153,12 +153,64 @@ pub fn run_hosted_eval(
 
     let (eval_id, slots): (String, Vec<Value>) = if let Some(ref eid) = cfg.resume_eval_id {
         let info = api_request(&agent, &cfg.base_url, &token, "GET", &format!("/api/evals/{eid}"), None)?;
-        let pending = info
+        let mut pending = info
             .get("pending")
             .or_else(|| info.get("slots"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if pending.is_empty() {
+            // `GET /api/evals/:id` returns `{done: [{id, slot, score}], set, seeds_per_problem, total}`.
+            // Reconstruct remaining `(id, slot)` pairs from the set's core problem list minus `done`.
+            let mut server_done: HashSet<(String, usize)> = HashSet::new();
+            if let Some(done_arr) = info.get("done").and_then(Value::as_array) {
+                for d in done_arr {
+                    if let Some(pid) = d.get("id").and_then(Value::as_str) {
+                        let sl = d.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        server_done.insert((pid.to_owned(), sl));
+                    }
+                }
+            }
+            let set_name = info
+                .get("set")
+                .and_then(Value::as_str)
+                .unwrap_or(&cfg.set)
+                .to_owned();
+            let spp = info
+                .get("seeds_per_problem")
+                .and_then(Value::as_u64)
+                .map(|x| x as usize)
+                .unwrap_or(seeds);
+            let mut prob_ids: Vec<String> = if !cfg.only.is_empty() {
+                cfg.only.clone()
+            } else {
+                let sets_val = api_request(&agent, &cfg.base_url, &token, "GET", "/api/sets", None)?;
+                let mut found = Vec::new();
+                if let Some(arr) = sets_val.as_array() {
+                    if let Some(s_obj) = arr
+                        .iter()
+                        .find(|x| x.get("set").and_then(Value::as_str) == Some(set_name.as_str()))
+                    {
+                        if let Some(core_arr) = s_obj.get("core").and_then(Value::as_array) {
+                            for v in core_arr {
+                                if let Some(pid) = v.as_str() {
+                                    found.push(pid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            prob_ids.shrink_to_fit();
+            for pid in prob_ids {
+                for sl in 0..spp {
+                    if !server_done.contains(&(pid.clone(), sl)) {
+                        pending.push(serde_json::json!({ "id": pid, "slot": sl }));
+                    }
+                }
+            }
+        }
         eprintln!("Resumed hosted eval={eid}, pending_slots={}", pending.len());
         (eid.clone(), pending)
     } else {
