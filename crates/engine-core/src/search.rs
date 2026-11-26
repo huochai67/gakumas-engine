@@ -1375,8 +1375,8 @@ pub fn pimc_search_on_board_nn(
         }));
     }
 
-    // Precompute root GKNet log-probabilities & counterfactual advantages for `nn-hybrid` (~0.06ms)
-    let use_nn_hybrid = mode == "nn-hybrid" && nn.is_some();
+    // Precompute root GKNet log-probabilities & counterfactual advantages for `nn-hybrid` / `locked-deck-nn` (~0.06ms)
+    let use_nn_hybrid = (mode == "nn-hybrid" || mode == "locked-deck-nn") && nn.is_some();
     let (nn_root_logp, nn_root_adv, nn_top_actions): (HashMap<i32, f32>, HashMap<i32, f32>, Vec<i32>) =
         if use_nn_hybrid {
             let g = nn.unwrap();
@@ -1413,7 +1413,19 @@ pub fn pimc_search_on_board_nn(
             (HashMap::new(), HashMap::new(), Vec::new())
         };
 
-    let worlds: Vec<Engine> = world_seeds.iter().map(|&sd| sample_world(base, sd)).collect();
+    let preserve_deck = mode == "locked-deck" || mode == "locked-deck-nn";
+    let worlds: Vec<Engine> = world_seeds
+        .iter()
+        .map(|&sd| {
+            if preserve_deck {
+                let mut w = base.clone();
+                w.rng = if sd == 0 { 1 } else { sd };
+                w
+            } else {
+                sample_world(base, sd)
+            }
+        })
+        .collect();
     let mut total_rollouts = 0u64;
     let mut total_steps = 0u64;
 
@@ -1511,7 +1523,9 @@ pub fn pimc_search_on_board_nn(
     }
 
     let vote_budget_ms = if mode == "vote" || legal_actions.len() <= 2 {
-        if (mode == "hybrid" || mode == "nn-hybrid") && legal_actions.len() <= 2 {
+        if (mode == "hybrid" || mode == "nn-hybrid" || mode == "locked-deck" || mode == "locked-deck-nn")
+            && legal_actions.len() <= 2
+        {
             0
         } else {
             budget_ms
@@ -1596,7 +1610,7 @@ pub fn pimc_search_on_board_nn(
     let total_votes: usize = ranked.iter().map(|x| x.1).sum();
     let nn_agrees_top1 = !use_nn_hybrid
         || nn_top_actions.first().copied() == ranked.first().map(|x| x.0);
-    let unanimous_early = (mode == "hybrid" || mode == "nn-hybrid")
+    let unanimous_early = (mode == "hybrid" || mode == "nn-hybrid" || mode == "locked-deck" || mode == "locked-deck-nn")
         && nn_agrees_top1
         && !ranked.is_empty()
         && total_votes >= 8

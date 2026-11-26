@@ -100,6 +100,8 @@ pub struct ObsTracker {
     shadow_pre_action: Option<Engine>,
     shadow_action_code: Option<i32>,
     shadow_engine: Option<Engine>,
+    // Optional PRNG Seed-Locking tracker (used ONLY when `cfg.mode == "seedlock"`).
+    pub seed_tracker: crate::seedlock::SeedTracker,
 }
 
 impl ObsTracker {
@@ -197,6 +199,9 @@ impl ObsTracker {
     /// Record the chosen action for `obs` so subsequent root `Select` steps and the
     /// shadow belief-state tracker can advance deterministic internal counters.
     pub fn record_action(&mut self, obs: &Value, action: &Value) {
+        if self.seed_tracker.initialized {
+            self.seed_tracker.record_action(obs, action);
+        }
         let op = action.get(0).and_then(Value::as_str).unwrap_or("");
         if op == "select" {
             let picks: Vec<usize> = action
@@ -753,8 +758,13 @@ fn build_board_spec(
 
     let plays = nm.get("plays").and_then(Value::as_i64).unwrap_or(0) as i32;
     let playable = nm.get("playable").and_then(Value::as_i64).unwrap_or(0) as i32;
+    let research_whitelist = loadout
+        .get("research_card_ids")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(vec![]));
     let board = serde_json::json!({
         "planType": if plan_type.is_empty() { Value::Null } else { Value::String(plan_type) },
+        "planIgnoreProduceCardWhiteList": research_whitelist,
         "rules": Value::Object(rules_map),
         "randomState": 1,
         "limitTurn": limit_turn,
@@ -1076,6 +1086,21 @@ pub fn decide_action(
                 early_stop: true,
             });
         }
+        // In `seedlock` mode, if seed is locked and our cached open-info plan queued exact select picks, use them!
+        if cfg.mode == "seedlock" && tracked.seed_tracker.is_locked() {
+            if let Some(picks) = tracked.seed_tracker.active_selects.pop_front() {
+                let want = serde_json::json!(["select", picks]);
+                if let Some(found) = legal.iter().find(|a| **a == want) {
+                    return Ok(Decision {
+                        action: found.clone(),
+                        meta: serde_json::json!({ "mode": "seedlock-select" }),
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        rollouts: 0,
+                        early_stop: true,
+                    });
+                }
+            }
+        }
         return Ok(decide_select_pimc(
             idx, obs, loadout, tracked, legal, world_rng, cfg, t0,
         ));
@@ -1084,7 +1109,27 @@ pub fn decide_action(
     let (base, legal_int, int_to_obs) = hydrate_with_shadow(idx, obs, loadout, tracked)?;
     tracked.sync_shadow(&base);
 
+    // Two-phase `seedlock` mode:
+    //   1. Before seed locks (`candidates > 1`): seamlessly use `nn-hybrid` (or `hybrid`) as pre-lock policy.
+    //   2. Once seed uniquely locks (`candidates == 1`): switch OFF NN and run pure 16-thread Open-Info GNRPA
+    //      with a monotonic anytime optimal plan cache + self-healing re-anchoring onto `base`!
+    if cfg.mode == "seedlock" {
+        tracked.seed_tracker.sync_obs(idx, obs, loadout, &base);
+    }
+    // Deduct any Turn-1 seed-scan time already spent in `sync_obs` so high-budget runs
+    // (e.g. 2500-3000ms under 5s step limit) NEVER risk a Turn-1 step timeout!
+    let step_budget_ms = if cfg.mode == "seedlock" {
+        cfg.budget_ms
+            .saturating_sub(t0.elapsed().as_millis() as u64)
+            .max(150)
+    } else {
+        cfg.budget_ms
+    };
+
     if legal.len() == 1 {
+        if cfg.mode == "seedlock" && tracked.seed_tracker.is_locked() {
+            tracked.seed_tracker.advance_forced_plan(obs, &legal[0]);
+        }
         return Ok(Decision {
             action: legal[0].clone(),
             meta: serde_json::json!({ "mode": "forced" }),
@@ -1092,6 +1137,94 @@ pub fn decide_action(
             rollouts: 0,
             early_stop: true,
         });
+    }
+
+    if cfg.mode == "seedlock" && tracked.seed_tracker.is_locked() {
+        if tracked.seed_tracker.needs_post_reshuffle_averaging() {
+            // 1st-cycle deck order is 100% locked & exact, while post-reshuffle RNG may have drifted
+            // on live online servers: build `deck_locked_base` directly from `base` (100% synced drinks
+            // & legal_int!) with exact locked `pools.deck`, and average over `w_count` post-reshuffle
+            // worlds (with GKNet-v2 guidance when available — strictly dominates blind `nn-hybrid`!).
+            if let Some(deck_locked_base) = tracked.seed_tracker.build_deck_locked_board(&base) {
+                let w_count = if cfg.worlds == 0 { 32 } else { cfg.worlds.max(1) };
+                let mut w_seeds = Vec::with_capacity(w_count);
+                for _ in 0..w_count {
+                    let mut s = *world_rng;
+                    if s == 0 { s = 0x574f_524c; }
+                    let _ = Engine::next_rand_u32(&mut s, 1);
+                    *world_rng = s;
+                    w_seeds.push(s);
+                }
+                if !legal_int.is_empty() {
+                    let nn_g = cfg.nn.as_ref().map(|b| engine_core::search::NnGuidance {
+                        net: &b.net,
+                        vocab: &b.vocab,
+                        val_weight: cfg.nn_val_weight,
+                        pol_weight: cfg.nn_pol_weight,
+                    });
+                    let ld_mode = if nn_g.is_some() { "locked-deck-nn" } else { "locked-deck" };
+                    let search_t0 = Instant::now();
+                    if let Ok(res_cell) = engine_core::search::pimc_search_on_board_nn(
+                        &deck_locked_base,
+                        &legal_int,
+                        &w_seeds,
+                        step_budget_ms,
+                        cfg.threads,
+                        ld_mode,
+                        cfg.level,
+                        cfg.inner_iter,
+                        search_t0,
+                        nn_g.as_ref(),
+                    ) {
+                        let chosen_code = n(&res_cell["action"]);
+                        let action = int_to_obs
+                            .get(&chosen_code)
+                            .cloned()
+                            .unwrap_or_else(|| legal[0].clone());
+                        let rollouts = res_cell["rollouts"].as_u64().unwrap_or(0);
+                        let early_stop = res_cell["earlyStop"].as_bool().unwrap_or(false);
+                        return Ok(Decision {
+                            action,
+                            meta: serde_json::json!({
+                                "mode": ld_mode,
+                                "lockTurn": tracked.seed_tracker.lock_turn,
+                                "worlds": w_count,
+                                "rollouts": rollouts,
+                            }),
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            rollouts,
+                            early_stop,
+                        });
+                    }
+                }
+            }
+        }
+        let mut s = *world_rng;
+        if s == 0 { s = 0x574f_524c; }
+        let _ = Engine::next_rand_u32(&mut s, 1);
+        *world_rng = s;
+        if let Some((action, rollouts, best_plan_score)) = tracked.seed_tracker.decide_locked_action(
+            obs,
+            legal,
+            step_budget_ms,
+            cfg.threads,
+            cfg.level,
+            cfg.inner_iter,
+            s,
+        ) {
+            return Ok(Decision {
+                action,
+                meta: serde_json::json!({
+                    "mode": "seedlock-open",
+                    "lockTurn": tracked.seed_tracker.lock_turn,
+                    "planScore": best_plan_score,
+                    "rollouts": rollouts,
+                }),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                rollouts,
+                early_stop: false,
+            });
+        }
     }
 
     let deck_len = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
@@ -1138,16 +1271,22 @@ pub fn decide_action(
         val_weight: cfg.nn_val_weight,
         pol_weight: cfg.nn_pol_weight,
     });
+    let search_t0 = Instant::now();
+    let eff_mode = if cfg.mode == "seedlock" {
+        if cfg.nn.is_some() { "nn-hybrid" } else { "hybrid" }
+    } else {
+        cfg.mode.as_str()
+    };
     let res_cell = engine_core::search::pimc_search_on_board_nn(
         &base,
         &legal_int,
         &world_seeds,
-        cfg.budget_ms,
+        step_budget_ms,
         cfg.threads,
-        &cfg.mode,
+        eff_mode,
         cfg.level,
         cfg.inner_iter,
-        t0,
+        search_t0,
         nn_guidance.as_ref(),
     )?;
     let chosen_code = n(&res_cell["action"]);

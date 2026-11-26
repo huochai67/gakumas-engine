@@ -527,8 +527,13 @@ pub fn build_problem_engine(idx: &BenchMasterIndex, problem: &BenchProblem, seed
     let max_stamina = lo.get("max_stamina").and_then(Value::as_i64).unwrap_or(stamina as i64) as i32;
     let drinks = lo.get("drink_ids").cloned().unwrap_or_else(|| Value::Array(vec![]));
 
+    let research_whitelist = lo
+        .get("research_card_ids")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(vec![]));
     let opts = serde_json::json!({
         "planType": if plan_type.is_empty() { Value::Null } else { Value::String(plan_type.clone()) },
+        "planIgnoreProduceCardWhiteList": research_whitelist,
         "rules": Value::Object(rules_map),
         "randomState": post_state,
         "limitTurn": limit_turn,
@@ -573,6 +578,248 @@ pub fn build_problem_engine(idx: &BenchMasterIndex, problem: &BenchProblem, seed
         permils: [b_vo, b_da, b_vi],
     };
     Ok((engine, meta))
+}
+
+/// Build a pre-entry unshuffled template `Engine` strictly from public `loadout` + Turn-1 `obs`
+/// (ZERO access to seed or judge internals). Used by `SeedTracker` to instantiate candidate seeds
+/// in microseconds without re-parsing Master JSON.
+pub fn build_loadout_template_engine(
+    idx: &BenchMasterIndex,
+    loadout: &Value,
+    obs: &Value,
+) -> R<(Engine, Vec<Value>, [i32; 3], i32, i32)> {
+    let ex = obs.get("exam").unwrap_or(&Value::Null);
+    let prod_id = ex
+        .get("produce")
+        .and_then(Value::as_str)
+        .or_else(|| loadout.get("produce_id").and_then(Value::as_str))
+        .unwrap_or("produce-008");
+    let idol_id = ex
+        .get("idol")
+        .and_then(Value::as_str)
+        .or_else(|| loadout.get("idol_card_id").and_then(Value::as_str))
+        .unwrap_or("");
+    let round = loadout
+        .get("round")
+        .and_then(Value::as_str)
+        .or_else(|| ex.get("step").and_then(Value::as_str))
+        .unwrap_or("mid1");
+    let step_select = loadout.get("step_select_number").and_then(Value::as_i64).map(|x| x as i32);
+
+    let idol = idx.idol_by_id.get(idol_id);
+    let plan_type = idol
+        .and_then(|r| r["planType"].as_str())
+        .map(|s| s.strip_prefix("ProducePlanType_").unwrap_or(s).to_owned())
+        .unwrap_or_else(|| match ex.get("plan").and_then(Value::as_i64) {
+            Some(1) => "Plan1".into(),
+            Some(2) => "Plan2".into(),
+            Some(3) => "Plan3".into(),
+            _ => String::new(),
+        });
+
+    let setting_id = idx
+        .produce_by_id
+        .get(prod_id)
+        .and_then(|r| r["examSettingId"].as_str())
+        .unwrap_or("p_exam_setting-1");
+    let setting_row = idx.setting_by_id.get(setting_id);
+    let mut rules_map = Map::new();
+    let mut draw_per_turn = 3i32;
+    let mut turn_end_rec = 2i32;
+    let mut hand_limit = 5i32;
+    if let Some(sr) = setting_row {
+        if let Some(fields) = sr.as_object() {
+            for (k, v) in fields.iter() {
+                if let Cell::Number(num) = v {
+                    if let Some(i) = num.as_i64() {
+                        rules_map.insert(k.to_owned(), Value::from(i));
+                    } else if let Some(f) = num.as_f64() {
+                        rules_map.insert(k.to_owned(), Value::from(f));
+                    }
+                } else if let Cell::Bool(bv) = v {
+                    rules_map.insert(k.to_owned(), Value::Bool(*bv));
+                }
+            }
+        }
+        let d = n(&sr["turnStartDistribute"]);
+        if d > 0 { draw_per_turn = d; }
+        if !sr["examTurnEndRecoveryStamina"].is_null() {
+            turn_end_rec = n(&sr["examTurnEndRecoveryStamina"]);
+        }
+        let hl = n(&sr["handLimit"]);
+        if hl > 0 { hand_limit = hl; }
+    }
+
+    let step_enum = round_to_step_enum(round);
+    let aud = idx.resolve_audition(prod_id, idol_id, step_enum, step_select);
+    let limit_turn = ex.get("limit").and_then(Value::as_i64).unwrap_or(12).max(1) as i32;
+    let limit_border = aud.map(|r| n(&r["forceEndScore"]).max(0)).unwrap_or(0);
+    let gimmick_id = aud.and_then(|r| r["produceExamGimmickEffectGroupId"].as_str()).unwrap_or("");
+    let turn_gimmicks = compile_gimmick_group(&idx.master, gimmick_id);
+
+    let params = triple_i32(loadout.get("parameters"), 100);
+    let p_arr = ex.get("permil").and_then(Value::as_array);
+    let [def_vo, def_da, def_vi] = triple_i32(loadout.get("score_bonus_permils"), 10000);
+    let b_vo = p_arr.and_then(|a| a.first()).and_then(Value::as_i64).map(|x| x as i32).unwrap_or(def_vo);
+    let b_da = p_arr.and_then(|a| a.get(1)).and_then(Value::as_i64).map(|x| x as i32).unwrap_or(def_da);
+    let b_vi = p_arr.and_then(|a| a.get(2)).and_then(Value::as_i64).map(|x| x as i32).unwrap_or(def_vi);
+
+    let raw_deck: Vec<Value> = loadout
+        .get("deck_cards")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|c| parse_loadout_card(idx, c)).collect())
+        .unwrap_or_default();
+
+    let turn_targets: Vec<String> = ex
+        .get("types")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| match v.as_i64().unwrap_or(1) {
+                    1 => "vocal".into(),
+                    2 => "dance".into(),
+                    _ => "visual".into(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let turn_permils: Vec<i32> = turn_targets
+        .iter()
+        .map(|t| match t.as_str() {
+            "vocal" => b_vo,
+            "dance" => b_da,
+            "visual" => b_vi,
+            _ => 10000,
+        })
+        .collect();
+
+    let mut items: Vec<Value> = Vec::new();
+    if let Some(pids) = loadout.get("produce_item_ids").and_then(Value::as_array) {
+        for pidv in pids {
+            let Some(pid) = pidv.as_str() else { continue; };
+            let effs: Vec<Value> = idx
+                .master
+                .item_effects(pid)
+                .into_iter()
+                .filter_map(|e| {
+                    if !s(&e["effectType"]).ends_with("ExamStatusEnchant") {
+                        return None;
+                    }
+                    let eid = s(&e["produceExamStatusEnchantId"]);
+                    (!eid.is_empty()).then(|| serde_json::json!({ "id": eid }))
+                })
+                .collect();
+            if !effs.is_empty() {
+                items.push(serde_json::json!({ "id": pid, "effects": effs }));
+            }
+        }
+    }
+    for (bucket, field) in [
+        ("__main_item__", "main_item_enchant_ids"),
+        ("__lesson_start__", "lesson_start_enchant_ids"),
+    ] {
+        if let Some(eids) = loadout.get(field).and_then(Value::as_array) {
+            let effs: Vec<Value> = eids
+                .iter()
+                .filter_map(|v| v.as_str().filter(|x| !x.is_empty()).map(|id| serde_json::json!({ "id": id })))
+                .collect();
+            if !effs.is_empty() {
+                items.push(serde_json::json!({ "id": bucket, "effects": effs }));
+            }
+        }
+    }
+    if let Some(mids) = loadout.get("memory_ability_ids").and_then(Value::as_array) {
+        let mut mem_effs = Vec::new();
+        for midv in mids {
+            let Some(mid) = midv.as_str() else { continue; };
+            let Some(ma) = idx.mem_by_id.get(mid) else { continue; };
+            let sk_id = s(&ma["skillId"]);
+            let Some(sk) = idx.pskill_by_id.get(sk_id) else { continue; };
+            for k in ["produceEffectId1", "produceEffectId2", "produceEffectId3"] {
+                let pe_id = s(&sk[k]);
+                if pe_id.is_empty() { continue; }
+                if let Some(pe) = idx.peffect_by_id.get(pe_id) {
+                    let eid = s(&pe["produceExamStatusEnchantId"]);
+                    if !eid.is_empty() {
+                        mem_effs.push(serde_json::json!({ "id": eid }));
+                    }
+                }
+            }
+        }
+        if !mem_effs.is_empty() {
+            items.push(serde_json::json!({ "id": "__memory__", "effects": mem_effs }));
+        }
+    }
+
+    let support_cards: Vec<Value> = loadout
+        .get("support_cards")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|raw| {
+                    let (sid, permil) = if let Some(st) = raw.as_str() {
+                        let (a, b) = st.split_once(':').unwrap_or((st, "0"));
+                        (a.to_owned(), b.parse::<i32>().unwrap_or(0))
+                    } else {
+                        (
+                            raw.get("support_card_id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                            raw.get("permil").and_then(Value::as_i64).unwrap_or(0) as i32,
+                        )
+                    };
+                    let row = idx.support_by_id.get(&sid);
+                    let search_id = row.and_then(|r| r["upgradeProduceCardSearchId"].as_str()).filter(|x| !x.is_empty());
+                    let filter = row
+                        .and_then(|r| r["produceCardUpgradeLessonParameterType"].as_str())
+                        .map(|x| x.strip_prefix("ProduceParameterType_").unwrap_or(x).to_ascii_lowercase())
+                        .filter(|x| !x.is_empty() && x != "unknown");
+                    serde_json::json!({
+                        "supportCardId": sid,
+                        "produceCardUpgradePermil": permil,
+                        "cardSearchId": search_id,
+                        "filterParameterType": filter,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let stamina = loadout.get("starting_stamina").and_then(Value::as_i64).unwrap_or(30) as i32;
+    let max_stamina = loadout.get("max_stamina").and_then(Value::as_i64).unwrap_or(stamina as i64) as i32;
+    let drinks = loadout.get("drink_ids").cloned().unwrap_or_else(|| Value::Array(vec![]));
+
+    let research_whitelist = loadout
+        .get("research_card_ids")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(vec![]));
+    let opts = serde_json::json!({
+        "planType": if plan_type.is_empty() { Value::Null } else { Value::String(plan_type) },
+        "planIgnoreProduceCardWhiteList": research_whitelist,
+        "rules": Value::Object(rules_map),
+        "randomState": 1,
+        "limitTurn": limit_turn,
+        "limitBorder": limit_border,
+        "drawPerTurn": draw_per_turn,
+        "playPerTurn": 1,
+        "turnEndStaminaRecovery": turn_end_rec,
+        "handLimit": hand_limit,
+        "stamina": stamina,
+        "maxStamina": max_stamina,
+        "initialHand": [],
+        "deck": raw_deck,
+        "items": items,
+        "drinks": drinks,
+        "supportCards": support_cards,
+        "turnTargets": turn_targets,
+        "turnPermils": turn_permils,
+        "attributePermils": { "vocal": b_vo, "dance": b_da, "visual": b_vi },
+        "turnGimmicks": turn_gimmicks,
+        "startTurn": 1,
+        "skipInitialTurnStart": false,
+        "strict": true,
+    });
+    let bytes = serde_json::to_vec(&opts).map_err(|e| format!("encode template opts: {e}"))?;
+    let engine = Engine::from_json(Arc::clone(&idx.master), &bytes)?;
+    Ok((engine, raw_deck, params, limit_turn, draw_per_turn))
 }
 
 #[derive(Debug, Clone)]

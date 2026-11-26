@@ -230,7 +230,16 @@ pub fn run_hosted_eval(
                 "nn_pol_weight": pimc.nn_pol_weight,
             })
         };
-        let (summary_str, detail_arr) = if pimc.nn.is_some() {
+        let sees_str = if pimc.mode == "seedlock" { "seed" } else { "screen" };
+        let (summary_str, detail_arr) = if pimc.mode == "seedlock" {
+            (
+                "Pure-Rust gakumas-engine two-phase Xorshift32 seed-locking + pure Open-Info GNRPA solver",
+                vec![
+                    "Strictly consumes UIObs v1 public observation and opening loadout only; recovers the exam Xorshift32 seed from the public turn schedule and opening draw stream (categorized under sees: seed).".to_owned(),
+                    format!("Uses GKNet-v2 + PIMC before lock (Turn 1), then switches off NN to run pure multi-threaded Open-Info GNRPA ({}ms/step, {} threads) with a state-verified monotonic plan cache and self-healing board re-anchoring.", pimc.budget_ms, pimc.threads),
+                ],
+            )
+        } else if pimc.nn.is_some() {
             (
                 "Pure-Rust gakumas-engine GKNet-v2 (Counterfactual Advantage NN) + multi-threaded GNRPA+PIMC hybrid solver",
                 vec![
@@ -258,7 +267,7 @@ pub fn run_hosted_eval(
                 "family": family,
                 "summary": summary_str,
                 "detail": detail_arr,
-                "sees": "screen",
+                "sees": sees_str,
             },
         });
         if !cfg.only.is_empty() {
@@ -329,6 +338,7 @@ pub fn run_hosted_eval(
         let mut obs = open.get("obs").cloned().unwrap_or(Value::Null);
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
         let mut tracked = ObsTracker::default();
+        tracked.seed_tracker.online_hosted = true;
         let mut world_rng: u32 = 0x574f_524c ^ ((slot_num as u32).wrapping_mul(0x9e37_79b9));
         let mut step_ms = Vec::new();
         let mut total_rollouts = 0u64;

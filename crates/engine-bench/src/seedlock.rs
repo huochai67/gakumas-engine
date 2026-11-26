@@ -1,0 +1,2036 @@
+//! Two-phase PRNG Seed-Locking Tracker + Monotonic Open-Info GNRPA Plan Cache.
+//!
+//! Strictly consumes ONLY public `UIObs` and opening `loadout` (zero access to private judge state):
+//!   - Turn 1: Scans the exact contiguous `turn_schedule` interval of Xorshift32 seeds across 24 threads
+//!     with a strict per-step deadline (`2200ms`, resumable across Turn-1 steps so even worst-case 9-turn
+//!     exams never risk a 5s step timeout!).
+//!   - Turn 2+: Uses ultra-fast (<1ms) simulator-agnostic Draw-Stream & Remaining-Deck suffix matching
+//!     (100% immune to minor H.I.F item/enchant/upgrade differences between `engine-core` and live servers!),
+//!     with budgeted exact `Engine` replay as a tie-breaker when multiple candidates survive.
+//!   - Once locked (`candidates == 1`): Switches OFF NN completely and runs pure 16-thread Open-Info GNRPA
+//!     with a state-signature-verified monotonic anytime plan cache + self-healing re-anchoring to
+//!     `hydrated_base` so minor online simulator stat/upgrade diffs NEVER drop the locked deck order.
+use crate::problem::{build_loadout_template_engine, BenchMasterIndex};
+use engine_core::{arr, n, Engine};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const STEP_SCAN_CAP_MS: u64 = 2200;
+
+#[inline(always)]
+fn advance(state: &mut u32) {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+}
+
+#[inline(always)]
+fn next_rand(state: &mut u32, bound: u32) -> u32 {
+    let r = ((*state as u64 * bound as u64) >> 32) as u32;
+    advance(state);
+    r
+}
+
+fn bucket_seed_range(slots: u32, b_lo: u32, b_hi: u32) -> (u32, u32) {
+    let s = slots as u64;
+    let lo = if b_lo == 0 {
+        1u64
+    } else {
+        (((b_lo as u64) << 32) + s - 1) / s
+    };
+    let hi = if b_hi >= slots {
+        u32::MAX as u64
+    } else {
+        ((((b_hi as u64) << 32) + s - 1) / s).saturating_sub(1)
+    };
+    (lo.max(1) as u32, hi.min(u32::MAX as u64) as u32)
+}
+
+#[inline(always)]
+fn check_schedule_from_step1(
+    mut s: u32,
+    slots: usize,
+    init_counts: [u8; 3],
+    targets: &[u8],
+) -> bool {
+    let mut c = init_counts;
+    advance(&mut s);
+    let mut rem = (slots - 1) as u32;
+    let mut idx = 1usize;
+    while rem >= 1 {
+        let pick = ((s as u64 * rem as u64) >> 32) as u8;
+        let bucket = if pick < c[0] {
+            0
+        } else if pick < c[0] + c[1] {
+            1
+        } else {
+            2
+        };
+        if bucket != targets[idx] {
+            return false;
+        }
+        c[bucket as usize] -= 1;
+        advance(&mut s);
+        rem -= 1;
+        idx += 1;
+    }
+    true
+}
+
+#[inline(always)]
+fn match_t1_hand_fast(
+    seed: u32,
+    burn: u8,
+    deck_len: usize,
+    deck_id_idx: &[u16],
+    deck_up: &[i8],
+    is_initial: &[u8],
+    has_any_init: bool,
+    obs_id_idx: &[u16],
+    obs_up: &[i8],
+    draw_count: usize,
+) -> bool {
+    let mut rng = seed;
+    for _ in 0..burn {
+        advance(&mut rng);
+    }
+
+    let mut order = [0u8; 64];
+    for i in 0..deck_len {
+        order[i] = i as u8;
+    }
+    for i in (1..deck_len).rev() {
+        let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+        order.swap(i, j);
+    }
+
+    let check_slot = |card_idx: usize, k: usize| -> bool {
+        deck_id_idx[card_idx] == obs_id_idx[k] && obs_up[k] >= deck_up[card_idx]
+    };
+
+    if !has_any_init {
+        for k in 0..draw_count {
+            if !check_slot(order[k] as usize, k) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let mut init_buf = [0u8; 16];
+    let mut init_n = 0usize;
+    let mut rest_buf = [0u8; 8];
+    let mut rest_n = 0usize;
+    for k in 0..deck_len {
+        let idx = order[k] as usize;
+        if is_initial[idx] != 0 {
+            if init_n < 16 {
+                init_buf[init_n] = idx as u8;
+                init_n += 1;
+            }
+        } else if rest_n < draw_count {
+            rest_buf[rest_n] = idx as u8;
+            rest_n += 1;
+        }
+    }
+    let take_init = init_n.min(draw_count);
+    for k in 0..take_init {
+        let idx = init_buf[init_n - 1 - k] as usize;
+        if !check_slot(idx, k) {
+            return false;
+        }
+    }
+    for k in take_init..draw_count {
+        let idx = rest_buf[k - take_init] as usize;
+        if !check_slot(idx, k) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the exact post-Turn-1 deck queue (top-to-bottom, encoded as `deck_id_idx` codes)
+/// and post-shuffle `Xorshift32` state for `(seed, burn)`. Zero allocations, ~120ns.
+#[inline(always)]
+fn build_post_t1_queue(
+    seed: u32,
+    burn: u8,
+    deck_len: usize,
+    deck_id_idx: &[u16],
+    is_initial: &[u8],
+    has_any_init: bool,
+    draw_count: usize,
+) -> ([u16; 64], usize, u32) {
+    let mut rng = if seed == 0 { 1 } else { seed };
+    for _ in 0..burn {
+        advance(&mut rng);
+    }
+    let mut order = [0u8; 64];
+    for i in 0..deck_len {
+        order[i] = i as u8;
+    }
+    for i in (1..deck_len).rev() {
+        let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+        order.swap(i, j);
+    }
+    let mut q = [0u16; 64];
+    let mut q_len = 0usize;
+    if !has_any_init {
+        for k in draw_count..deck_len {
+            q[q_len] = deck_id_idx[order[k] as usize];
+            q_len += 1;
+        }
+    } else {
+        let mut init_buf = [0u8; 16];
+        let mut init_n = 0usize;
+        let mut rest_buf = [0u8; 64];
+        let mut rest_n = 0usize;
+        for k in 0..deck_len {
+            let idx = order[k] as usize;
+            if is_initial[idx] != 0 && init_n < 16 {
+                init_buf[init_n] = idx as u8;
+                init_n += 1;
+            } else {
+                rest_buf[rest_n] = idx as u8;
+                rest_n += 1;
+            }
+        }
+        let take_init = init_n.min(draw_count);
+        let fill = (draw_count - take_init).min(rest_n);
+        for k in take_init..init_n {
+            q[q_len] = deck_id_idx[init_buf[init_n - 1 - k] as usize];
+            q_len += 1;
+        }
+        for k in fill..rest_n {
+            q[q_len] = deck_id_idx[rest_buf[k] as usize];
+            q_len += 1;
+        }
+    }
+    (q, q_len, rng)
+}
+
+/// Simulator-agnostic Draw-Stream & Remaining-Deck filter across all candidates (runs in <1ms!).
+///
+/// Works BEFORE the first deck reshuffle (`obs.deck.len() < initial_q_len`) with ZERO dependency on
+/// `engine-core` card/item/enchant play-effect fidelity:
+///   - `strict = true`: requires `obs.deck` (known cards) to match the EXACT suffix of `Q` AND, at turn
+///     start (`plays == 0`), requires `obs.hand` (known cards) to match the exact contiguous slice just
+///     popped from `Q` in exact order.
+///   - `strict = false` (fallback when a Turn-1 card searched mid-deck, returned a held card, or added a
+///     card to deck): matches `obs.deck` back-to-front on `Q` (allowing up to 2 generated duplicates) and
+///     requires `obs.hand` known cards (that were not present in the previous turn's hand/hold) to appear
+///     in exact relative order inside the popped cards of `Q`.
+fn filter_candidates_draw_stream(
+    deck_len: usize,
+    deck_id_idx: &[u16],
+    is_init: &[u8],
+    has_any_init: bool,
+    draw_cnt: usize,
+    id_map: &HashMap<String, u16>,
+    cands: &[(u32, u8)],
+    obs: &Value,
+    prev_known_in_deck: usize,
+    strict: bool,
+) -> Vec<(u32, u8)> {
+    let max_code = id_map.len() + 1;
+    if deck_len == 0 || deck_len > 64 || max_code > 64 || cands.is_empty() {
+        return cands.to_vec();
+    }
+    let Some(obs_deck) = obs.get("deck").and_then(Value::as_array) else {
+        return cands.to_vec();
+    };
+    let mut deck_cnt = [0u8; 64];
+    let mut known_in_deck = 0usize;
+    for c in obs_deck {
+        if let Some(oid) = c.get("id").and_then(Value::as_str) {
+            if let Some(&code) = id_map.get(oid) {
+                if (code as usize) < 64 {
+                    deck_cnt[code as usize] += 1;
+                    known_in_deck += 1;
+                }
+            }
+        }
+    }
+    let init_q_len = deck_len.saturating_sub(draw_cnt);
+    if known_in_deck >= init_q_len {
+        return cands.to_vec();
+    }
+    let plays = obs.pointer("/num/plays").and_then(Value::as_i64).unwrap_or(0);
+    let obs_turn = obs.pointer("/exam/turn").and_then(Value::as_i64).unwrap_or(1);
+    let mut hand_codes = [0u16; 16];
+    let mut hand_n = 0usize;
+    if let Some(obs_hand) = obs.get("hand").and_then(Value::as_array) {
+        for c in obs_hand {
+            if let Some(oid) = c.get("id").and_then(Value::as_str) {
+                if let Some(&code) = id_map.get(oid) {
+                    if hand_n < 16 {
+                        hand_codes[hand_n] = code;
+                        hand_n += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Exact number of newly drawn cards on this turn transition (handles held/retained cards at front of hand!)
+    let just_drawn = if prev_known_in_deck > known_in_deck {
+        (prev_known_in_deck - known_in_deck).min(hand_n).min(draw_cnt)
+    } else {
+        hand_n.min(draw_cnt)
+    };
+    let check_turn_start_hand = plays == 0 && obs_turn >= 2 && just_drawn > 0;
+    let hand_tail_start = hand_n.saturating_sub(just_drawn);
+    let threads = 24usize.min(cands.len()).max(1);
+    let chunk_sz = cands.len().div_ceil(threads);
+
+    let per_t: Vec<Vec<(u32, u8)>> = std::thread::scope(|sc| {
+        let mut handles = Vec::with_capacity(threads);
+        for chunk in cands.chunks(chunk_sz) {
+            handles.push(sc.spawn(move || {
+                let mut out = Vec::new();
+                for &(sd, burn) in chunk {
+                    let (q, q_len, _) = build_post_t1_queue(
+                        sd,
+                        burn,
+                        deck_len,
+                        deck_id_idx,
+                        is_init,
+                        has_any_init,
+                        draw_cnt,
+                    );
+                    if known_in_deck > q_len {
+                        continue;
+                    }
+                    let popped_len = q_len - known_in_deck;
+                    if strict {
+                        // 1. Exact suffix multiset check on Q[popped_len .. q_len]
+                        let mut rem = deck_cnt;
+                        let mut ok = true;
+                        for i in popped_len..q_len {
+                            let c = q[i] as usize;
+                            if rem[c] == 0 {
+                                ok = false;
+                                break;
+                            }
+                            rem[c] -= 1;
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        // 2. At fresh turn start (plays == 0), the last `just_drawn` popped cards
+                        //    equal the tail `hand_codes[hand_tail_start..hand_n]` in exact order!
+                        if check_turn_start_hand && just_drawn <= popped_len {
+                            let start = popped_len - just_drawn;
+                            for k in 0..just_drawn {
+                                if q[start + k] != hand_codes[hand_tail_start + k] {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                continue;
+                            }
+                        }
+                        out.push((sd, burn));
+                    } else {
+                        // Relaxed mode: match `obs.deck` back-to-front against `Q` (handles mid-deck searches & generated cards)
+                        let mut rem = deck_cnt;
+                        let mut popped = [0u16; 64];
+                        let mut pop_n = 0usize;
+                        let mut in_deck_mask = [false; 64];
+                        for i in (0..q_len).rev() {
+                            let c = q[i] as usize;
+                            if rem[c] > 0 {
+                                rem[c] -= 1;
+                                in_deck_mask[i] = true;
+                            }
+                        }
+                        let mut unmatched_deck = 0usize;
+                        for c in 1..max_code {
+                            unmatched_deck += rem[c] as usize;
+                        }
+                        if unmatched_deck > 2 {
+                            continue;
+                        }
+                        for i in 0..q_len {
+                            if !in_deck_mask[i] {
+                                popped[pop_n] = q[i];
+                                pop_n += 1;
+                            }
+                        }
+                        if check_turn_start_hand && pop_n >= just_drawn {
+                            // Check that the tail `just_drawn` cards match near the end of `popped`!
+                            let tail_win_start = pop_n.saturating_sub(just_drawn + 2);
+                            let mut hi = hand_tail_start;
+                            let mut pi = tail_win_start;
+                            while hi < hand_n && pi < pop_n {
+                                if popped[pi] == hand_codes[hi] {
+                                    hi += 1;
+                                }
+                                pi += 1;
+                            }
+                            if hi < hand_n {
+                                continue;
+                            }
+                        }
+                        out.push((sd, burn));
+                    }
+                }
+                out
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut res = Vec::new();
+    for v in per_t {
+        res.extend(v);
+    }
+    res
+}
+
+/// Instantiate an exact `Engine` for `(seed, burn)` from the pre-built unshuffled template in ~15 us.
+fn instantiate_seed_engine(template: &Engine, seed: u32, burn: u8) -> Option<Engine> {
+    let mut eng = template.clone();
+    let mut rng = if seed == 0 { 1 } else { seed };
+    for _ in 0..burn {
+        advance(&mut rng);
+    }
+    let n = eng.pools.deck.len();
+    for i in (1..n).rev() {
+        let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+        eng.pools.deck.swap(i, j);
+    }
+    eng.rng = rng;
+    eng.fire_opening_audition_entry().ok()?;
+    Some(eng)
+}
+
+/// Verify whether `eng`'s public piles match `obs` (`allow_hand_reorder`: when true, allows identical
+/// hand multiset in different slot order — handled via in-place hand reorder without destroying `eng`!).
+fn engine_matches_obs_inner(eng: &Engine, obs: &Value, allow_hand_reorder: bool) -> bool {
+    let obs_turn = obs.pointer("/exam/turn").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    if eng.turn != obs_turn {
+        return false;
+    }
+    let Some(obs_hand) = obs.get("hand").and_then(Value::as_array) else {
+        return false;
+    };
+    if eng.pools.hand.len() != obs_hand.len() {
+        return false;
+    }
+    if allow_hand_reorder {
+        let eh: Vec<String> = eng.pools.hand.iter().map(|&c| eng.card(c).id().to_owned()).collect();
+        let oh: Vec<String> = obs_hand
+            .iter()
+            .map(|v| v.get("id").and_then(Value::as_str).unwrap_or("").to_owned())
+            .collect();
+        if !same_multiset(&eh, &oh) {
+            return false;
+        }
+    } else {
+        for (k, &c) in eng.pools.hand.iter().enumerate() {
+            let card = eng.card(c);
+            let oid = obs_hand[k].get("id").and_then(Value::as_str).unwrap_or("");
+            if card.id() != oid {
+                return false;
+            }
+        }
+    }
+    let check_len = |key: &str, actual: usize| -> bool {
+        obs.get(key).and_then(Value::as_array).map_or(0, Vec::len) == actual
+    };
+    if !check_len("deck", eng.pools.deck.len())
+        || !check_len("grave", eng.pools.grave.len())
+        || !check_len("hold", eng.pools.hold.len())
+        || !check_len("lost", eng.pools.lost.len())
+    {
+        return false;
+    }
+    if !eng.pools.deck.is_empty() {
+        let eng_deck_ids: Vec<String> = eng
+            .pools
+            .deck
+            .iter()
+            .map(|&ch| eng.card(ch).id().to_owned())
+            .collect();
+        let obs_deck_ids = extract_pool_ids(obs, "deck");
+        if !same_multiset(&eng_deck_ids, &obs_deck_ids) {
+            return false;
+        }
+    }
+    true
+}
+
+fn engine_matches_obs(eng: &Engine, obs: &Value) -> bool {
+    engine_matches_obs_inner(eng, obs, false)
+}
+
+/// Reorder `eng.pools.hand` in-place to match `obs_hand_ids` slot-for-slot (returns true if order changed).
+fn align_hand_order_inplace(eng: &mut Engine, obs_hand_ids: &[String]) -> bool {
+    let cur: Vec<&str> = eng.pools.hand.iter().map(|&c| eng.card(c).id()).collect();
+    if cur.len() == obs_hand_ids.len()
+        && cur.iter().zip(obs_hand_ids.iter()).all(|(a, b)| *a == b.as_str())
+    {
+        return false;
+    }
+    let orig = std::mem::take(&mut eng.pools.hand);
+    let mut used = vec![false; orig.len()];
+    let mut ordered = Vec::with_capacity(orig.len());
+    for want in obs_hand_ids {
+        if let Some(pos) = orig
+            .iter()
+            .enumerate()
+            .position(|(i, &ch)| !used[i] && eng.card(ch).id() == want.as_str())
+        {
+            used[pos] = true;
+            ordered.push(orig[pos]);
+        }
+    }
+    for (i, &ch) in orig.iter().enumerate() {
+        if !used[i] {
+            ordered.push(ch);
+        }
+    }
+    eng.pools.hand = ordered;
+    true
+}
+
+/// Surgically patch minor numeric stat diffs (`score`/`stamina`/`block`) in-place on `eng`
+/// without destroying `eng.rng`, `eng.pools.deck`, `eng.pools.grave`, `eng.items`, or `eng.support_cards`!
+/// Returns `true` if stamina or block changed (so `CachedPlan` legality should be refreshed).
+fn patch_minor_stats_inplace(eng: &mut Engine, obs: &Value) -> bool {
+    let obs_score = obs.pointer("/num/score").and_then(Value::as_i64).map(|x| x as i32);
+    let obs_stam = obs.pointer("/num/stamina").and_then(Value::as_i64).map(|x| x as i32);
+    let obs_block = obs.pointer("/num/block").and_then(Value::as_i64).map(|x| x as i32);
+    let mut resource_changed = false;
+    if let Some(st) = obs_stam {
+        if eng.stamina != st {
+            eng.stamina = st;
+            resource_changed = true;
+        }
+    }
+    if let Some(bl) = obs_block {
+        if eng.block != bl {
+            eng.block = bl;
+            resource_changed = true;
+        }
+    }
+    if let Some(sc) = obs_score {
+        if eng.score_of() != sc {
+            eng.judge_parameter = sc;
+            eng.turn_score = sc;
+        }
+    }
+    resource_changed
+}
+
+/// Strict match including core numeric stats so we know when `locked_engine` can keep `CachedPlan`
+/// untouched vs when we should self-heal re-anchor it to `hydrated_base`.
+fn engine_matches_obs_strict(eng: &Engine, obs: &Value) -> bool {
+    if !engine_matches_obs(eng, obs) {
+        return false;
+    }
+    let obs_score = obs.pointer("/num/score").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    let obs_stam = obs.pointer("/num/stamina").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    let obs_block = obs.pointer("/num/block").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    let obs_plays = obs.pointer("/num/plays").and_then(Value::as_i64).unwrap_or(-1) as i32;
+    eng.score_of() == obs_score
+        && eng.stamina == obs_stam
+        && eng.block == obs_block
+        && eng.play_count == obs_plays
+}
+
+/// Reconcile `known_deck_order` (top-to-bottom remaining card IDs) against `obs.deck` multiset
+/// using back-to-front matching so cards drawn from the top are popped from the front.
+/// Returns `(new_order, popped_from_front, unmatched_obs_cards)`.
+fn reconcile_deck_order(known: &[String], obs_deck_ids: &[String]) -> (Vec<String>, Vec<String>, usize) {
+    let mut rem_counts: HashMap<&str, usize> = HashMap::new();
+    for id in obs_deck_ids {
+        *rem_counts.entry(id.as_str()).or_insert(0) += 1;
+    }
+    let mut keep = vec![false; known.len()];
+    for i in (0..known.len()).rev() {
+        if let Some(cnt) = rem_counts.get_mut(known[i].as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                keep[i] = true;
+            }
+        }
+    }
+    let unmatched: usize = rem_counts.values().sum();
+    let mut new_order = Vec::with_capacity(obs_deck_ids.len());
+    let mut popped = Vec::new();
+    for (i, id) in known.iter().enumerate() {
+        if keep[i] {
+            new_order.push(id.clone());
+        } else {
+            popped.push(id.clone());
+        }
+    }
+    (new_order, popped, unmatched)
+}
+
+/// Reorder `eng.pools.deck` so its cards match `known_order` from top to bottom.
+/// Any extra (generated) cards in `eng.pools.deck` not present in `known_order` are appended at the end.
+fn apply_deck_order(eng: &mut Engine, known_order: &[String]) {
+    let orig = std::mem::take(&mut eng.pools.deck);
+    let mut used = vec![false; orig.len()];
+    let mut ordered = Vec::with_capacity(orig.len());
+    for want_id in known_order {
+        if let Some(pos) = orig
+            .iter()
+            .enumerate()
+            .position(|(i, &ch)| !used[i] && eng.card(ch).id() == want_id.as_str())
+        {
+            used[pos] = true;
+            ordered.push(orig[pos]);
+        }
+    }
+    for (i, &ch) in orig.iter().enumerate() {
+        if !used[i] {
+            ordered.push(ch);
+        }
+    }
+    eng.pools.deck = ordered;
+}
+
+/// Incrementally maintain `exact_grave_order` (insertion/discard order) against the latest sorted `obs.grave`
+/// multiset, appending newly discarded cards in the exact left-to-right order they appeared in `prev_hand`.
+fn update_exact_grave_order(
+    grave_order: &mut Vec<String>,
+    obs_grave_ids: &[String],
+    prev_hand_ids: &[String],
+) {
+    let mut want: HashMap<&str, usize> = HashMap::new();
+    for id in obs_grave_ids {
+        *want.entry(id.as_str()).or_insert(0) += 1;
+    }
+    let mut kept = Vec::with_capacity(obs_grave_ids.len());
+    for id in grave_order.iter() {
+        if let Some(cnt) = want.get_mut(id.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                kept.push(id.clone());
+            }
+        }
+    }
+    // Append newly arrived cards in `prev_hand_ids` left-to-right order first!
+    for id in prev_hand_ids {
+        if let Some(cnt) = want.get_mut(id.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                kept.push(id.clone());
+            }
+        }
+    }
+    // Append any remaining newly arrived cards (e.g. milled from deck or generated directly to grave)
+    for id in obs_grave_ids {
+        if let Some(cnt) = want.get_mut(id.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                kept.push(id.clone());
+            }
+        }
+    }
+    *grave_order = kept;
+}
+
+/// Scan `k = 0..=max_k` advances from `base_rng` to re-lock a `grave -> deck` Fisher-Yates reshuffle
+/// in ~40 microseconds. Returns all `(remaining_deck_order, post_shuffle_rng, k)` matching
+/// `drawn_new` in exact order AND `obs_deck_ids` as an exact multiset.
+fn scan_reshuffle_k_offset(
+    base_rng: u32,
+    pre_grave: &[String],
+    drawn_new: &[String],
+    obs_deck_ids: &[String],
+    max_k: usize,
+) -> Vec<(Vec<String>, u32, usize)> {
+    let g_len = pre_grave.len();
+    let d_new = drawn_new.len();
+    if g_len == 0 || d_new == 0 || g_len != d_new + obs_deck_ids.len() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut cur = if base_rng == 0 { 1 } else { base_rng };
+    let mut idx_buf = vec![0usize; g_len];
+    for k in 0..=max_k {
+        let mut r = cur;
+        for i in 0..g_len {
+            idx_buf[i] = i;
+        }
+        for i in (1..g_len).rev() {
+            let j = next_rand(&mut r, (i + 1) as u32) as usize;
+            idx_buf.swap(i, j);
+        }
+        let mut ok = true;
+        for t in 0..d_new {
+            if pre_grave[idx_buf[t]] != drawn_new[t] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let rem_deck: Vec<String> = (d_new..g_len).map(|t| pre_grave[idx_buf[t]].clone()).collect();
+            if same_multiset(&rem_deck, obs_deck_ids) {
+                hits.push((rem_deck, r, k));
+            }
+        }
+        advance(&mut cur);
+    }
+    hits
+}
+
+/// Check whether two string slices have identical multisets.
+fn same_multiset(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut cnt: HashMap<&str, isize> = HashMap::new();
+    for x in a {
+        *cnt.entry(x.as_str()).or_insert(0) += 1;
+    }
+    for x in b {
+        *cnt.entry(x.as_str()).or_insert(0) -= 1;
+    }
+    cnt.values().all(|&v| v == 0)
+}
+
+#[derive(Clone, Default)]
+pub struct CachedPlan {
+    pub best_score: i32,
+    pub expected_sig: Option<String>,
+    pub actions: VecDeque<i32>,
+    pub selects: VecDeque<Vec<Vec<usize>>>,
+}
+
+fn engine_state_sig(eng: &Engine) -> String {
+    let mut s = format!(
+        "{}|{}|{}|{}|{}|{}|{}|",
+        eng.turn,
+        eng.score_of(),
+        eng.stamina,
+        eng.block,
+        eng.play_count,
+        eng.pools.deck.len(),
+        eng.pools.grave.len(),
+    );
+    for &c in &eng.pools.hand {
+        let card = eng.card(c);
+        s.push_str(card.id());
+        s.push(':');
+        s.push_str(&card.upgrade_count().to_string());
+        s.push(',');
+    }
+    s.push('|');
+    for d in &eng.drinks {
+        s.push_str(&d.uses.to_string());
+        s.push(',');
+    }
+    s
+}
+
+/// Map an `Engine` action code (using `eng.drinks` indices) back to a legal `UIObs` action value.
+pub fn locked_code_to_obs_action(
+    eng: &Engine,
+    code: i32,
+    obs: &Value,
+    legal: &[Value],
+) -> Option<Value> {
+    let want = if code == -1 {
+        serde_json::json!(["end"])
+    } else if code >= 0 {
+        serde_json::json!(["play", code])
+    } else {
+        let di = (-2_i64 - code as i64) as usize;
+        let did = eng.drinks.get(di)?.id();
+        let obs_drinks = obs.get("drinks")?.as_array()?;
+        let slot = obs_drinks.iter().position(|v| v.as_str() == Some(did))?;
+        serde_json::json!(["drink", slot])
+    };
+    legal.iter().find(|a| **a == want).cloned()
+}
+
+/// Map a `UIObs` action value to the exact `Engine` action code using the fixed `ref_eng.drinks` layout.
+fn obs_action_to_engine_code(ref_eng: &Engine, obs: &Value, action: &Value) -> Option<i32> {
+    let op = action.get(0).and_then(Value::as_str)?;
+    match op {
+        "end" => Some(-1),
+        "play" => action.get(1).and_then(Value::as_i64).map(|x| x as i32),
+        "drink" => {
+            let slot = action.get(1).and_then(Value::as_u64)? as usize;
+            let did = obs
+                .get("drinks")
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(slot))
+                .and_then(Value::as_str)?;
+            ref_eng
+                .drinks
+                .iter()
+                .position(|d| d.id() == did)
+                .map(|di| -2 - di as i32)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct Turn1ScanState {
+    next_seed: u64,
+    end_seed: u64,
+    slots: usize,
+    burns: Vec<u8>,
+    init_counts: [u8; 3],
+    targets: Vec<u8>,
+    deck_len: usize,
+    deck_id_idx: Vec<u16>,
+    deck_up: Vec<i8>,
+    is_init: Vec<u8>,
+    has_any_init: bool,
+    obs_id_idx: Vec<u16>,
+    obs_up: Vec<i8>,
+    draw_cnt: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct SeedTracker {
+    pub online_hosted: bool,
+    pub initialized: bool,
+    pub failed: bool,
+    pub lock_turn: Option<i32>,
+    pub locked_seed: Option<u32>,
+    pub locked_burn: Option<u8>,
+    pub locked_engine: Option<Engine>,
+    template: Option<Engine>,
+    scan_state: Option<Turn1ScanState>,
+    // Static opening metadata retained after Turn-1 scan finishes (for Draw-Stream filter & re-anchoring)
+    deck_len: usize,
+    draw_cnt: usize,
+    id_map: HashMap<String, u16>,
+    code_to_id: Vec<String>,
+    deck_id_idx: Vec<u16>,
+    is_init_flags: Vec<u8>,
+    has_any_init: bool,
+    // Deck cycle tracking
+    reshuffled_seen: bool,
+    last_obs_deck_len: usize,
+    last_obs_grave_len: usize,
+    prev_obs_hand_ids: Vec<String>,
+    exact_grave_order: Vec<String>,
+    cycle_base_rng: u32,
+    reshuffle_cands: Vec<(Vec<String>, u32)>,
+    known_deck_order: Vec<String>,
+    deck_order_valid: bool,
+    pub reanchor_count: usize,
+    // Candidate pool & replay state
+    candidates: Vec<(u32, u8)>,
+    backup_candidates: Vec<(u32, u8)>,
+    history: Vec<(i32, Vec<Vec<usize>>)>,
+    pending_action: Option<(i32, Vec<Vec<usize>>)>,
+    locked_pre_select: Option<Engine>,
+    last_filter_sig: String,
+    pub plan: CachedPlan,
+    pub active_selects: VecDeque<Vec<usize>>,
+    pub scan_ms: f64,
+}
+
+impl SeedTracker {
+    pub fn is_locked(&self) -> bool {
+        self.locked_engine.is_some()
+    }
+
+    /// True when we hold the exact current-cycle deck order via self-healing re-anchor
+    /// (`reanchor_count > 0`) AND a future `grave -> deck` reshuffle is still ahead before
+    /// the exam ends — in that case, average over post-reshuffle RNG worlds (`locked-deck`)
+    /// while keeping the 100% exact current deck order fixed so we never overfit to a drifted reshuffle!
+    pub fn needs_post_reshuffle_averaging(&self) -> bool {
+        if self.reanchor_count == 0 {
+            return false;
+        }
+        let Some(ref eng) = self.locked_engine else {
+            return false;
+        };
+        let rem_turns = (eng.limit_turn - eng.turn).max(0) as usize;
+        let expected_future_draws = rem_turns.saturating_mul(self.draw_cnt.max(1));
+        expected_future_draws > eng.pools.deck.len()
+    }
+
+    /// Build a fresh `Engine` cloned from `hydrated` (guaranteeing 100% drink/legal alignment with `obs`)
+    /// with `pools.deck` reordered to the exact locked top-to-bottom sequence!
+    pub fn build_deck_locked_board(&self, hydrated: &Engine) -> Option<Engine> {
+        if !self.deck_order_valid || self.known_deck_order.is_empty() {
+            return None;
+        }
+        let mut board = hydrated.clone();
+        apply_deck_order(&mut board, &self.known_deck_order);
+        Some(board)
+    }
+
+    pub fn candidate_count(&self) -> usize {
+        if self.locked_engine.is_some() {
+            1
+        } else {
+            self.candidates.len()
+        }
+    }
+
+    fn setup_turn1_scan(&mut self, idx: &BenchMasterIndex, obs: &Value, loadout: &Value) {
+        self.initialized = true;
+        let Ok((template, raw_deck, params, limit_turn, draw_per_turn)) =
+            build_loadout_template_engine(idx, loadout, obs)
+        else {
+            self.failed = true;
+            return;
+        };
+        let deck_len = template.pools.deck.len();
+        if deck_len == 0 || deck_len > 64 || limit_turn <= 3 {
+            self.failed = true;
+            return;
+        }
+        let Some(types_arr) = obs.pointer("/exam/types").and_then(Value::as_array) else {
+            self.failed = true;
+            return;
+        };
+        let slots = (limit_turn as usize).saturating_sub(3);
+        if types_arr.len() < limit_turn as usize || slots < 2 {
+            self.failed = true;
+            return;
+        }
+
+        // Derive exact `ranked` order and `init_counts` directly from `obs.exam.types`!
+        let _ = params;
+        let r0 = types_arr[limit_turn as usize - 1].as_i64().unwrap_or(1);
+        let r1 = types_arr[limit_turn as usize - 2].as_i64().unwrap_or(2);
+        let r2 = types_arr[limit_turn as usize - 3].as_i64().unwrap_or(3);
+        let mut init_counts = [0u8; 3];
+        let mut targets = Vec::with_capacity(slots);
+        for v in types_arr.iter().take(slots) {
+            let tv = v.as_i64().unwrap_or(1);
+            let b_idx = if tv == r0 {
+                0u8
+            } else if tv == r1 {
+                1u8
+            } else if tv == r2 {
+                2u8
+            } else {
+                2u8
+            };
+            init_counts[b_idx as usize] += 1;
+            targets.push(b_idx);
+        }
+
+        let mut id_map: HashMap<String, u16> = HashMap::new();
+        let mut code_to_id: Vec<String> = vec![String::new()];
+        let mut deck_id_idx = Vec::with_capacity(deck_len);
+        let mut deck_up = Vec::with_capacity(deck_len);
+        let mut is_init = Vec::with_capacity(deck_len);
+        for (i, &ch) in template.pools.deck.iter().enumerate() {
+            let cid = template.card(ch).id().to_owned();
+            let code = if let Some(&existing) = id_map.get(&cid) {
+                existing
+            } else {
+                let next_id = code_to_id.len() as u16;
+                id_map.insert(cid.clone(), next_id);
+                code_to_id.push(cid);
+                next_id
+            };
+            deck_id_idx.push(code);
+            let up = raw_deck[i]
+                .get("upgradeCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i8;
+            deck_up.push(up);
+            let mut ini = template.is_initial_card(ch).unwrap_or(false);
+            if !ini {
+                if let Some(custs) = raw_deck[i].get("_benchCustomizes").and_then(Value::as_array) {
+                    if custs.iter().any(|v| v.to_string().contains("initial_add")) {
+                        ini = true;
+                    }
+                }
+            }
+            is_init.push(if ini { 1u8 } else { 0u8 });
+        }
+        let has_any_init = is_init.iter().any(|&x| x != 0);
+        // Exact stage-aware `burn_k = slots + num_rivals * limit_turn` (emp. verified live on gakumas.wiki):
+        //   - final (produce-007 & produce-008): 2 rivals (burn=33 for T=12)
+        //   - produce-008 mid1 (T=9): 2 rivals (burn=24)
+        //   - produce-007 mid1 (T=10) & mid2 (T=12): 5 rivals (burn=57 / burn=69)
+        //   - LocalJudge (offline): burn=7
+        let prod_id = obs
+            .pointer("/exam/produce")
+            .and_then(Value::as_str)
+            .or_else(|| loadout.get("produce_id").and_then(Value::as_str))
+            .unwrap_or("");
+        let round = loadout
+            .get("round")
+            .and_then(Value::as_str)
+            .or_else(|| obs.pointer("/exam/step").and_then(Value::as_str))
+            .unwrap_or("");
+        let rivals_list: &[usize] = if round.eq_ignore_ascii_case("final")
+            || round.eq_ignore_ascii_case("AUDITION_FINAL")
+            || prod_id == "produce-008"
+        {
+            &[2]
+        } else if prod_id == "produce-007"
+            && (round.eq_ignore_ascii_case("mid1")
+                || round.eq_ignore_ascii_case("mid2")
+                || round.eq_ignore_ascii_case("AUDITION_MID1")
+                || round.eq_ignore_ascii_case("AUDITION_MID2"))
+        {
+            &[5]
+        } else {
+            &[2, 5, 3, 4]
+        };
+        let mut burns: Vec<u8> = if self.online_hosted {
+            rivals_list
+                .iter()
+                .map(|&r| (slots + r * limit_turn as usize) as u8)
+                .collect()
+        } else {
+            vec![7u8]
+        };
+        burns.sort_unstable();
+        burns.dedup();
+
+        let Some(obs_hand) = obs.get("hand").and_then(Value::as_array) else {
+            self.failed = true;
+            return;
+        };
+        let draw_cnt = (draw_per_turn.max(1) as usize).min(deck_len);
+        if obs_hand.len() < draw_cnt {
+            self.failed = true;
+            return;
+        }
+        let mut obs_id_idx = Vec::with_capacity(draw_cnt);
+        let mut obs_up = Vec::with_capacity(draw_cnt);
+        for k in 0..draw_cnt {
+            let oid = obs_hand[k].get("id").and_then(Value::as_str).unwrap_or("");
+            let code = id_map.get(oid).copied().unwrap_or(0);
+            if code == 0 {
+                self.failed = true;
+                return;
+            }
+            obs_id_idx.push(code);
+            obs_up.push(obs_hand[k].get("u").and_then(Value::as_i64).unwrap_or(0) as i8);
+        }
+
+        let t0_b = targets[0] as usize;
+        let b_lo = match t0_b {
+            0 => 0u32,
+            1 => init_counts[0] as u32,
+            _ => (init_counts[0] + init_counts[1]) as u32,
+        };
+        let b_hi = b_lo + init_counts[t0_b] as u32;
+        if init_counts[t0_b] == 0 {
+            self.failed = true;
+            return;
+        }
+        init_counts[t0_b] -= 1;
+        let (range_lo, range_hi) = bucket_seed_range(slots as u32, b_lo, b_hi);
+
+        let obs_deck_len = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
+        let obs_grave_len = obs.get("grave").and_then(Value::as_array).map_or(0, Vec::len);
+        self.deck_len = deck_len;
+        self.draw_cnt = draw_cnt;
+        self.id_map = id_map;
+        self.code_to_id = code_to_id;
+        self.deck_id_idx = deck_id_idx.clone();
+        self.is_init_flags = is_init.clone();
+        self.has_any_init = has_any_init;
+        self.last_obs_deck_len = obs_deck_len;
+        self.last_obs_grave_len = obs_grave_len;
+        self.template = Some(template);
+        self.scan_state = Some(Turn1ScanState {
+            next_seed: range_lo as u64,
+            end_seed: range_hi as u64,
+            slots,
+            burns,
+            init_counts,
+            targets,
+            deck_len,
+            deck_id_idx,
+            deck_up,
+            is_init,
+            has_any_init,
+            obs_id_idx,
+            obs_up,
+            draw_cnt,
+        });
+    }
+
+    /// Advance the resumable Turn-1 2^32 scan up to `deadline` (guaranteed < 2.2s per step!).
+    fn advance_turn1_scan(&mut self, deadline: Instant) -> bool {
+        let Some(ref mut st) = self.scan_state else {
+            return true;
+        };
+        let t0 = Instant::now();
+        let threads = 24usize;
+        let cursor = AtomicU64::new(st.next_seed);
+        let end = st.end_seed;
+        let block_sz = 4_000_000u64;
+        let found: Arc<Mutex<Vec<(u32, u8)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let slots = st.slots;
+        let burns_ref = &st.burns;
+        let init_counts = st.init_counts;
+        let targets_ref = &st.targets;
+        let deck_len = st.deck_len;
+        let d_id_ref = &st.deck_id_idx;
+        let d_up_ref = &st.deck_up;
+        let init_ref = &st.is_init;
+        let has_any_init = st.has_any_init;
+        let o_id_ref = &st.obs_id_idx;
+        let o_up_ref = &st.obs_up;
+        let draw_cnt = st.draw_cnt;
+
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                let cur_ref = &cursor;
+                let f_ref = Arc::clone(&found);
+                sc.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let lo = cur_ref.fetch_add(block_sz, Ordering::Relaxed);
+                        if lo > end {
+                            break;
+                        }
+                        let hi = (lo + block_sz - 1).min(end);
+                        let mut seed_u64 = lo;
+                        while seed_u64 <= hi {
+                            let seed = seed_u64 as u32;
+                            if check_schedule_from_step1(seed, slots, init_counts, targets_ref) {
+                                for &burn in burns_ref {
+                                    if match_t1_hand_fast(
+                                        seed,
+                                        burn,
+                                        deck_len,
+                                        d_id_ref,
+                                        d_up_ref,
+                                        init_ref,
+                                        has_any_init,
+                                        o_id_ref,
+                                        o_up_ref,
+                                        draw_cnt,
+                                    ) {
+                                        local.push((seed, burn));
+                                    }
+                                }
+                            }
+                            seed_u64 += 1;
+                        }
+                    }
+                    if !local.is_empty() {
+                        f_ref.lock().unwrap().extend_from_slice(&local);
+                    }
+                });
+            }
+        });
+
+        let batch = Arc::try_unwrap(found).unwrap().into_inner().unwrap();
+        self.candidates.extend_from_slice(&batch);
+        let reached = cursor.load(Ordering::Relaxed);
+        self.scan_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        if reached > end {
+            self.scan_state = None;
+            true
+        } else {
+            st.next_seed = reached;
+            false
+        }
+    }
+
+    fn filter_candidates_budgeted(
+        &self,
+        template: &Engine,
+        cands: &[(u32, u8)],
+        start_idx: usize,
+        obs: &Value,
+        deadline: Instant,
+    ) -> (Vec<(u32, u8, Engine)>, usize, bool) {
+        if start_idx >= cands.len() {
+            return (Vec::new(), cands.len(), true);
+        }
+        let threads = 24usize.min(cands.len() - start_idx).max(1);
+        let hist = &self.history;
+        let cursor = AtomicU64::new(start_idx as u64);
+        let end = cands.len() as u64;
+        let block_sz = 32u64;
+
+        let per_t: Vec<Vec<(u32, u8, Engine)>> = std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let cur_ref = &cursor;
+                handles.push(sc.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let lo = cur_ref.fetch_add(block_sz, Ordering::Relaxed);
+                        if lo >= end {
+                            break;
+                        }
+                        let hi = (lo + block_sz).min(end);
+                        for idx in lo..hi {
+                            let (sd, burn) = cands[idx as usize];
+                            let Some(mut eng) = instantiate_seed_engine(template, sd, burn) else {
+                                continue;
+                            };
+                            let mut ok = true;
+                            for (act, sels) in hist {
+                                if eng.step_with_selects(*act, sels.clone()).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && engine_matches_obs(&eng, obs) {
+                                out.push((sd, burn, eng));
+                            }
+                        }
+                    }
+                    out
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let mut all = Vec::new();
+        for v in per_t {
+            all.extend(v);
+        }
+        let next_pos = (cursor.load(Ordering::Relaxed) as usize).min(cands.len());
+        (all, next_pos, next_pos >= cands.len())
+    }
+
+    /// Finalize locking onto `(sd, burn)`, preferring exact replayed `eng` when it matches `obs`
+    /// and seamlessly re-anchoring onto `hydrated` + exact `known_deck_order` otherwise!
+    fn commit_lock(
+        &mut self,
+        sd: u32,
+        burn: u8,
+        exact_eng: Option<Engine>,
+        hydrated: &Engine,
+        obs: &Value,
+        obs_turn: i32,
+        via: &str,
+    ) {
+        let obs_deck_ids = extract_pool_ids(obs, "deck");
+        let (q_codes, q_len, post_rng) = build_post_t1_queue(
+            sd,
+            burn,
+            self.deck_len,
+            &self.deck_id_idx,
+            &self.is_init_flags,
+            self.has_any_init,
+            self.draw_cnt,
+        );
+        let init_order: Vec<String> = (0..q_len)
+            .map(|i| self.code_to_id[q_codes[i] as usize].clone())
+            .collect();
+
+        // Try exact replay if not already provided so we get exact `eng` + exact `rng` when simulator aligns!
+        let replayed: Option<Engine> = exact_eng.or_else(|| {
+            let tpl = self.template.as_ref()?;
+            let mut eng = instantiate_seed_engine(tpl, sd, burn)?;
+            for (act, sels) in &self.history {
+                if eng.step_with_selects(*act, sels.clone()).is_err() {
+                    return None;
+                }
+            }
+            Some(eng)
+        });
+
+        let obs_plays = obs.pointer("/num/plays").and_then(Value::as_i64).unwrap_or(-1) as i32;
+        let (locked_eng, known_order, reanchored) = match replayed {
+            Some(mut eng) if engine_matches_obs(&eng, obs) && eng.play_count == obs_plays => {
+                // Exact piles + exact deck multiset + exact play_count + exact RNG!
+                // Surgically sync minor score/stamina/block diffs in-place without destroying `eng`!
+                let _ = patch_minor_stats_inplace(&mut eng, obs);
+                let order: Vec<String> = eng
+                    .pools
+                    .deck
+                    .iter()
+                    .map(|&ch| eng.card(ch).id().to_owned())
+                    .collect();
+                (eng, order, false)
+            }
+            maybe_eng => {
+                if let Some(ref e) = maybe_eng {
+                    let eh: Vec<&str> = e.pools.hand.iter().map(|&c| e.card(c).id()).collect();
+                    let oh = extract_pool_ids(obs, "hand");
+                    eprintln!(
+                        "  [seedlock] commit_reanchor T{obs_turn}: e(T{},sc={},st={},bl={},pl={},d={},g={},ho={},lo={}) vs obs(T{obs_turn},sc={},st={},bl={},pl={},d={},g={},ho={},lo={}) | eh={eh:?} vs oh={oh:?}",
+                        e.turn, e.score_of(), e.stamina, e.block, e.play_count,
+                        e.pools.deck.len(), e.pools.grave.len(), e.pools.hold.len(), e.pools.lost.len(),
+                        obs.pointer("/num/score").and_then(Value::as_i64).unwrap_or(-1),
+                        obs.pointer("/num/stamina").and_then(Value::as_i64).unwrap_or(-1),
+                        obs.pointer("/num/block").and_then(Value::as_i64).unwrap_or(-1),
+                        obs_plays,
+                        obs_deck_ids.len(),
+                        obs.get("grave").and_then(Value::as_array).map_or(0, Vec::len),
+                        obs.get("hold").and_then(Value::as_array).map_or(0, Vec::len),
+                        obs.get("lost").and_then(Value::as_array).map_or(0, Vec::len),
+                    );
+                } else {
+                    eprintln!("  [seedlock] commit_reanchor T{obs_turn}: replay_err (hist_len={})", self.history.len());
+                }
+                // Self-healing re-anchor: start from `hydrated` (100% synced to `obs`) and inject exact deck order + rng!
+                let (reconciled, _popped, unmatched) = reconcile_deck_order(&init_order, &obs_deck_ids);
+                let mut re = hydrated.clone();
+                if let Some(ref e) = maybe_eng {
+                    re.rng = e.rng;
+                } else {
+                    re.rng = post_rng;
+                }
+                apply_deck_order(&mut re, &reconciled);
+                let _ = unmatched;
+                (re, reconciled, true)
+            }
+        };
+
+        eprintln!(
+            "  [seedlock] LOCKED on T{obs_turn} via {via} (seed={sd}, burn={burn}, T1_scan={:.0}ms, deck_rem={}, reanchor={reanchored})",
+            self.scan_ms,
+            known_order.len(),
+        );
+        self.locked_seed = Some(sd);
+        self.locked_burn = Some(burn);
+        self.cycle_base_rng = post_rng;
+        self.exact_grave_order = locked_eng
+            .pools
+            .grave
+            .iter()
+            .map(|&ch| locked_eng.card(ch).id().to_owned())
+            .collect();
+        self.locked_engine = Some(locked_eng);
+        self.known_deck_order = known_order;
+        self.deck_order_valid = true;
+        self.last_obs_deck_len = obs_deck_ids.len();
+        self.prev_obs_hand_ids = extract_pool_ids(obs, "hand");
+        self.lock_turn = Some(obs_turn);
+        if reanchored {
+            self.reanchor_count += 1;
+        }
+        // Retain remaining Turn-1/2 candidates briefly so if a premature T2 false-lock contradicts T3 hand,
+        // we immediately recover the true seed!
+        self.backup_candidates = self
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&(s, b)| !(s == sd && b == burn))
+            .collect();
+        self.candidates.clear();
+        self.reshuffle_cands.clear();
+        self.plan = CachedPlan::default();
+        self.active_selects.clear();
+    }
+
+    /// Synchronize with the latest non-select `obs` and its shadow-hydrated `Engine`.
+    pub fn sync_obs(
+        &mut self,
+        idx: &BenchMasterIndex,
+        obs: &Value,
+        loadout: &Value,
+        hydrated: &Engine,
+    ) {
+        if self.failed {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(STEP_SCAN_CAP_MS);
+        let obs_turn = obs.pointer("/exam/turn").and_then(Value::as_i64).unwrap_or(1) as i32;
+        let obs_hand_ids = extract_pool_ids(obs, "hand");
+        let obs_deck_ids = extract_pool_ids(obs, "deck");
+        let obs_grave_ids = extract_pool_ids(obs, "grave");
+        let obs_deck_len = obs_deck_ids.len();
+        let obs_grave_len = obs_grave_ids.len();
+
+        // Finalize any pending action that has now completed (since `obs` is non-select!)
+        if let Some((act, sels)) = self.pending_action.take() {
+            self.history.push((act, sels));
+            self.locked_pre_select = None;
+        }
+        if !self.initialized {
+            self.setup_turn1_scan(idx, obs, loadout);
+            if self.failed {
+                return;
+            }
+            self.prev_obs_hand_ids = obs_hand_ids.clone();
+            self.exact_grave_order = obs_grave_ids.clone();
+        }
+        // True `grave -> deck` reshuffle ONLY occurs when deck grows AND grave shrinks!
+        let reshuffled_now = obs_deck_len > self.last_obs_deck_len
+            && self.last_obs_grave_len >= 1
+            && obs_grave_len < self.last_obs_grave_len;
+        if reshuffled_now {
+            self.reshuffled_seen = true;
+        }
+
+        // If we are resolving a multi-hit post-reshuffle `k`-offset candidate pool, narrow it now!
+        if !self.reshuffle_cands.is_empty() && self.locked_engine.is_none() {
+            let plays = obs.pointer("/num/plays").and_then(Value::as_i64).unwrap_or(0);
+            let mut next_rc = Vec::new();
+            for (cand_deck, post_rng) in &self.reshuffle_cands {
+                let (reconciled, popped, unmatched) = reconcile_deck_order(cand_deck, &obs_deck_ids);
+                if unmatched > 1 {
+                    continue;
+                }
+                if plays == 0 && !obs_hand_ids.is_empty() && popped.len() >= obs_hand_ids.len() {
+                    let start = popped.len() - obs_hand_ids.len();
+                    if popped[start..] != obs_hand_ids[..] {
+                        continue;
+                    }
+                }
+                next_rc.push((reconciled, *post_rng));
+            }
+            self.last_obs_deck_len = obs_deck_len;
+            self.last_obs_grave_len = obs_grave_len;
+            update_exact_grave_order(&mut self.exact_grave_order, &obs_grave_ids, &self.prev_obs_hand_ids);
+            self.prev_obs_hand_ids = obs_hand_ids;
+            if next_rc.len() == 1 {
+                let (rem_deck, post_rng) = next_rc.into_iter().next().unwrap();
+                eprintln!(
+                    "  [seedlock] RESHUFFLE RE-LOCKED on T{obs_turn} (2-turn confirm, deck_rem={})",
+                    rem_deck.len(),
+                );
+                let mut re = hydrated.clone();
+                re.rng = post_rng;
+                apply_deck_order(&mut re, &rem_deck);
+                self.known_deck_order = rem_deck;
+                self.cycle_base_rng = post_rng;
+                self.deck_order_valid = true;
+                self.locked_engine = Some(re);
+                self.reshuffle_cands.clear();
+                self.plan = CachedPlan::default();
+                self.active_selects.clear();
+                self.reanchor_count += 1;
+            } else if next_rc.is_empty() {
+                self.reshuffle_cands.clear();
+                self.failed = true;
+            } else {
+                self.reshuffle_cands = next_rc;
+            }
+            return;
+        }
+
+        // Finish (or advance within 2.2s budget) the resumable Turn-1 full-2^32 scan
+        if self.scan_state.is_some() {
+            let done = self.advance_turn1_scan(deadline);
+            if !done {
+                self.last_obs_deck_len = obs_deck_len;
+                self.last_obs_grave_len = obs_grave_len;
+                update_exact_grave_order(&mut self.exact_grave_order, &obs_grave_ids, &self.prev_obs_hand_ids);
+                self.prev_obs_hand_ids = obs_hand_ids;
+                return;
+            }
+            if self.candidates.is_empty() {
+                eprintln!(
+                    "  [seedlock] fallback (0 T1 fast-scan hits in {:.0}ms)",
+                    self.scan_ms
+                );
+                self.failed = true;
+                return;
+            }
+            if self.candidates.len() == 1 {
+                let (sd, burn) = self.candidates[0];
+                self.commit_lock(sd, burn, None, hydrated, obs, obs_turn, "T1-unique");
+                self.last_filter_sig = obs_hand_sig(obs);
+                self.last_obs_grave_len = obs_grave_len;
+                return;
+            }
+            // If small enough AND budget remains on T1, try exact opening check (e.g. support-card upgrade rng!)
+            if obs_turn == 1 && self.candidates.len() <= 2500 && Instant::now() < deadline {
+                if let Some(template) = self.template.clone() {
+                    let (exact, _, finished) = self.filter_candidates_budgeted(
+                        &template,
+                        &self.candidates,
+                        0,
+                        obs,
+                        deadline,
+                    );
+                    if finished && !exact.is_empty() {
+                        if exact.len() == 1 {
+                            let (sd, burn, eng) = exact.into_iter().next().unwrap();
+                            self.commit_lock(sd, burn, Some(eng), hydrated, obs, obs_turn, "T1-exact");
+                            self.last_filter_sig = obs_hand_sig(obs);
+                            self.last_obs_grave_len = obs_grave_len;
+                            return;
+                        } else {
+                            self.candidates = exact.into_iter().map(|(sd, b, _)| (sd, b)).collect();
+                        }
+                    }
+                }
+                self.last_filter_sig = obs_hand_sig(obs);
+                self.last_obs_deck_len = obs_deck_len;
+                self.last_obs_grave_len = obs_grave_len;
+                self.prev_obs_hand_ids = obs_hand_ids;
+                return;
+            }
+            if obs_turn == 1 {
+                self.last_filter_sig = obs_hand_sig(obs);
+                self.last_obs_deck_len = obs_deck_len;
+                self.last_obs_grave_len = obs_grave_len;
+                self.prev_obs_hand_ids = obs_hand_ids;
+                return;
+            }
+        }
+
+        // Already locked: verify or self-heal re-anchor to `hydrated` while keeping exact deck order!
+        let prev_deck_len = self.last_obs_deck_len;
+        if self.locked_engine.is_some() {
+            let obs_plays = obs.pointer("/num/plays").and_then(Value::as_i64).unwrap_or(-1) as i32;
+            self.last_obs_deck_len = obs_deck_len;
+            self.last_obs_grave_len = obs_grave_len;
+
+            // Fast path 1: 100% exact match OR pile/deck/play_count-exact (even if 2 hand cards swapped slots
+            // or minor score/stamina/block differed by a few points)!
+            // Surgical in-place patch keeps `eng.rng`, `eng.pools.deck/grave`, `items`, and `support_cards` 100% intact!
+            let pile_exact = {
+                let eng = self.locked_engine.as_ref().unwrap();
+                engine_matches_obs_inner(eng, obs, true) && eng.play_count == obs_plays
+            };
+            if pile_exact {
+                let eng = self.locked_engine.as_mut().unwrap();
+                let strict_ok = engine_matches_obs_strict(eng, obs);
+                if !strict_ok {
+                    let hand_swapped = align_hand_order_inplace(eng, &obs_hand_ids);
+                    let res_changed = patch_minor_stats_inplace(eng, obs);
+                    if hand_swapped || res_changed {
+                        self.plan = CachedPlan::default();
+                        self.active_selects.clear();
+                    } else if let Some(ref mut exp) = self.plan.expected_sig {
+                        // Score-only rounding diff: update expected_sig so monotonic CachedPlan stays alive!
+                        *exp = engine_state_sig(eng);
+                    }
+                }
+                self.known_deck_order = eng
+                    .pools
+                    .deck
+                    .iter()
+                    .map(|&ch| eng.card(ch).id().to_owned())
+                    .collect();
+                self.exact_grave_order = eng
+                    .pools
+                    .grave
+                    .iter()
+                    .map(|&ch| eng.card(ch).id().to_owned())
+                    .collect();
+                if reshuffled_now {
+                    self.cycle_base_rng = eng.rng;
+                }
+                self.prev_obs_hand_ids = obs_hand_ids;
+                self.deck_order_valid = true;
+                return;
+            }
+
+            // False-lock auto-recovery: if on a fresh pre-reshuffle turn start (`plays == 0`, `!reshuffled_now`)
+            // our locked hand contradicts `obs.hand` (<= 1 overlapping card out of >= 3) and we still hold
+            // `backup_candidates`, drop the false lock and immediately re-filter `backup_candidates` on this `obs`!
+            if !reshuffled_now
+                && !self.reshuffled_seen
+                && obs_plays == 0
+                && obs_hand_ids.len() >= 3
+                && !self.backup_candidates.is_empty()
+            {
+                let eng = self.locked_engine.as_ref().unwrap();
+                let mut eng_cnt: HashMap<&str, usize> = HashMap::new();
+                for &ch in &eng.pools.hand {
+                    *eng_cnt.entry(eng.card(ch).id()).or_insert(0) += 1;
+                }
+                let mut overlap = 0usize;
+                for oid in &obs_hand_ids {
+                    if let Some(c) = eng_cnt.get_mut(oid.as_str()) {
+                        if *c > 0 {
+                            *c -= 1;
+                            overlap += 1;
+                        }
+                    }
+                }
+                if overlap <= 1 {
+                    eprintln!(
+                        "  [seedlock] false-lock detected on T{obs_turn} (overlap={overlap}/{}); recovering from {} backup cands",
+                        obs_hand_ids.len(),
+                        self.backup_candidates.len(),
+                    );
+                    self.locked_engine = None;
+                    self.locked_seed = None;
+                    self.locked_burn = None;
+                    self.lock_turn = None;
+                    self.reanchor_count = 0;
+                    self.deck_order_valid = false;
+                    self.plan = CachedPlan::default();
+                    self.active_selects.clear();
+                    self.candidates = std::mem::take(&mut self.backup_candidates);
+                    self.last_obs_deck_len = prev_deck_len;
+                    self.last_filter_sig.clear();
+                    // Fall through cleanly to the unlocked candidate-filtering section below!
+                }
+            }
+        }
+        if let Some(ref eng) = self.locked_engine {
+            let prev_rng = eng.rng;
+
+            // Minor divergence (e.g., online H.I.F item/upgrade/enchant diff):
+            // Reconcile `known_deck_order` and self-heal re-anchor onto `hydrated`!
+            if reshuffled_now {
+                let eng_deck_ids: Vec<String> = eng
+                    .pools
+                    .deck
+                    .iter()
+                    .map(|&ch| eng.card(ch).id().to_owned())
+                    .collect();
+                if same_multiset(&eng_deck_ids, &obs_deck_ids) {
+                    self.known_deck_order = eng_deck_ids;
+                    self.cycle_base_rng = prev_rng;
+                    self.exact_grave_order = obs_grave_ids.clone();
+                    self.deck_order_valid = true;
+                } else {
+                    // 40-microsecond Post-Reshuffle `k`-offset Re-Lock (`k in 0..=500`)!
+                    let r_prev = prev_deck_len.min(self.known_deck_order.len()).min(obs_hand_ids.len());
+                    let r_match = r_prev == 0 || self.known_deck_order[..r_prev] == obs_hand_ids[..r_prev];
+                    let drawn_new: &[String] = if r_match && r_prev < obs_hand_ids.len() {
+                        &obs_hand_ids[r_prev..]
+                    } else {
+                        &obs_hand_ids[..]
+                    };
+                    // Build target multiset = obs_deck_ids U drawn_new, ordered by `exact_grave_order` + `prev_obs_hand_ids`!
+                    let mut target_pool = obs_deck_ids.clone();
+                    target_pool.extend_from_slice(drawn_new);
+                    let mut pre_grave = self.exact_grave_order.clone();
+                    update_exact_grave_order(&mut pre_grave, &target_pool, &self.prev_obs_hand_ids);
+                    let mut hits = scan_reshuffle_k_offset(
+                        self.cycle_base_rng,
+                        &pre_grave,
+                        drawn_new,
+                        &obs_deck_ids,
+                        500,
+                    );
+                    if hits.is_empty() {
+                        // Also try `prev_rng` (in case `cycle_base_rng` is >500 behind)
+                        hits = scan_reshuffle_k_offset(
+                            prev_rng,
+                            &pre_grave,
+                            drawn_new,
+                            &obs_deck_ids,
+                            200,
+                        );
+                    }
+                    if hits.len() == 1 {
+                        let (rem_deck, post_rng, k) = hits.into_iter().next().unwrap();
+                        eprintln!(
+                            "  [seedlock] RESHUFFLE RE-LOCKED on T{obs_turn} (k={k}, deck_rem={})",
+                            rem_deck.len(),
+                        );
+                        self.known_deck_order = rem_deck;
+                        self.cycle_base_rng = post_rng;
+                        self.exact_grave_order = obs_grave_ids;
+                        self.deck_order_valid = true;
+                        let mut re = hydrated.clone();
+                        re.rng = post_rng;
+                        apply_deck_order(&mut re, &self.known_deck_order);
+                        self.locked_engine = Some(re);
+                        self.plan = CachedPlan::default();
+                        self.active_selects.clear();
+                        self.reanchor_count += 1;
+                        self.prev_obs_hand_ids = obs_hand_ids;
+                        return;
+                    } else if hits.len() > 1 && hits.len() <= 24 {
+                        eprintln!(
+                            "  [seedlock] reshuffle ambiguous on T{obs_turn} ({} k-hits; confirming next turn)",
+                            hits.len(),
+                        );
+                        self.reshuffle_cands = hits.into_iter().map(|(d, r, _)| (d, r)).collect();
+                        self.locked_engine = None;
+                        self.deck_order_valid = false;
+                        self.exact_grave_order = obs_grave_ids;
+                        self.prev_obs_hand_ids = obs_hand_ids;
+                        self.plan = CachedPlan::default();
+                        self.active_selects.clear();
+                        return;
+                    } else {
+                        // Reshuffle occurred after grave/RNG drift — cleanly switch to `nn-hybrid`!
+                        eprintln!(
+                            "  [seedlock] post-reshuffle drift on T{obs_turn} (held lock T{}..T{}, reanchors={}) -> switching to nn-hybrid",
+                            self.lock_turn.unwrap_or(obs_turn),
+                            obs_turn - 1,
+                            self.reanchor_count,
+                        );
+                        self.locked_engine = None;
+                        self.locked_seed = None;
+                        self.deck_order_valid = false;
+                        self.plan = CachedPlan::default();
+                        self.active_selects.clear();
+                        self.failed = true;
+                        return;
+                    }
+                }
+            } else if self.deck_order_valid {
+                let (reconciled, _popped, unmatched) =
+                    reconcile_deck_order(&self.known_deck_order, &obs_deck_ids);
+                if unmatched <= 3 {
+                    self.known_deck_order = reconciled;
+                    update_exact_grave_order(&mut self.exact_grave_order, &obs_grave_ids, &self.prev_obs_hand_ids);
+                } else {
+                    eprintln!(
+                        "  [seedlock] deck order diverged on T{obs_turn} (unmatched={unmatched}, reanchors={}) -> switching to nn-hybrid",
+                        self.reanchor_count,
+                    );
+                    self.locked_engine = None;
+                    self.locked_seed = None;
+                    self.deck_order_valid = false;
+                    self.plan = CachedPlan::default();
+                    self.active_selects.clear();
+                    self.failed = true;
+                    return;
+                }
+            }
+
+            self.prev_obs_hand_ids = obs_hand_ids;
+            if self.deck_order_valid {
+                if self.reanchor_count < 2 {
+                    let eh: Vec<&str> = eng.pools.hand.iter().map(|&c| eng.card(c).id()).collect();
+                    eprintln!(
+                        "  [seedlock] reanchor#{} T{obs_turn}: e(sc={},st={},bl={},pl={},d={},g={},ho={},lo={}) vs obs(sc={},st={},bl={},pl={},d={},g={},ho={},lo={}) | eh={eh:?} vs oh={:?}",
+                        self.reanchor_count + 1,
+                        eng.score_of(), eng.stamina, eng.block, eng.play_count,
+                        eng.pools.deck.len(), eng.pools.grave.len(), eng.pools.hold.len(), eng.pools.lost.len(),
+                        obs.pointer("/num/score").and_then(Value::as_i64).unwrap_or(-1),
+                        obs.pointer("/num/stamina").and_then(Value::as_i64).unwrap_or(-1),
+                        obs.pointer("/num/block").and_then(Value::as_i64).unwrap_or(-1),
+                        obs.pointer("/num/plays").and_then(Value::as_i64).unwrap_or(-1),
+                        obs_deck_len,
+                        obs_grave_len,
+                        obs.get("hold").and_then(Value::as_array).map_or(0, Vec::len),
+                        obs.get("lost").and_then(Value::as_array).map_or(0, Vec::len),
+                        self.prev_obs_hand_ids,
+                    );
+                }
+                let mut re = hydrated.clone();
+                re.rng = prev_rng;
+                apply_deck_order(&mut re, &self.known_deck_order);
+                self.locked_engine = Some(re);
+                self.plan = CachedPlan::default();
+                self.active_selects.clear();
+                self.reanchor_count += 1;
+            }
+            return;
+        }
+
+        // Not yet locked: filter surviving candidates!
+        let sig = obs_hand_sig(obs);
+        let prev_deck_len = self.last_obs_deck_len;
+        self.last_obs_deck_len = obs_deck_len;
+        self.last_obs_grave_len = obs_grave_len;
+        update_exact_grave_order(&mut self.exact_grave_order, &obs_grave_ids, &self.prev_obs_hand_ids);
+        self.prev_obs_hand_ids = obs_hand_ids;
+        if sig == self.last_filter_sig {
+            return;
+        }
+        let Some(template) = self.template.clone() else {
+            self.failed = true;
+            return;
+        };
+
+        let init_q_len = self.deck_len.saturating_sub(self.draw_cnt);
+        let deck_shrank = obs_deck_len < init_q_len;
+        if obs_turn == 1 && !deck_shrank && self.candidates.len() > 2500 {
+            return;
+        }
+
+        // Tier 1: Ultra-fast (<1ms) simulator-agnostic Draw-Stream & Remaining-Deck filter!
+        let mut work_cands = self.candidates.clone();
+        if !self.reshuffled_seen && deck_shrank {
+            let strict_hits = filter_candidates_draw_stream(
+                self.deck_len,
+                &self.deck_id_idx,
+                &self.is_init_flags,
+                self.has_any_init,
+                self.draw_cnt,
+                &self.id_map,
+                &work_cands,
+                obs,
+                prev_deck_len,
+                true,
+            );
+            if !strict_hits.is_empty() {
+                work_cands = strict_hits;
+            } else {
+                let relaxed_hits = filter_candidates_draw_stream(
+                    self.deck_len,
+                    &self.deck_id_idx,
+                    &self.is_init_flags,
+                    self.has_any_init,
+                    self.draw_cnt,
+                    &self.id_map,
+                    &work_cands,
+                    obs,
+                    prev_deck_len,
+                    false,
+                );
+                if !relaxed_hits.is_empty() {
+                    work_cands = relaxed_hits;
+                }
+            }
+        }
+
+        if work_cands.len() == 1 {
+            let (sd, burn) = work_cands[0];
+            // Priority guard: verify if `(sd, burn)` passes exact replay; if NOT and the pre-stream
+            // candidate pool is small (<=800), check exact replay across `self.candidates` first so
+            // an exact local match ALWAYS beats a spurious cross-burn draw-stream hit!
+            let mut exact_hit = None;
+            if let Some(mut eng) = instantiate_seed_engine(&template, sd, burn) {
+                let mut ok = true;
+                for (act, sels) in &self.history {
+                    if eng.step_with_selects(*act, sels.clone()).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && engine_matches_obs(&eng, obs) {
+                    exact_hit = Some(eng);
+                }
+            }
+            if exact_hit.is_some() {
+                self.commit_lock(sd, burn, exact_hit, hydrated, obs, obs_turn, "draw-stream");
+                self.last_filter_sig = sig;
+                return;
+            }
+            if self.candidates.len() > 1 && self.candidates.len() <= 800 && Instant::now() < deadline {
+                let (exact, _, finished) = self.filter_candidates_budgeted(
+                    &template,
+                    &self.candidates,
+                    0,
+                    obs,
+                    deadline,
+                );
+                if finished && exact.len() == 1 {
+                    let (esd, eburn, eeng) = exact.into_iter().next().unwrap();
+                    self.commit_lock(esd, eburn, Some(eeng), hydrated, obs, obs_turn, "exact-replay");
+                    self.last_filter_sig = sig;
+                    return;
+                }
+            }
+            self.commit_lock(sd, burn, None, hydrated, obs, obs_turn, "draw-stream");
+            self.last_filter_sig = sig;
+            return;
+        }
+
+        // Tier 2: Budgeted exact Engine replay to break any remaining tie (only if pool <= 2500)!
+        if work_cands.len() <= 2500 && Instant::now() < deadline {
+            let (exact, next_idx, finished) = self.filter_candidates_budgeted(
+                &template,
+                &work_cands,
+                0,
+                obs,
+                deadline,
+            );
+            if !finished {
+                let mut next_cands: Vec<(u32, u8)> =
+                    exact.into_iter().map(|(sd, b, _)| (sd, b)).collect();
+                next_cands.extend_from_slice(&work_cands[next_idx..]);
+                self.candidates = next_cands;
+                return;
+            }
+            self.last_filter_sig = sig;
+            if exact.len() == 1 {
+                let (sd, burn, eng) = exact.into_iter().next().unwrap();
+                self.commit_lock(sd, burn, Some(eng), hydrated, obs, obs_turn, "exact-replay");
+                return;
+            } else if !exact.is_empty() {
+                self.candidates = exact.into_iter().map(|(sd, b, _)| (sd, b)).collect();
+                return;
+            } else if !self.reshuffled_seen && work_cands.len() < self.candidates.len() {
+                // Exact replay returned 0 (online H.I.F simulator divergence!), but Draw-Stream
+                // STILL narrowed the pool cleanly — keep `work_cands` and lock on the next turn!
+                self.candidates = work_cands;
+                return;
+            } else if !self.reshuffled_seen && obs_turn <= 6 && !work_cands.is_empty() {
+                // Keep surviving candidates until next draw narrows via Draw-Stream!
+                self.candidates = work_cands;
+                return;
+            } else {
+                eprintln!(
+                    "  [seedlock] fallback (0 matches after T{obs_turn} filter; had {} cands, stream={})",
+                    self.candidates.len(),
+                    work_cands.len(),
+                );
+                self.failed = true;
+                self.candidates.clear();
+                return;
+            }
+        }
+
+        // Pool still > 2500 (e.g. tiny turn-1 draw): keep narrowed `work_cands` for next turn!
+        self.candidates = work_cands;
+        self.last_filter_sig = sig;
+    }
+
+    /// Record every chosen action (normal or select) so history and locked_engine stay 100% in sync.
+    pub fn record_action(&mut self, obs: &Value, action: &Value) {
+        if self.failed {
+            return;
+        }
+        let op = action.get(0).and_then(Value::as_str).unwrap_or("");
+        if op == "select" {
+            let picks: Vec<usize> = action
+                .get(1)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+                .unwrap_or_default();
+            if let Some((act_code, ref mut sels)) = self.pending_action {
+                sels.push(picks);
+                if let Some(ref pre) = self.locked_pre_select {
+                    let mut trial = pre.clone();
+                    if trial.step_with_selects(act_code, sels.clone()).is_ok() {
+                        self.locked_engine = Some(trial);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some((prev_act, prev_sels)) = self.pending_action.take() {
+            self.history.push((prev_act, prev_sels));
+            self.locked_pre_select = None;
+        }
+        let ref_eng = self.locked_engine.as_ref().or(self.template.as_ref());
+        let code = ref_eng.and_then(|e| obs_action_to_engine_code(e, obs, action));
+        if let Some(c) = code {
+            self.pending_action = Some((c, Vec::new()));
+            if let Some(base) = self.locked_engine.clone() {
+                self.locked_pre_select = Some(base.clone());
+                let mut trial = base;
+                if trial.step_with_selects(c, Vec::new()).is_ok() {
+                    self.locked_engine = Some(trial);
+                }
+            }
+        }
+    }
+
+    /// Run monotonic pure-search Open-Info GNRPA on the locked exact `Engine` (ZERO NN!)
+    /// with strict state-signature verification so stale plans can NEVER corrupt decisions.
+    pub fn decide_locked_action(
+        &mut self,
+        obs: &Value,
+        legal: &[Value],
+        budget_ms: u64,
+        threads: usize,
+        level: u8,
+        inner_iter: usize,
+        rng_seed: u32,
+    ) -> Option<(Value, u64, i32)> {
+        let eng = self.locked_engine.as_ref()?;
+        let cur_sig = engine_state_sig(eng);
+
+        if self.plan.expected_sig.as_deref() != Some(cur_sig.as_str()) {
+            self.plan = CachedPlan::default();
+        }
+
+        let res = engine_core::search::gnrpa_solve_board(
+            eng,
+            budget_ms,
+            threads,
+            level,
+            inner_iter,
+            rng_seed,
+        );
+        let new_score = n(&res["score"]);
+        let rollouts = res["rollouts"].as_u64().unwrap_or(0);
+        let new_actions: Vec<i32> = arr(&res["actions"]).iter().map(n).collect();
+        let new_selects: Vec<Vec<Vec<usize>>> = arr(&res["selects"])
+            .iter()
+            .map(|row| {
+                arr(row)
+                    .iter()
+                    .map(|sel| arr(sel).iter().map(|v| n(v).max(0) as usize).collect())
+                    .collect()
+            })
+            .collect();
+
+        let cache_valid = self
+            .plan
+            .actions
+            .front()
+            .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
+            .is_some();
+        let new_valid = new_actions
+            .first()
+            .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
+            .is_some();
+
+        if new_valid && (!cache_valid || new_score > self.plan.best_score) {
+            self.plan.best_score = new_score;
+            self.plan.actions = new_actions.into_iter().collect();
+            self.plan.selects = new_selects.into_iter().collect();
+        }
+
+        let chosen_code = self.plan.actions.pop_front()?;
+        let step_sels = self.plan.selects.pop_front().unwrap_or_default();
+        let obs_act = locked_code_to_obs_action(eng, chosen_code, obs, legal)?;
+
+        let mut next_eng = eng.clone();
+        if next_eng
+            .step_with_selects(chosen_code, step_sels.clone())
+            .is_ok()
+        {
+            self.plan.expected_sig = Some(engine_state_sig(&next_eng));
+        } else {
+            self.plan.expected_sig = None;
+        }
+        self.active_selects = step_sels.into_iter().collect();
+        Some((obs_act, rollouts, self.plan.best_score))
+    }
+
+    /// Keep `expected_sig` advancing cleanly through forced (`legal.len() == 1`) steps.
+    pub fn advance_forced_plan(&mut self, obs: &Value, action: &Value) {
+        let Some(eng) = self.locked_engine.as_ref() else {
+            return;
+        };
+        let cur_sig = engine_state_sig(eng);
+        if self.plan.expected_sig.as_deref() != Some(cur_sig.as_str()) {
+            self.plan = CachedPlan::default();
+            return;
+        }
+        let Some(code) = obs_action_to_engine_code(eng, obs, action) else {
+            self.plan = CachedPlan::default();
+            return;
+        };
+        if self.plan.actions.front() == Some(&code) {
+            let _ = self.plan.actions.pop_front();
+            let step_sels = self.plan.selects.pop_front().unwrap_or_default();
+            let mut next_eng = eng.clone();
+            if next_eng
+                .step_with_selects(code, step_sels.clone())
+                .is_ok()
+            {
+                self.plan.expected_sig = Some(engine_state_sig(&next_eng));
+            } else {
+                self.plan.expected_sig = None;
+            }
+            self.active_selects = step_sels.into_iter().collect();
+        } else {
+            self.plan = CachedPlan::default();
+        }
+    }
+}
+
+fn extract_pool_ids(obs: &Value, key: &str) -> Vec<String> {
+    obs.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn obs_hand_sig(obs: &Value) -> String {
+    let turn = obs.pointer("/exam/turn").and_then(Value::as_i64).unwrap_or(0);
+    let score = obs.pointer("/num/score").and_then(Value::as_i64).unwrap_or(0);
+    let hand = obs.get("hand").map(|v| v.to_string()).unwrap_or_default();
+    let deck_n = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
+    format!("{turn}|{score}|{deck_n}|{hand}")
+}

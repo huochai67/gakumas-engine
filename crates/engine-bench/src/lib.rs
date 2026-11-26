@@ -9,6 +9,7 @@ pub mod judge;
 pub mod policy;
 pub mod problem;
 pub mod runner;
+pub mod seedlock;
 
 pub use datagen::{
     generate_adv_training_dataset, generate_corpus_training_dataset, generate_training_dataset,
