@@ -2324,10 +2324,16 @@ impl SeedTracker {
             if fast {
                 let auto_hold = self.online_auto_deck_hold();
                 let incumbent = if cache_valid_pre { self.plan.commands.make_contiguous() } else { &mut [] };
-                // Front-load the first locked decision. Later searches have a priced suffix;
-                // do not repay a cold-start allowance on every turn or every drink.
-                let slice = if same_turn { (budget_ms / 2).clamp(1, 140) }
-                    else if cache_valid_pre { budget_ms.min(300) } else { budget_ms };
+                // Front-load the single cold-start locked decision (up to 2.5x base budget,
+                // capped at 2000ms and remaining step wall-clock headroom). Later searches
+                // have a priced suffix and stay tightly capped.
+                let slice = if same_turn {
+                    budget_ms.min((cfg.budget_ms / 2).clamp(1, 140))
+                } else if cache_valid_pre {
+                    budget_ms.min(cfg.budget_ms.min(300))
+                } else {
+                    budget_ms.min((cfg.budget_ms * 5 / 2).clamp(cfg.budget_ms, 2000))
+                };
                 let route = engine_core::search::route::improve_route_with_auto_hold(
                     eng,
                     &root_codes,

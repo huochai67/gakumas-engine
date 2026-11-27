@@ -83,7 +83,7 @@ cargo test --release --workspace
 
 ```powershell
 # 从 YAML（gakumasu-diff）或 JSON（gakumas-master）目录直接编译
-.\target\release\gakumas.exe master build E:\code\GakumasAuto\tools\exam-sim\gakumasu-diff -o data\master.gkmp
+.\target\release\gakumas.exe master build <path-to-gakumasu-diff> -o data\master.gkmp
 .\target\release\gakumas.exe master info data\master.gkmp
 ```
 
@@ -91,10 +91,10 @@ cargo test --release --workspace
 
 ```powershell
 # 无损打包原始采集目录（单读多算，机械盘友好）
-.\target\release\gakumas.exe corpus pack E:\DMM\gakumas\BepInEx\examcapture -o data\corpus.gkc
+.\target\release\gakumas.exe corpus pack <path-to-examcapture> -o data\corpus.gkc
 
 # 精简打包（保留全部严格审计证据，体积更小、审计更快）
-.\target\release\gakumas.exe corpus pack E:\DMM\gakumas\BepInEx\examcapture -o data\corpus-compact.gkc --compact
+.\target\release\gakumas.exe corpus pack <path-to-examcapture> -o data\corpus-compact.gkc --compact
 
 # 毫秒级检视索引（不解压任何帧）
 .\target\release\gakumas.exe corpus info data\corpus.gkc
@@ -113,7 +113,7 @@ cargo test --release --workspace
 .\target\release\gakumas.exe audit data\corpus.gkc -m data\master.gkmp -j 12 --report data\audit.jsonl
 
 # 也支持直接审计原始目录（自动走单读线程 + 多计算线程）
-.\target\release\gakumas.exe audit E:\DMM\gakumas\BepInEx\examcapture-replay-review -m data\master.gkmp -j 12
+.\target\release\gakumas.exe audit <path-to-examcapture-dir> -m data\master.gkmp -j 12
 ```
 
 ### 4. 求解与吞吐基准

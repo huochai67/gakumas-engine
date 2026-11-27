@@ -7,6 +7,7 @@ use std::path::Path;
 pub const INPUT: usize = DIM + 16;
 const EXPANDED: usize = INPUT + DIM;
 pub const SCHEMA: &str = "gk-search-premium80x144-v1";
+#[cfg(test)]
 pub(super) const GLOBALS: [usize; 16] = [0, 1, 2, 11, 12, 13, 14, 17, 18, 21, 24, 28, 29, 32, 35, 52];
 
 #[derive(Deserialize)]
@@ -50,7 +51,7 @@ impl Premium {
     }
 
     #[inline]
-    pub(crate) fn fraction(&self, head: usize, x: &[f32; INPUT]) -> Option<f64> {
+    pub fn fraction(&self, head: usize, x: &[f32; INPUT]) -> Option<f64> {
         let w = self.weights.get(head)?;
         let mut z = self.bias[head];
         for (&a,&b) in w[..INPUT].iter().zip(x) { z += a*b; }

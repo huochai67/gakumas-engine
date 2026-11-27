@@ -36,10 +36,9 @@ impl CrossActor {
         (&self.prefix.teacher_sha256, other)
     }
 
-    pub(crate) fn alternate_row(&self) -> &[f32; DIM] { &self.alternate }
-
     /// Same checkpoint prefix and biases, but this episode's own readout. If recorded,
     /// its digest is that of the actual alternate GKNN bytes, not the seed head's hash.
+    #[cfg(test)]
     pub(crate) fn specialized(&self, alternate: [f32; DIM]) -> crate::R<Self> {
         if !alternate.iter().all(|w| w.is_finite()) { return Err("nonfinite episode advantage row".into()); }
         Ok(Self { alternate, teacher_epoch: self.teacher_epoch, prefix: Arc::clone(&self.prefix),

@@ -1169,8 +1169,12 @@ pub fn decide_action(
     // synchronization and play rather than charging a separate opening budget.
     // Run `sync_obs` BEFORE screen-agreement checks so `seedlock` can resolve
     // unprompted Deck/DeckGrave holds, auto-recover false locks, and re-lock reshuffles.
+    let fast_step_cap = (cfg.budget_ms * 3).clamp(cfg.budget_ms, 2600);
     if cfg.uses_seed() && (!fast || !tracked.public_guard.retired()) {
-        let scan_slice = fast.then(|| cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64) * 2 / 3);
+        // Give the one-shot opening 2^32 scan enough headroom to finish both 1-burn (~800ms)
+        // and 2-burn (~1300ms) exams on Turn 1 instead of spilling into T2/T3.
+        let scan_cap = (cfg.budget_ms * 7 / 4).clamp(cfg.budget_ms * 2 / 3, 1400);
+        let scan_slice = fast.then(|| scan_cap.saturating_sub(t0.elapsed().as_millis() as u64));
         tracked.seed_tracker.sync_obs(idx, obs, loadout, &base, scan_slice);
         if fast && obs["status"].is_array() {
             tracked.seed_tracker.sync_public_gauges(&base);
@@ -1200,11 +1204,24 @@ pub fn decide_action(
     tracked.public_guard.public_parent = public_cause.is_some();
     let repair = if public_cause.is_some() { tracked.reconcile_public_screen(idx, &mut base, obs) } else { ScreenRepair::default() };
     tracked.sync_shadow(&base);
-    // Elapsed includes UI hydration, not just the resumable opening scan.
-    let step_budget_ms = if cfg.uses_seed() {
-        cfg.budget_ms
-            .saturating_sub(t0.elapsed().as_millis() as u64)
-            .max(if fast { 1 } else { 150 })
+    // Elapsed includes UI hydration and any resumable opening scan.
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let step_budget_ms = if fast {
+        let rem = fast_step_cap.saturating_sub(elapsed_ms);
+        if tracked.seed_tracker.is_locked() {
+            // Pass full remaining wall-clock headroom so a cold-start full-game route
+            // synthesis (once per episode right after lock) gets up to ~2000ms while
+            // cached/repair turns still clamp tightly in `decide_locked_action`.
+            rem.max(cfg.budget_ms.min(400))
+        } else if elapsed_ms >= 300 {
+            // Pre-lock belief after an opening scan: guarantee a real search floor instead
+            // of starving to 1ms while staying comfortably under `fast_step_cap`.
+            rem.min(cfg.budget_ms.min(600)).max(cfg.budget_ms.min(250))
+        } else {
+            rem.min(cfg.budget_ms).max(1)
+        }
+    } else if cfg.uses_seed() {
+        cfg.budget_ms.saturating_sub(elapsed_ms).max(150)
     } else {
         cfg.budget_ms
     };

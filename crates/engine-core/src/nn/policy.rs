@@ -352,6 +352,7 @@ impl CrossActor {
 
     /// Return the raw policy's choice and the public projection computed for
     /// that very menu. Forced screens have no replanning opportunity.
+    #[cfg(test)]
     pub(crate) fn greedy_with_premium_features(&self, which: Heads, net: &GkNet, vocab: &NnVocab, b: &mut Engine,
             legal: &[i32], ws: &mut PolicyWorkspace, out: &mut [f32; search_premium::INPUT]) -> Option<[i32; 2]> {
         if legal.len() < 2 { return None; }
@@ -469,6 +470,7 @@ impl CrossActor {
 
     /// Seven executable instructions for a short synthetic policy. The two
     /// card classes describe base Master profiles, not guaranteed score gains.
+    #[cfg(test)]
     pub(crate) fn program_cues(&self, net: &GkNet, vocab: &NnVocab, b: &mut Engine, legal: &[i32],
                                head: usize, ws: &mut PolicyWorkspace) -> Option<[i32; 7]> {
         if head > 1 || legal.is_empty() || !self.bound_to(net, vocab) { return None; }
@@ -531,6 +533,7 @@ impl CrossActor {
 
     /// Price executable single-head schedules without making one schedule's
     /// action depend on whether a sibling also requested the other head.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn quant_scheduled(&self, which: Heads, net: &GkNet, vocab: &NnVocab, b: &mut Engine,
                         legal: &[i32], ws: &mut PolicyWorkspace, guard: f32) -> Option<QuantDecision> {
