@@ -1,3 +1,6 @@
+mod observed;
+pub use observed::ObservedEncores;
+
 use crate::effects::{EffectProgram, EffectView};
 use crate::{Cell, Master, C};
 use std::{
@@ -32,11 +35,13 @@ impl EffectBinding {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum EnchantEffect {
     Bound(EffectBinding),
     Unknown(Box<str>),
 }
 
+#[derive(Clone)]
 pub(crate) struct TriggerClause<S> {
     pub kind: S,
     pub search_id: S,
@@ -65,7 +70,7 @@ impl TriggerClause<Box<str>> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EnchantRule {
     pub id: Box<str>,
     pub trigger_id: Box<str>,
@@ -152,6 +157,24 @@ pub struct Scheduled {
     pub(crate) phase: ScheduledPhase,
     pub(crate) effect: EffectBinding,
     pub(crate) source: Option<Arc<str>>,
+}
+
+impl Scheduled {
+    /// Only a named, master-bound turn-start payload has this projection.
+    /// Inline effects and other phases retain their own simulation semantics.
+    pub fn start_master_payload<'a>(&self, master: &'a Master) -> Option<(i32, &'a str)> {
+        match (&self.phase, &self.effect) {
+            (ScheduledPhase::Start, EffectBinding::Master(index)) => {
+                Some((self.at, master.effect_at(*index).id()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Change only the firing turn, keeping the effect binding, phase and source.
+    pub fn reschedule_at(&mut self, turn: i32) {
+        self.at = turn;
+    }
 }
 
 impl Enchant {

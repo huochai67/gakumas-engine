@@ -226,11 +226,12 @@ impl Engine {
         {
             return Ok(false);
         }
-        let stats = self.card_stats(card)?;
+        let custom = self.custom_operands(card)?;
+        let stats = self.card_stats_with(card, &custom)?;
         if self.payment_error(&stats, true).is_some() {
             return Ok(false);
         }
-        self.play_condition(card)
+        self.play_condition_with(card, &custom)
     }
 
     // A temporary support upgrade reverts on departure. Keep its played form separate
@@ -299,7 +300,10 @@ impl Engine {
         if interactive && self.play_count >= self.playable_this_turn() {
             return Err("play limit reached this turn".into());
         }
-        let mut stats = self.card_stats(card)?;
+        // A cost-fix search may consume RNG, but does not change the card's
+        // customization. Re-resolve after payment, when enchants can run.
+        let custom = self.custom_operands(card)?;
+        let mut stats = self.card_stats_with(card, &custom)?;
         if free {
             stats = CardCosts::default();
         }
@@ -308,7 +312,8 @@ impl Engine {
                 return Err(format!("{}: {reason}", self.card(card).id()));
             }
         }
-        let usable = self.play_condition(card)?;
+        let usable = self.play_condition_with(card, &custom)?;
+        drop(custom);
         if interactive && !usable {
             return Err(format!("{}: use condition not met", self.card(card).id()));
         }
@@ -772,6 +777,9 @@ impl Engine {
         if let Some(c) = target {
             return self.enqueue_or_play(c, free);
         }
+        // An observed Encore with an unresolved physical owner cannot replay
+        // the currently triggering card in its place. Ordinary Target is unchanged.
+        if b(&row["isSelf"]) && self.active_enchant().rule().encore { return Ok(()); }
         let all = s(&effect["pickRangeType"]).ends_with("PickRangeType_All");
         for c in self.pick_cards(search, if all { 0 } else { 1 }, effect)? {
             self.enqueue_or_play(c, free)?;

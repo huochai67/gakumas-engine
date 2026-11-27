@@ -134,10 +134,10 @@ enum GkbenchCmd {
         /// Optional limit on episodes to run
         #[arg(long)]
         limit: Option<usize>,
-        /// PIMC mode (`hybrid` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
+        /// PIMC mode (`hybrid` | `public-tree` | `seedlock-fast` | `seedlock` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         mode: String,
-        /// Optional `.gknn` neural network weights path (for `nn`, `nn-1step`, `nn-hybrid`)
+        /// Optional `.gknn` policy and value weights
         #[arg(long)]
         nn_model: Option<PathBuf>,
         /// NN value/advantage head blend weight (in ln-score units)
@@ -167,6 +167,12 @@ enum GkbenchCmd {
         /// Output JSONL file path
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Write per-decision public state, choice, policy metadata and timing to a new JSONL file (fresh runs only)
+        #[arg(long, value_name = "PATH", conflicts_with = "resume")]
+        trace: Option<PathBuf>,
+        /// Play turns 1..N with the same pure screen NN before comparing screen continuations
+        #[arg(long, value_name = "N", default_value_t = 0, conflicts_with = "resume")]
+        nn_prefix_turns: u32,
         /// Resume from existing `--out` JSONL
         #[arg(long)]
         resume: bool,
@@ -180,7 +186,7 @@ enum GkbenchCmd {
         #[arg(long, default_value = "rust-gnrpa-pimc")]
         label: String,
     },
-    /// Generate local open-information GNRPA oracle upper-bound JSONL
+    /// Generate local open-information reference scores from fixed cases
     Oracle {
         #[arg(short, long)]
         problems: PathBuf,
@@ -202,6 +208,13 @@ enum GkbenchCmd {
         level: u8,
         #[arg(long, default_value_t = 20)]
         inner: usize,
+        /// Use v6 checkpoint route repair and verify every command through the local judge.
+        /// Requires a case list with explicit game seeds and writes a fresh JSONL with wire actions.
+        #[arg(long, requires = "cases", conflicts_with = "resume")]
+        route_repair: bool,
+        /// Optional GKNet opening route proposals (only used by --route-repair).
+        #[arg(long, requires = "route_repair")]
+        nn_model: Option<PathBuf>,
         #[arg(short, long)]
         out: PathBuf,
         #[arg(long)]
@@ -221,6 +234,17 @@ enum GkbenchCmd {
         label: String,
         #[arg(long, default_value = "baseline")]
         baseline_label: String,
+    },
+    /// Compare one-step model predictions with a saved full hosted replay; no network or search for actions.
+    ReplayCheck {
+        replay: PathBuf,
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Reconstruct only the screen (never search for a game seed); check public scheduled effects.
+        #[arg(long)]
+        screen: bool,
     },
     /// Run online hosted evaluation against `https://gakumas.wiki` (requires GKBENCH_TOKEN env var)
     Hosted {
@@ -259,7 +283,7 @@ enum GkbenchCmd {
         /// Resume an existing hosted eval ID
         #[arg(long)]
         resume: Option<String>,
-        /// PIMC search mode (`hybrid` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
+        /// PIMC search mode (`hybrid` | `public-tree` | `seedlock-fast` | `seedlock` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         pimc_mode: String,
         /// Optional `.gknn` neural network weights path
@@ -369,6 +393,13 @@ enum GkbenchCmd {
         /// Milliseconds per `(action, world)` Level-2 GNRPA slice
         #[arg(long, default_value_t = 3)]
         ms_per_slice: u64,
+        /// Instead of timed GNRPA, label using complete paired public-policy continuations
+        /// from this master-matched GKNN0002 model (--ms-per-slice is unused).
+        #[arg(long, value_name = "MODEL")]
+        nn_model: Option<PathBuf>,
+        /// Also write a new, aligned GKAF0001 public afterstate dataset using fresh episode/label streams.
+        #[arg(long, requires = "nn_model", value_name = "FILE")]
+        afterstates_out: Option<PathBuf>,
         /// Parallel worker threads
         #[arg(short = 'j', long, default_value_t = 24)]
         threads: usize,
@@ -771,6 +802,8 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             inner,
             step_seconds,
             out,
+            trace,
+            nn_prefix_turns,
             resume,
             oracle,
             baseline,
@@ -778,10 +811,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
         } => {
             let master = Arc::new(Master::open(&master)?);
             let idx = BenchMasterIndex::build(master);
-            let nn = nn_model
-                .as_deref()
-                .map(|p| NnBundle::load(&idx, p))
-                .transpose()?;
+            let nn = nn_model.as_deref().map(|p| NnBundle::load(&idx, p)).transpose()?;
             let prob_list = load_problems(&problems)?;
             let mut case_list = if let Some(cp) = cases {
                 load_cases(&cp)?
@@ -809,8 +839,10 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 &prob_map,
                 &case_list,
                 &cfg,
+                nn_prefix_turns,
                 step_seconds.map(|s| s * 1000.0),
                 out.as_deref(),
+                trace.as_deref(),
                 resume,
             )?;
             let orc = oracle.as_deref().map(load_jsonl_rows).transpose()?;
@@ -834,6 +866,8 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             threads,
             level,
             inner,
+            route_repair,
+            nn_model,
             out,
             resume,
         } => {
@@ -850,6 +884,12 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             }
             let prob_map: HashMap<String, _> =
                 prob_list.into_iter().map(|p| (p.id.clone(), p)).collect();
+            if route_repair {
+                let rows = engine_bench::judge::open_route::run(&idx, &prob_map, &case_list, budget_ms,
+                    threads, level, inner, nn_model.as_deref(), &out)?;
+                print_comparison_report("local explicit-seed route repair", &rows, None, None);
+                return Ok(0);
+            }
             let rows = run_offline_oracle(
                 &idx,
                 &prob_map,
@@ -882,6 +922,17 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             );
             Ok(0)
         }
+        GkbenchCmd::ReplayCheck { replay, problems, master, screen } => {
+            let bytes = fs::read(&replay).map_err(|e| format!("{}: {e}", replay.display()))?;
+            let replay: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let id = replay["id"].as_str().ok_or("replay missing problem ID")?;
+            let problem = load_problems(&problems)?.into_iter().find(|p| p.id == id)
+                .ok_or_else(|| format!("problem not found: {id}"))?;
+            let idx = BenchMasterIndex::build(Arc::new(Master::open(&master)?));
+            let check = if screen { engine_bench::policy::replay_check::check_screen } else { engine_bench::policy::replay_check::check };
+            println!("{}", check(&idx, &problem.loadout, &replay)?);
+            Ok(0)
+        }
         GkbenchCmd::Hosted {
             master,
             base_url,
@@ -908,10 +959,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
         } => {
             let master = Arc::new(Master::open(&master)?);
             let idx = BenchMasterIndex::build(master);
-            let nn = nn_model
-                .as_deref()
-                .map(|p| NnBundle::load(&idx, p))
-                .transpose()?;
+            let nn = nn_model.as_deref().map(|p| NnBundle::load(&idx, p)).transpose()?;
             let only_vec: Vec<String> = only
                 .split(',')
                 .map(str::trim)
@@ -1019,6 +1067,8 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             seeds,
             worlds,
             ms_per_slice,
+            nn_model,
+            afterstates_out,
             threads,
             out,
         } => {
@@ -1036,6 +1086,8 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 worlds,
                 ms_per_slice,
                 threads,
+                nn_model.as_deref(),
+                afterstates_out.as_deref(),
                 &out,
             )?;
             Ok(0)

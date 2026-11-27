@@ -10,5 +10,6 @@ engine-core = { path = "../engine-core" }
 engine-corpus = { path = "../engine-corpus" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 rayon.workspace = true
 ureq.workspace = true

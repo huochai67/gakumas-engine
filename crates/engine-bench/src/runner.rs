@@ -1,13 +1,14 @@
 //! Offline blind-play benchmark runner, open-info GNRPA oracle runner,
 //! resumable JSONL logging, and `gakumas-bench` statistical reporting (`geo_vs_oracle ± SE`, W/T/L).
 use crate::judge::LocalJudge;
-use crate::policy::{decide_action, ObsTracker, PimcConfig};
+use crate::policy::{decide_action, Decision, ObsTracker, PimcConfig};
 use crate::problem::{build_problem_engine, BenchCase, BenchMasterIndex, BenchProblem};
 use engine_core::{n, R};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -77,16 +78,129 @@ fn append_row(path: &Path, row: &EpisodeRow) -> R<()> {
     Ok(())
 }
 
+fn open_trace(path: &Path, out: Option<&Path>) -> R<BufWriter<File>> {
+    if out == Some(path) {
+        return Err("--trace and --out must name different files".into());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let file = File::options().write(true).create_new(true).open(path)
+        .map_err(|e| format!("create new trace {}: {e}", path.display()))?;
+    // Even previously nonexistent paths can alias (e.g. on case-insensitive filesystems).
+    if let Some(out) = out.filter(|p| p.is_file()) {
+        let canonical = |p: &Path| p.canonicalize().map_err(|e| format!("resolve {}: {e}", p.display()));
+        if canonical(out)? == canonical(path)? {
+            drop(file);
+            fs::remove_file(path).map_err(|e| format!("remove empty trace {}: {e}", path.display()))?;
+            return Err("--trace and --out must name different files".into());
+        }
+    }
+    Ok(BufWriter::new(file))
+}
+
+// Borrow the exact pre-action UI fields, not engine state or the episode seed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceStep<'a> {
+    id: &'a str,
+    slot: usize,
+    policy: &'a str,
+    step: &'a Value,
+    turn: &'a Value,
+    score: &'a Value,
+    stamina: &'a Value,
+    block: &'a Value,
+    playable: &'a Value,
+    stance: &'a Value,
+    hand: &'a Value,
+    drinks: &'a Value,
+    status: &'a Value,
+    legal: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    select: Option<&'a Value>,
+    action: &'a Value,
+    option_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    meta: &'a Value,
+    elapsed_ms: f64,
+    rollouts: u64,
+    early_stop: bool,
+}
+
+fn write_trace_step(
+    mut writer: impl Write,
+    id: &str,
+    slot: usize,
+    policy: &str,
+    obs: &Value,
+    dec: &Decision,
+) -> io::Result<()> {
+    let action = &dec.action;
+    let legal = &obs["legal"];
+    let target = match action[0].as_str() {
+        Some("play") => Some(&obs["hand"]),
+        Some("drink") => Some(&obs["drinks"]),
+        _ => None, // For select, action[1] indexes select.cards, including multi-picks.
+    }
+    .and_then(|pool| pool.get(usize::try_from(action[1].as_u64()?).ok()?));
+    let row = TraceStep {
+        id, slot, policy,
+        step: &obs["i"],
+        turn: &obs["exam"]["turn"],
+        score: &obs["num"]["score"],
+        stamina: &obs["num"]["stamina"],
+        block: &obs["num"]["block"],
+        playable: &obs["num"]["playable"],
+        stance: &obs["stance"],
+        hand: &obs["hand"],
+        drinks: &obs["drinks"],
+        status: &obs["status"],
+        legal,
+        select: obs.get("select"),
+        action,
+        option_index: legal.as_array().and_then(|a| a.iter().position(|candidate| candidate == action)),
+        target,
+        meta: &dec.meta,
+        elapsed_ms: dec.elapsed_ms,
+        rollouts: dec.rollouts,
+        early_stop: dec.early_stop,
+    };
+    serde_json::to_writer(&mut writer, &row)?;
+    writer.write_all(b"\n")
+}
+
 /// Run offline blind-play evaluation on `cases` (supports `--resume` from an existing JSONL file).
+/// A decision trace requires a new file and a fresh (non-resumed) run.
+/// Optional fixed NN opening turns produce counterfactual screen-policy evaluations from a shared prefix.
 pub fn run_offline_eval(
     idx: &BenchMasterIndex,
     problems: &HashMap<String, BenchProblem>,
     cases: &[BenchCase],
     cfg: &PimcConfig,
+    nn_prefix_turns: u32,
     step_limit_ms: Option<f64>,
     out_path: Option<&Path>,
+    trace_path: Option<&Path>,
     resume: bool,
 ) -> R<Vec<EpisodeRow>> {
+    if trace_path.is_some() && resume {
+        return Err("--trace cannot be combined with --resume; trace a fresh run".into());
+    }
+    let prefix = if nn_prefix_turns == 0 {
+        None
+    } else {
+        if cfg.uses_seed() || cfg.nn.is_none() || resume {
+            return Err("--nn-prefix-turns requires a fresh screen-policy run with --nn-model".into());
+        }
+        Some((nn_prefix_turns, PimcConfig {
+            mode: "nn".into(), budget_ms: 10, worlds: 1, threads: 1, level: 1, inner_iter: 1,
+            nn_val_weight: cfg.nn_val_weight, nn_pol_weight: cfg.nn_pol_weight, nn: cfg.nn.clone(),
+        }))
+    };
+    let mut trace = trace_path.map(|p| open_trace(p, out_path)).transpose()?;
     let mut existing = Vec::new();
     let mut done_keys: HashSet<(String, usize)> = HashSet::new();
     if let Some(p) = out_path {
@@ -110,7 +224,11 @@ pub fn run_offline_eval(
             return Err(format!("problem `{}` not found in problem set", c.id));
         };
         let ep_t0 = Instant::now();
-        let row = run_one_blind_episode(idx, problem, c, cfg, step_limit_ms);
+        let row = run_one_blind_episode(idx, problem, c, cfg, prefix.as_ref(), step_limit_ms, trace.as_mut())
+            .map_err(|e| format!("write trace for {}#{}: {e}", c.id, c.slot))?;
+        if let Some(writer) = &mut trace {
+            writer.flush().map_err(|e| format!("flush trace for {}#{}: {e}", c.id, c.slot))?;
+        }
         if let Some(p) = out_path {
             append_row(p, &row)?;
         }
@@ -140,13 +258,15 @@ fn run_one_blind_episode(
     problem: &BenchProblem,
     c: &BenchCase,
     cfg: &PimcConfig,
+    prefix: Option<&(u32, PimcConfig)>,
     step_limit_ms: Option<f64>,
-) -> EpisodeRow {
+    mut trace: Option<&mut BufWriter<File>>,
+) -> io::Result<EpisodeRow> {
     let t0 = Instant::now();
     let mut judge = match LocalJudge::new(idx, problem, c.seed) {
         Ok(j) => j,
         Err(e) => {
-            return EpisodeRow {
+            return Ok(EpisodeRow {
                 id: c.id.clone(),
                 slot: c.slot,
                 seed: c.seed,
@@ -162,12 +282,12 @@ fn run_one_blind_episode(
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 step_ms: Vec::new(),
                 error: Some(e),
-            };
+            });
         }
     };
     let loadout = judge.loadout.clone();
     let mut tracked = ObsTracker::default();
-    let mut world_rng: u32 = 0x574f_524c;
+    let mut world_rng = crate::policy::PUBLIC_TAPE_START;
     let mut step_ms = Vec::new();
     let mut rollouts = 0u64;
     let mut errors = 0usize;
@@ -178,8 +298,13 @@ fn run_one_blind_episode(
     while !judge.is_finished() && step_ms.len() < 300 {
         let obs = judge.public_obs();
         tracked.observe(&obs);
-        match decide_action(idx, &obs, &loadout, &mut tracked, &mut world_rng, cfg) {
+        let policy = prefix.filter(|(n, _)| obs["exam"]["turn"].as_u64().is_some_and(|t| t <= u64::from(*n)))
+            .map_or(cfg, |(_, nn)| nn);
+        match decide_action(idx, &obs, &loadout, &mut tracked, &mut world_rng, policy) {
             Ok(dec) => {
+                if let Some(writer) = trace.as_deref_mut() {
+                    write_trace_step(writer, &c.id, c.slot, &policy.mode, &obs, &dec)?;
+                }
                 step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
                 rollouts += dec.rollouts;
                 if let Some(lim) = step_limit_ms {
@@ -203,7 +328,7 @@ fn run_one_blind_episode(
         }
     }
 
-    EpisodeRow {
+    Ok(EpisodeRow {
         id: c.id.clone(),
         slot: c.slot,
         seed: c.seed,
@@ -219,7 +344,7 @@ fn run_one_blind_episode(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         step_ms,
         error: last_err,
-    }
+    })
 }
 
 /// Run open-information GNRPA oracle upper bound (known deck order) across `cases`.
@@ -474,6 +599,43 @@ pub fn print_comparison_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trace_identifies_public_choices_without_episode_secrets() {
+        use serde_json::json;
+        let mut obs = json!({
+            "i": 4, "exam": {"turn": 2}, "num": {"score": 30},
+            "hand": [{"id":"a"}, {"id":"b","u":1}], "drinks": ["x"],
+            "legal": [["play",1], ["drink",0], ["end"]],
+            "deck": [{"id":"not-in-trace"}]
+        });
+        let record = |obs: &Value, action: Value, meta: Value| {
+            let dec = Decision { action, meta, elapsed_ms: 2.5, rollouts: 11, early_stop: false };
+            let mut line = Vec::new();
+            write_trace_step(&mut line, "case", 3, "hybrid", obs, &dec).unwrap();
+            assert_eq!(line.last(), Some(&b'\n'));
+            serde_json::from_slice::<Value>(&line).unwrap()
+        };
+        let play = record(&obs, json!(["play",1]), json!({"mode":"forced"}));
+        assert_eq!(play["target"], obs["hand"][1]);
+        assert_eq!(play["optionIndex"], 0);
+        assert_eq!(play["step"], 4);
+        assert_eq!(play["score"], 30);
+        assert_eq!(play["meta"]["mode"], "forced");
+        assert!(play.get("deck").is_none() && play.get("seed").is_none());
+        let drink = record(&obs, json!(["drink",0]), Value::Null);
+        assert_eq!(drink["target"], "x");
+        assert_eq!(drink["optionIndex"], 1);
+        assert!(drink.get("meta").is_none());
+        let end = record(&obs, json!(["end"]), Value::Null);
+        assert!(end.get("target").is_none());
+        obs["select"] = json!({"min":1, "max":2, "cards":[{"id":"c"},{"id":"d"}]});
+        obs["legal"] = json!([["select",[0]], ["select",[1]], ["select",[0,1]]]);
+        let select = record(&obs, json!(["select",[0,1]]), Value::Null);
+        assert_eq!(select["optionIndex"], 2);
+        assert_eq!(select["select"]["cards"], obs["select"]["cards"]);
+        assert_eq!(select["action"], obs["legal"][2]);
+    }
+
 
     #[test]
     fn geo_comparison_math_is_exact() {

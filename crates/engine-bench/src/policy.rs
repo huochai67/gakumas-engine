@@ -2,6 +2,14 @@
 //!
 //! Strictly consumes ONLY `publicObs` (UIObs v1) and public `loadout`.
 //! Has zero access to true deck order, RNG seed, or judge internals.
+pub mod replay_check;
+mod power_history;
+mod public_guard;
+mod revealed_choice;
+pub(crate) mod visible_charges;
+mod visible_grants;
+pub(crate) mod visible_timers;
+
 use crate::problem::{round_to_step_enum, BenchMasterIndex};
 use engine_core::nn::{GkNet, NnVocab};
 use engine_core::{n, s, Cell, Engine, R};
@@ -12,6 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Shared starting point for made-up worlds, independent of problem, slot, and judge.
+pub(crate) const PUBLIC_TAPE_START: u32 = 0x574f_524c;
 
 /// Loaded `GKNet` weights + matching `NnVocab` for zero-overhead inference across episodes.
 pub struct NnBundle {
@@ -39,7 +50,7 @@ impl NnBundle {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PimcConfig {
-    pub mode: String, // "hybrid" | "nn-hybrid" | "nn" | "nn-1step" | "vote" | "eval" | "is"
+    pub mode: String,
     pub budget_ms: u64,
     pub worlds: usize,
     pub threads: usize,
@@ -76,6 +87,12 @@ impl Default for PimcConfig {
     }
 }
 
+impl PimcConfig {
+    pub(crate) fn uses_seed(&self) -> bool {
+        matches!(self.mode.as_str(), "seedlock" | "seedlock-fast")
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ObsTracker {
     pub total_consume_stamina: i32,
@@ -90,18 +107,43 @@ pub struct ObsTracker {
     cur_score: i32,
     turn_start_status_names: HashSet<String>,
     turn_start_review_positive: bool,
-    // Parent state before a Select prompt so root Select can replay & PIMC-search.
-    last_normal_obs: Option<Value>,
-    last_normal_action: Option<Value>,
-    last_normal_snapshot: Option<Box<ObsTracker>>,
     pending_selects: Vec<Vec<usize>>,
     // Shadow Engine tracking deterministic hidden counters (enchant interval counts,
     // per-turn fire limits, pending scheduled timers) strictly from publicObs + own actions.
     shadow_pre_action: Option<Engine>,
     shadow_action_code: Option<i32>,
     shadow_engine: Option<Engine>,
-    // Optional PRNG Seed-Locking tracker (used ONLY when `cfg.mode == "seedlock"`).
+    missing_public_choice: Option<String>,
+    observed_encores: engine_core::ObservedEncores,
+    grant_ages: visible_grants::Grants,
+    power_history: power_history::PowerHistory,
+    commitment: engine_core::search::public_tree::commitment::Pending,
+    priority_attempted: bool,
+    stopping_attempted: bool,
+    priority: Option<engine_core::search::public_tree::branch_policy::Program>,
+    // Used only in explicitly seed-classified competition modes.
     pub seed_tracker: crate::seedlock::SeedTracker,
+    public_guard: public_guard::PublicGuard,
+}
+
+#[derive(Default)]
+pub(crate) struct ScreenRepair {
+    rebound: bool,
+    finite_repeats: usize,
+    power_floor: i32,
+}
+
+impl ScreenRepair {
+    fn annotate(&self, meta: &mut Value) {
+        if self.rebound { meta["pastHoldResolved"] = true.into(); }
+        if self.finite_repeats != 0 { meta["publicFiniteRepeats"] = self.finite_repeats.into(); }
+        if self.power_floor != 0 { meta["publicPowerFloor"] = self.power_floor.into(); }
+    }
+}
+
+fn finite_repeats(b: &Engine) -> usize {
+    b.statuses.iter().filter(|s| s.is_kind("effectPlayCountBuff") && !s.search_id().is_empty()
+        && (1..900).contains(&s.turns()) && s.uses() > s.used()).count()
 }
 
 impl ObsTracker {
@@ -125,6 +167,7 @@ impl ObsTracker {
             .and_then(|x| x.get(0))
             .and_then(Value::as_str)
             == Some("select");
+        if is_select && self.public_guard.public_parent { self.power_history.observe(obs); }
 
         self.cur_score = score;
         if turn != self.cur_turn && !is_select {
@@ -199,10 +242,17 @@ impl ObsTracker {
     /// Record the chosen action for `obs` so subsequent root `Select` steps and the
     /// shadow belief-state tracker can advance deterministic internal counters.
     pub fn record_action(&mut self, obs: &Value, action: &Value) {
+        self.missing_public_choice = None;
         if self.seed_tracker.initialized {
             self.seed_tracker.record_action(obs, action);
         }
         let op = action.get(0).and_then(Value::as_str).unwrap_or("");
+        if self.public_guard.public_parent && op != "select" {
+            if let Some(base) = self.shadow_engine.as_mut() {
+                self.grant_ages.record(&base.master, obs, action);
+                self.power_history.record(base, obs, action);
+            }
+        }
         if op == "select" {
             let picks: Vec<usize> = action
                 .get(1)
@@ -211,26 +261,15 @@ impl ObsTracker {
                 .unwrap_or_default();
             self.pending_selects.push(picks);
             if let (Some(pre), Some(code)) = (&self.shadow_pre_action, self.shadow_action_code) {
-                let mut trial = pre.clone();
-                if trial.step_with_selects(code, self.pending_selects.clone()).is_ok() {
-                    self.shadow_engine = Some(trial);
-                }
+                self.advance_public_shadow(pre.clone(), code, self.pending_selects.clone());
             }
         } else {
-            let mut snap = self.clone();
-            snap.last_normal_obs = None;
-            snap.last_normal_action = None;
-            snap.last_normal_snapshot = None;
-            snap.pending_selects.clear();
-            snap.shadow_pre_action = None;
-            snap.shadow_action_code = None;
-            self.last_normal_snapshot = Some(Box::new(snap));
-            self.last_normal_obs = Some(obs.clone());
-            self.last_normal_action = Some(action.clone());
             self.pending_selects.clear();
 
             // Advance shadow engine by the chosen action if available.
-            if let Some(base) = self.shadow_engine.clone() {
+            self.shadow_pre_action = None;
+            self.shadow_action_code = None;
+            if let Some(base) = self.shadow_engine.take() {
                 let code = match op {
                     "end" => Some(-1i32),
                     "play" => action.get(1).and_then(Value::as_i64).map(|x| x as i32),
@@ -248,13 +287,48 @@ impl ObsTracker {
                 if let Some(c) = code {
                     self.shadow_pre_action = Some(base.clone());
                     self.shadow_action_code = Some(c);
-                    let mut trial = base;
-                    if trial.step_with_selects(c, Vec::new()).is_ok() {
-                        self.shadow_engine = Some(trial);
-                    }
+                    self.advance_public_shadow(base, c, Vec::new());
                 }
             }
         }
+    }
+
+    fn advance_public_shadow(&mut self, mut trial: Engine, code: i32, picks: Vec<Vec<usize>>) {
+        match trial.step_with_selects(code, picks) {
+            Ok(()) => self.shadow_engine = Some(trial),
+            Err(e) => {
+                self.shadow_engine = None;
+                if e.starts_with("SELECT_REQUIRED ") { self.missing_public_choice = Some(e); }
+            }
+        }
+    }
+
+    // Past outcome only. The recovered fork donates counters; its deck order is never retained.
+    fn apply_revealed_choice(&mut self, public: &mut Engine, obs: &Value) -> bool {
+        let Some(error) = self.missing_public_choice.take() else { return false; };
+        let (Some(pre), Some(code)) = (&self.shadow_pre_action, self.shadow_action_code) else { return false; };
+        if let Some(replayed) = revealed_choice::restore(pre, code, &self.pending_selects, &error, obs) {
+            engine_core::search::graft_shadow_counters(public, &replayed);
+            return true;
+        }
+        false
+    }
+
+    fn bind_public_encores(&mut self, base: &mut Engine) -> usize {
+        self.observed_encores.reconcile(base, self.shadow_pre_action.as_ref().zip(self.shadow_action_code))
+    }
+
+    pub(crate) fn reconcile_public_screen(&mut self, idx: &BenchMasterIndex, base: &mut Engine, obs: &Value) -> ScreenRepair {
+        self.public_guard.public_parent = true;
+        self.grant_ages.observe(obs);
+        self.power_history.observe(obs);
+        self.grant_ages.apply(base);
+        let rebound = self.apply_revealed_choice(base, obs);
+        self.bind_public_encores(base);
+        visible_timers::reconcile(base, obs, &idx.visible_timers);
+        let charges = idx.visible_charges.apply(base, obs, self.shadow_engine.as_ref());
+        let power_floor = self.power_history.apply(base, obs);
+        ScreenRepair { rebound, finite_repeats: if charges > 0 { finite_repeats(base) } else { 0 }, power_floor }
     }
 
     /// Re-anchor the shadow engine to the latest hydrated `publicObs` board.
@@ -263,16 +337,14 @@ impl ObsTracker {
     }
 }
 
-fn hydrate_with_shadow(
+pub(crate) fn hydrate_with_shadow(
     idx: &BenchMasterIndex,
     obs: &Value,
     loadout: &Value,
     tracked: &ObsTracker,
 ) -> R<(Engine, Vec<i32>, HashMap<i32, Value>)> {
     let (board_val, legal_int, int_to_obs) = build_board_spec(idx, obs, loadout, tracked);
-    let req_bytes = serde_json::to_vec(&board_val).map_err(|e| format!("encode board: {e}"))?;
-    let board_cell: Cell =
-        serde_json::from_slice(&req_bytes).map_err(|e| format!("decode board: {e}"))?;
+    let board_cell: Cell = serde_json::from_value(board_val).map_err(|e| format!("decode board: {e}"))?;
     let mut engine = engine_core::search::hydrate_obs_engine(Arc::clone(&idx.master), board_cell)?;
     if let Some(ref shadow) = tracked.shadow_engine {
         engine_core::search::graft_shadow_counters(&mut engine, shadow);
@@ -904,37 +976,26 @@ fn decide_select_heuristic(idx: &BenchMasterIndex, obs: &Value, legal: &[Value])
     best
 }
 
+fn next_world_seed(rng: &mut u32) -> u32 {
+    if *rng == 0 { *rng = 0x574f_524c; }
+    Engine::next_rand_u32(rng, 1);
+    *rng
+}
+
+fn world_seeds(rng: &mut u32, count: usize) -> Vec<u32> {
+    (0..count).map(|_| next_world_seed(rng)).collect()
+}
+
 fn decide_select_pimc(
     idx: &BenchMasterIndex,
     obs: &Value,
-    loadout: &Value,
     tracked: &ObsTracker,
     legal: &[Value],
     world_rng: &mut u32,
     cfg: &PimcConfig,
     t0: Instant,
 ) -> Decision {
-    // Prefer already-hydrated shadow_pre_action; fall back to hydrating last_normal_obs.
-    let parent_pair: Option<(Engine, i32)> =
-        if let (Some(pre), Some(code)) = (&tracked.shadow_pre_action, tracked.shadow_action_code) {
-            Some((pre.clone(), code))
-        } else if let (Some(parent_obs), Some(parent_act)) =
-            (&tracked.last_normal_obs, &tracked.last_normal_action)
-        {
-            let parent_tracker = tracked.last_normal_snapshot.as_deref().unwrap_or(tracked);
-            hydrate_with_shadow(idx, parent_obs, loadout, parent_tracker)
-                .ok()
-                .and_then(|(eng, _leg, int_to_obs)| {
-                    int_to_obs
-                        .iter()
-                        .find_map(|(&code, act)| (act == parent_act).then_some(code))
-                        .map(|code| (eng, code))
-                })
-        } else {
-            None
-        };
-
-    if let Some((parent_engine, action_code)) = parent_pair {
+    if let (Some(parent_engine), Some(action_code)) = (&tracked.shadow_pre_action, tracked.shadow_action_code) {
         // Cap evaluated select options to 12 to keep rollouts deep per option.
         let mut ordered: Vec<(usize, f64)> = legal
             .iter()
@@ -1013,22 +1074,15 @@ fn decide_select_pimc(
             let w_count = if deck_len <= 1 && grave_len == 0 {
                 1
             } else {
-                cfg.worlds.clamp(1, 16)
+                if cfg.worlds == 0 { cfg.threads.clamp(1, 8) } else { cfg.worlds.clamp(1, 16) }
             };
-            let mut world_seeds = Vec::with_capacity(w_count);
-            for _ in 0..w_count {
-                let mut s = *world_rng;
-                if s == 0 {
-                    s = 0x574f_524c;
-                }
-                let _ = Engine::next_rand_u32(&mut s, 1);
-                *world_rng = s;
-                world_seeds.push(s);
-            }
+            let world_seeds = world_seeds(world_rng, w_count);
             let (best_ci, rollouts, _steps, geos) = engine_core::search::eval_boards_across_worlds(
                 &cand_boards,
                 &world_seeds,
-                cfg.budget_ms,
+                if cfg.mode == "public-tree" || tracked.public_guard.public_parent {
+                    cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).clamp(1, 140)
+                } else if cfg.mode == "seedlock-fast" { (cfg.budget_ms / 2).max(1) } else { cfg.budget_ms },
                 cfg.threads,
                 cfg.level,
                 cfg.inner_iter,
@@ -1068,15 +1122,25 @@ pub fn decide_action(
     cfg: &PimcConfig,
 ) -> R<Decision> {
     let t0 = Instant::now();
-    let legal = obs
-        .get("legal")
-        .and_then(Value::as_array)
-        .ok_or("obs missing legal actions")?;
+    let Some(legal) = obs.get("legal").and_then(Value::as_array) else {
+        return Err("obs missing legal actions".into());
+    };
     if legal.is_empty() {
+        tracked.commitment.clear();
         return Err("empty obs.legal".into());
     }
     let is_select = legal[0].get(0).and_then(Value::as_str) == Some("select");
+    if cfg.mode != "public-tree" || is_select || legal.len() == 1 { tracked.commitment.clear(); }
+    let fast = cfg.mode == "seedlock-fast";
     if is_select {
+        if cfg.uses_seed() && !tracked.public_guard.public_parent && tracked.seed_tracker.is_locked() {
+            if let Some(action) = tracked.seed_tracker.planned_select(legal) {
+                return Ok(Decision {
+                    action, meta: serde_json::json!({ "mode": "seedlock-select" }),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, rollouts: 0, early_stop: true,
+                });
+            }
+        }
         if legal.len() == 1 {
             return Ok(Decision {
                 action: legal[0].clone(),
@@ -1086,48 +1150,51 @@ pub fn decide_action(
                 early_stop: true,
             });
         }
-        // In `seedlock` mode, if seed is locked and our cached open-info plan queued exact select picks, use them!
-        if cfg.mode == "seedlock" && tracked.seed_tracker.is_locked() {
-            if let Some(picks) = tracked.seed_tracker.active_selects.pop_front() {
-                let want = serde_json::json!(["select", picks]);
-                if let Some(found) = legal.iter().find(|a| **a == want) {
-                    return Ok(Decision {
-                        action: found.clone(),
-                        meta: serde_json::json!({ "mode": "seedlock-select" }),
-                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        rollouts: 0,
-                        early_stop: true,
-                    });
-                }
-            }
-        }
         return Ok(decide_select_pimc(
-            idx, obs, loadout, tracked, legal, world_rng, cfg, t0,
+            idx, obs, tracked, legal, world_rng, cfg, t0,
         ));
     }
 
-    let (base, legal_int, int_to_obs) = hydrate_with_shadow(idx, obs, loadout, tracked)?;
-    tracked.sync_shadow(&base);
-
-    // Two-phase `seedlock` mode:
-    //   1. Before seed locks (`candidates > 1`): seamlessly use `nn-hybrid` (or `hybrid`) as pre-lock policy.
-    //   2. Once seed uniquely locks (`candidates == 1`): switch OFF NN and run pure 16-thread Open-Info GNRPA
-    //      with a monotonic anytime optimal plan cache + self-healing re-anchoring onto `base`!
-    if cfg.mode == "seedlock" {
-        tracked.seed_tracker.sync_obs(idx, obs, loadout, &base);
+    let (mut base, legal_int, int_to_obs) = hydrate_with_shadow(idx, obs, loadout, tracked)?;
+    let retired_before = tracked.public_guard.retired();
+    if fast && !retired_before && tracked.seed_tracker.locked_engine.as_ref()
+        .is_some_and(|board| !public_guard::agrees_with_screen(board, obs)) {
+        tracked.public_guard.retire("public-contradiction");
     }
-    // Deduct any Turn-1 seed-scan time already spent in `sync_obs` so high-budget runs
-    // (e.g. 2500-3000ms under 5s step limit) NEVER risk a Turn-1 step timeout!
-    let step_budget_ms = if cfg.mode == "seedlock" {
+
+    // Both seed modes use the public tracker; fast shares each decision between
+    // synchronization and play rather than charging a separate opening budget.
+    if cfg.uses_seed() && (!fast || !tracked.public_guard.retired()) {
+        let scan_slice = fast.then(|| cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64) * 2 / 3);
+        tracked.seed_tracker.sync_obs(idx, obs, loadout, &base, scan_slice);
+        if fast && obs["status"].is_array() {
+            tracked.seed_tracker.sync_public_gauges(&base);
+        }
+    }
+    let public_cause = if cfg.mode == "public-tree" {
+        Some("screen")
+    } else if fast {
+        tracked.public_guard.route_veto(base.turn, tracked.seed_tracker.is_locked(),
+            tracked.seed_tracker.reanchor_count != 0, tracked.seed_tracker.failed)
+    } else { None };
+    if !retired_before && tracked.public_guard.retired() {
+        // Stop updating the rejected prediction, its cache and any pending Select hints.
+        tracked.seed_tracker = Default::default();
+    }
+    tracked.public_guard.public_parent = public_cause.is_some();
+    let repair = if public_cause.is_some() { tracked.reconcile_public_screen(idx, &mut base, obs) } else { ScreenRepair::default() };
+    tracked.sync_shadow(&base);
+    // Elapsed includes UI hydration, not just the resumable opening scan.
+    let step_budget_ms = if cfg.uses_seed() {
         cfg.budget_ms
             .saturating_sub(t0.elapsed().as_millis() as u64)
-            .max(150)
+            .max(if fast { 1 } else { 150 })
     } else {
         cfg.budget_ms
     };
 
     if legal.len() == 1 {
-        if cfg.mode == "seedlock" && tracked.seed_tracker.is_locked() {
+        if cfg.uses_seed() && public_cause.is_none() && tracked.seed_tracker.is_locked() {
             tracked.seed_tracker.advance_forced_plan(obs, &legal[0]);
         }
         return Ok(Decision {
@@ -1139,30 +1206,117 @@ pub fn decide_action(
         });
     }
 
-    if cfg.mode == "seedlock" && tracked.seed_tracker.is_locked() {
-        if tracked.seed_tracker.needs_post_reshuffle_averaging() {
-            // 1st-cycle deck order is 100% locked & exact, while post-reshuffle RNG may have drifted
-            // on live online servers: build `deck_locked_base` directly from `base` (100% synced drinks
-            // & legal_int!) with exact locked `pools.deck`, and average over `w_count` post-reshuffle
-            // worlds (with GKNet-v2 guidance when available — strictly dominates blind `nn-hybrid`!).
-            if let Some(deck_locked_base) = tracked.seed_tracker.build_deck_locked_board(&base) {
-                let w_count = if cfg.worlds == 0 { 32 } else { cfg.worlds.max(1) };
-                let mut w_seeds = Vec::with_capacity(w_count);
-                for _ in 0..w_count {
-                    let mut s = *world_rng;
-                    if s == 0 { s = 0x574f_524c; }
-                    let _ = Engine::next_rand_u32(&mut s, 1);
-                    *world_rng = s;
-                    w_seeds.push(s);
+    let mut nn_guidance = cfg.nn.as_ref().map(|b| engine_core::search::NnGuidance {
+        net: &b.net, vocab: &b.vocab, val_weight: cfg.nn_val_weight, pol_weight: cfg.nn_pol_weight,
+        advisor: None, priority: None, prior: None,
+    });
+    if let Some(cause) = public_cause {
+        let mut fit_info = None;
+        if cfg.mode == "public-tree" {
+            if let Some(g) = nn_guidance.as_mut().filter(|g| g.priority.is_none()) {
+                if tracked.priority.as_ref().is_some_and(|p| p.calendar_expired(g.vocab,&base)) {
+                    tracked.priority = None;
                 }
-                if !legal_int.is_empty() {
-                    let nn_g = cfg.nn.as_ref().map(|b| engine_core::search::NnGuidance {
-                        net: &b.net,
-                        vocab: &b.vocab,
-                        val_weight: cfg.nn_val_weight,
-                        pol_weight: cfg.nn_pol_weight,
+                if g.prior.is_none() && g.advisor.is_none() && !tracked.priority_attempted
+                    && base.turn <= 3 && base.limit_turn - base.turn >= 4 && cfg.budget_ms >= 320 && cfg.threads >= 4
+                    && legal_int.iter().filter(|&&a| a < -1).take(2).count() == 2 {
+                    tracked.priority_attempted = true;
+                    let begin = Instant::now();
+                    let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64);
+                    let fit = engine_core::search::public_tree::calendar_search::fit(&base,&legal_int,g,
+                        *world_rng ^ 0x326e_819b, (remaining / 2).min(340), cfg.threads);
+                    let accepted = fit.policy.is_some();
+                    tracked.priority = fit.policy;
+                    fit_info = Some((fit.rollouts, "agendaFit", serde_json::json!({"accepted":accepted,
+                        "candidates":fit.candidates,"trainRows":fit.train_rows,"trainPairs":fit.train_pairs,"trainChanges":fit.train_changes,
+                        "testWorlds":fit.test_worlds,"responsiveWorlds":fit.responsive,"validationChanges":fit.changes,
+                        "relativeGain":fit.relative_gain,"relativeSE":fit.relative_se,"proposal":fit.proposal,
+                        "rollouts":fit.rollouts,"steps":fit.steps,"ms":begin.elapsed().as_secs_f64()*1000.0})));
+                }
+                let target = if tracked.stopping_attempted { None } else {
+                    engine_core::search::public_tree::episode::last_drink(g.vocab, &base, &legal_int)
+                };
+                if (!tracked.priority_attempted || target.is_some()) && g.prior.is_some() && g.advisor.is_none() && legal_int.len() >= 2
+                    && cfg.budget_ms >= 320 && cfg.threads >= 4 && base.limit_turn - base.turn >= 3 {
+                    tracked.priority_attempted = true;
+                    tracked.stopping_attempted |= target.is_some();
+                    let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64);
+                    let begin = Instant::now();
+                    // Do not consume an extra draw from the ordinary root-racing tape.
+                    let previous = engine_core::search::NnGuidance { priority: tracked.priority.as_ref(), ..*g };
+                    let salt = if target.is_some() { 0x3195_76e1 } else { 0x6e19_8f2b };
+                    let fit = engine_core::search::public_tree::episode::fit(&base, &legal_int, &previous, target,
+                        *world_rng ^ salt, (remaining / 2).min(440), cfg.threads);
+                    let accepted = fit.policy.is_some();
+                    if let Some(p) = fit.policy { tracked.priority = Some(p); }
+                    fit_info = Some((fit.rollouts, "episodeFit", serde_json::json!({"accepted":accepted,"targetDrink":target,
+                        "trainingPaths":fit.paths,"exerciseOpportunities":fit.opportunities,"pricedExercises":fit.priced_exercises,
+                        "trainingStates":fit.states,"trainingPairs":fit.pairs,"trainingRollouts":fit.training_rollouts,
+                        "testWorlds":fit.test_worlds,"validationChanges":fit.changes,"rollouts":fit.rollouts,"steps":fit.steps,
+                        "relativeGain":fit.relative_gain,"relativeSE":fit.relative_se,"ms":begin.elapsed().as_secs_f64()*1000.0})));
+                }
+                g.priority = tracked.priority.as_ref();
+            }
+        }
+        // No candidate model enters this search, even during the discovery-turn guard.
+        // Budget follows the irreversible choices on this screen, not the time spent on a lost line.
+        let cap = if legal_int.len() >= 4 && legal_int.iter().any(|&a| a < -1) {
+            if base.turn <= 3 { 210 } else { 175 }
+        } else if base.limit_turn - base.turn <= 2 { 145 }
+        else if legal_int.len() <= 2 { 85 } else { 130 };
+        let cap = if nn_guidance.is_some() && base.limit_turn - base.turn > 2 && legal_int.len() >= 3
+            && legal_int.iter().any(|&a| a >= 0) { cap + 40 } else { cap };
+        let cap = if cfg.mode == "public-tree" && nn_guidance.is_some() && cfg.threads >= 4
+            && base.limit_turn - base.turn > 2 && legal_int.len() >= 3 && legal_int.iter().any(|&a| a >= 0)
+            { cap + if nn_guidance.as_ref().is_some_and(|g| g.prior.is_some()) { 70 } else { 95 } } else { cap };
+        let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).clamp(1, cap);
+        let res = engine_core::search::public_tree::choose(&base, &legal_int, next_world_seed(world_rng),
+            remaining, cfg.threads, cfg.worlds, nn_guidance.as_ref(),
+            (cfg.mode == "public-tree").then_some(&mut tracked.commitment))?;
+        let code = n(&res["action"]);
+        let action = int_to_obs.get(&code).ok_or_else(|| format!("public search returned unavailable action {code}"))?.clone();
+        let mut rollouts = res["rollouts"].as_u64().unwrap_or(0);
+        let early_stop = res["earlyStop"].as_bool().unwrap_or(false);
+        let mut meta = serde_json::to_value(res).map_err(|e| e.to_string())?;
+        meta["publicCause"] = Value::from(cause);
+        if let Some((n, key, fit)) = fit_info {
+            rollouts += u64::from(n);
+            meta["rollouts"] = rollouts.into();
+            meta[key] = fit;
+        }
+        repair.annotate(&mut meta);
+        return Ok(Decision { action, meta, rollouts, early_stop, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0 });
+    }
+    if fast && !tracked.seed_tracker.is_locked() && step_budget_ms >= 20 {
+        let count = if cfg.worlds == 0 { cfg.threads.clamp(2, 16) } else { cfg.worlds.clamp(1, 32) };
+        let until = Instant::now() + std::time::Duration::from_millis((step_budget_ms / 4).min(12));
+        let proposals = tracked.seed_tracker.public_worlds(obs, &base, count, *world_rng, until);
+        if proposals.len() >= 2 {
+            let codes = crate::seedlock::public_root_codes(&proposals[0], obs, legal);
+            if !codes.is_empty() {
+                let seeds = world_seeds(world_rng, proposals.len());
+                let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).clamp(1, 240);
+                let r = engine_core::search::choose_on_world_bank(&proposals, &seeds, &codes, remaining, cfg.threads,
+                    cfg.level, cfg.inner_iter, nn_guidance.as_ref(), "belief")?;
+                if let Some(action) = crate::seedlock::locked_code_to_obs_action(&proposals[0], n(&r["action"]), obs, legal) {
+                    return Ok(Decision {
+                        action, rollouts: r["rollouts"].as_u64().unwrap_or(0), early_stop: false,
+                        meta: serde_json::to_value(r).map_err(|e| e.to_string())?,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     });
-                    let ld_mode = if nn_g.is_some() { "locked-deck-nn" } else { "locked-deck" };
+                }
+            }
+        }
+    }
+
+    if cfg.uses_seed() && tracked.seed_tracker.is_locked() {
+        if tracked.seed_tracker.needs_post_reshuffle_averaging() {
+            // After re-anchoring, keep the inferred current-cycle order but sample future RNG.
+            if let Some(deck_locked_base) = tracked.seed_tracker.build_deck_locked_board(&base) {
+                let w_count = if cfg.worlds > 0 { cfg.worlds } else if fast { cfg.threads.clamp(2, 16) } else { 32 };
+                let w_seeds = world_seeds(world_rng, w_count);
+                if !legal_int.is_empty() {
+                    let ld_mode = if fast { "paired-deck" } else if nn_guidance.is_some() { "locked-deck-nn" } else { "locked-deck" };
                     let search_t0 = Instant::now();
                     if let Ok(res_cell) = engine_core::search::pimc_search_on_board_nn(
                         &deck_locked_base,
@@ -1174,7 +1328,7 @@ pub fn decide_action(
                         cfg.level,
                         cfg.inner_iter,
                         search_t0,
-                        nn_g.as_ref(),
+                        nn_guidance.as_ref(),
                     ) {
                         let chosen_code = n(&res_cell["action"]);
                         let action = int_to_obs
@@ -1199,30 +1353,26 @@ pub fn decide_action(
                 }
             }
         }
-        let mut s = *world_rng;
-        if s == 0 { s = 0x574f_524c; }
-        let _ = Engine::next_rand_u32(&mut s, 1);
-        *world_rng = s;
-        if let Some((action, rollouts, best_plan_score)) = tracked.seed_tracker.decide_locked_action(
+        let s = next_world_seed(world_rng);
+        if let Some((action, rollouts, best_plan_score, reused)) = tracked.seed_tracker.decide_locked_action(
             obs,
             legal,
             step_budget_ms,
-            cfg.threads,
-            cfg.level,
-            cfg.inner_iter,
+            cfg,
             s,
+            nn_guidance.as_ref(),
         ) {
             return Ok(Decision {
                 action,
                 meta: serde_json::json!({
-                    "mode": "seedlock-open",
+                    "mode": if !fast { "seedlock-open" } else if reused { "route-cache" } else { "route-search" },
                     "lockTurn": tracked.seed_tracker.lock_turn,
                     "planScore": best_plan_score,
                     "rollouts": rollouts,
                 }),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 rollouts,
-                early_stop: false,
+                early_stop: reused,
             });
         }
     }
@@ -1232,6 +1382,8 @@ pub fn decide_action(
     let deterministic = deck_len <= 1 && grave_len == 0;
     let w_count = if deterministic {
         1
+    } else if fast && cfg.worlds == 0 {
+        cfg.threads.clamp(2, 16)
     } else if cfg.worlds == 0 {
         // Dynamic world scaling with thinking budget (kills fixed-16w saturation at >=500ms).
         if cfg.budget_ms <= 250 {
@@ -1246,14 +1398,7 @@ pub fn decide_action(
     } else {
         cfg.worlds.max(1)
     };
-    let mut world_seeds = Vec::with_capacity(w_count);
-    for _ in 0..w_count {
-        let mut s = *world_rng;
-        if s == 0 { s = 0x574f_524c; }
-        let _ = Engine::next_rand_u32(&mut s, 1);
-        *world_rng = s;
-        world_seeds.push(s);
-    }
+    let world_seeds = world_seeds(world_rng, w_count);
 
     if legal_int.is_empty() {
         return Ok(Decision {
@@ -1265,22 +1410,17 @@ pub fn decide_action(
         });
     }
 
-    let nn_guidance = cfg.nn.as_ref().map(|b| engine_core::search::NnGuidance {
-        net: &b.net,
-        vocab: &b.vocab,
-        val_weight: cfg.nn_val_weight,
-        pol_weight: cfg.nn_pol_weight,
-    });
     let search_t0 = Instant::now();
-    let eff_mode = if cfg.mode == "seedlock" {
+    let eff_mode = if fast && step_budget_ms < 80 && cfg.nn.is_some() {
+        "nn"
+    } else if cfg.uses_seed() {
         if cfg.nn.is_some() { "nn-hybrid" } else { "hybrid" }
     } else {
         cfg.mode.as_str()
     };
-    let rem_budget_ms = if cfg.mode == "seedlock" {
-        cfg.budget_ms
-            .saturating_sub(t0.elapsed().as_millis() as u64)
-            .max(50)
+    let rem_budget_ms = if cfg.uses_seed() {
+        let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64);
+        if fast { remaining.clamp(1, 180) } else { remaining.max(50) }
     } else {
         step_budget_ms
     };

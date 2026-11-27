@@ -2,6 +2,9 @@
 //! Supports live Select sampling inside rollouts (strictly recorded for independent replay)
 //! and cap-aware secondary ranking (save drinks -> keep stamina -> fewer turns).
 use crate::model::next_rand;
+pub mod public_tree;
+pub mod route;
+
 use crate::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -189,9 +192,9 @@ struct SeqStep {
 }
 
 #[derive(Clone)]
-struct RecordedCommand {
-    action: i32,
-    selects: Vec<Vec<usize>>,
+pub struct RecordedCommand {
+    pub action: i32,
+    pub selects: Vec<Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -273,7 +276,7 @@ pub(crate) fn sample_select_live(
     LIVE_SELECT.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(ctx) = borrow.as_mut() else {
-            return (0..min_u).collect();
+            return route::select(k, min_u, max_u);
         };
 
         if max_u == 0 {
@@ -1054,89 +1057,55 @@ fn eval_actions_across_worlds(
     if worlds.is_empty() || actions.is_empty() {
         return (vec![Vec::new(); actions.len()], 0, 0);
     }
-    // World-major partitioning guarantees strict paired Common Random Numbers:
-    // every completed world evaluates ALL candidate actions on that exact world.
-    let world_indices: Vec<usize> = (0..worlds.len()).collect();
-    let t_count = threads.max(1).min(worlds.len());
-    let chunk_size = worlds.len().div_ceil(t_count);
-    let started = Instant::now();
-    let overall_deadline = started + Duration::from_millis(budget_ms.max(10));
-
-    let per_thread: Vec<(Vec<Vec<i32>>, u64, u64)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(t_count);
-        for chunk in world_indices.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut completed_worlds: Vec<Vec<i32>> = Vec::with_capacity(chunk.len());
-                let mut rollouts = 0u64;
-                let mut steps = 0u64;
-                let n_chunk = chunk.len() as u64;
-                let n_act = actions.len() as u64;
-                for (ci, &wi) in chunk.iter().enumerate() {
-                    let now = Instant::now();
-                    if now >= overall_deadline {
-                        break;
-                    }
-                    let remain_ms = overall_deadline.saturating_duration_since(now).as_millis() as u64;
-                    let left_worlds = (n_chunk - ci as u64).max(1);
-                    let world_budget_ms = (remain_ms / left_worlds).max(n_act * 5);
-                    let act_slice_ms = (world_budget_ms / n_act).max(5);
-
-                    let mut row = Vec::with_capacity(actions.len());
-                    let mut all_ok = true;
-                    for (ai, &act) in actions.iter().enumerate() {
-                        let a_now = Instant::now();
-                        if a_now >= overall_deadline {
-                            all_ok = false;
-                            break;
-                        }
-                        let task_deadline =
-                            (a_now + Duration::from_millis(act_slice_ms)).min(overall_deadline);
-                        let seed = world_seeds[wi]
-                            .wrapping_mul(2654435761)
-                            ^ ((ai as u32 + 1).wrapping_mul(0x9e37_79b9));
-                        let forced = [act];
-                        let (best, st) = search_world_gnrpa_warm(
-                            &worlds[wi],
-                            seed,
-                            task_deadline,
-                            level,
-                            inner_iter,
-                            Some(&forced),
-                            warm_policy,
-                        );
-                        rollouts += st.rollouts;
-                        steps += st.steps;
-                        if best.rank.score > i32::MIN {
-                            row.push(best.rank.score);
-                        } else {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    if all_ok && row.len() == actions.len() {
-                        completed_worlds.push(row);
-                    }
-                }
-                (completed_worlds, rollouts, steps)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-
-    let mut scores = vec![Vec::with_capacity(worlds.len()); actions.len()];
-    let mut total_rollouts = 0u64;
-    let mut total_steps = 0u64;
-    for (rows, r, s) in per_thread {
-        total_rollouts += r;
-        total_steps += s;
-        for row in rows {
-            for (ai, sc) in row.into_iter().enumerate() {
-                scores[ai].push(sc);
+    // Shard the (world, root action) matrix, not just its rows: a belief with two
+    // remaining worlds can still use more than two cores. Only complete rows count.
+    let jobs = worlds.len() * actions.len();
+    let workers = threads.clamp(1, 32).min(jobs);
+    let budget = Duration::from_millis(budget_ms.max(1));
+    let deadline = Instant::now() + budget;
+    let slice = budget / jobs.div_ceil(workers) as u32;
+    let run = |lane: usize| {
+        let mut cells = Vec::with_capacity(jobs.div_ceil(workers));
+        let (mut rollouts, mut steps) = (0, 0);
+        for j in (lane..jobs).step_by(workers) {
+            let now = Instant::now();
+            if now >= deadline { break; }
+            let (wi, ai) = (j / actions.len(), j % actions.len());
+            let forced = [actions[ai]];
+            let world = &worlds[wi];
+            // When no Select is encountered, this forced transition is common to every
+            // rollout in the cell. An interactive root must still sample its Selects.
+            let mut child = world.clone();
+            let applies = child.step_with_selects(forced[0], Vec::new()).is_ok();
+            if applies && child.is_finished() {
+                cells.push((j, child.score_of()));
+                steps += 1;
+                continue;
             }
+            let seed = world_seeds[wi].wrapping_mul(2654435761) ^ ((ai as u32 + 1).wrapping_mul(0x9e37_79b9));
+            let (line, st) = search_world_gnrpa_warm(
+                if applies { &child } else { world }, seed, (now + slice).min(deadline),
+                level, inner_iter, if applies { None } else { Some(&forced) }, warm_policy,
+            );
+            rollouts += st.rollouts;
+            steps += st.steps + u64::from(applies);
+            cells.push((j, line.rank.score));
         }
+        (cells, rollouts, steps)
+    };
+    let mut matrix = vec![i32::MIN; jobs];
+    let (mut total_rollouts, mut total_steps) = (0, 0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers).map(|i| scope.spawn(move || run(i))).collect();
+        for (cells, r, s) in std::iter::once(run(0)).chain(handles.into_iter().map(|h| h.join().unwrap())) {
+            total_rollouts += r;
+            total_steps += s;
+            for (j, val) in cells { matrix[j] = val; }
+        }
+    });
+    let mut scores: Vec<_> = (0..actions.len()).map(|_| Vec::with_capacity(worlds.len())).collect();
+    for row in matrix.chunks_exact(actions.len()).filter(|r| !r.contains(&i32::MIN)) {
+        for (column, &value) in scores.iter_mut().zip(row) { column.push(value); }
     }
     (scores, total_rollouts, total_steps)
 }
@@ -1242,6 +1211,54 @@ pub struct NnGuidance<'a> {
     pub vocab: &'a crate::nn::NnVocab,
     pub val_weight: f32,
     pub pol_weight: f32,
+    /// Optional action-consequence residual. Only the observation-only planner applies it.
+    pub advisor: Option<&'a crate::nn::ActionAdvisor>,
+    /// An independently qualified public policy (episode-local or globally fitted), never a route.
+    pub priority: Option<&'a public_tree::branch_policy::Program>,
+    /// Empirical root-margin calibration bound to this exact checkpoint and blend.
+    pub prior: Option<crate::nn::ReturnPrior>,
+}
+
+/// Compare the same public roots on a supplied belief bank. The search seeds randomize
+/// exploration, not the decks. No private world is singled out as the actual episode.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_on_world_bank(
+    worlds: &[Engine], seeds: &[u32], actions: &[i32], budget_ms: u64, threads: usize,
+    level: u8, inner: usize, nn: Option<&NnGuidance<'_>>, mode: &str,
+) -> R<Cell> {
+    if worlds.is_empty() || worlds.len() != seeds.len() || actions.is_empty() {
+        return Err("empty or unpaired world bank".into());
+    }
+    let start = Instant::now();
+    let prior = nn.map(|g| {
+        let st = g.vocab.extract_state(&mut worlds[0].clone(), Some(actions));
+        let (logits, adv, _) = g.net.forward_v2(&st);
+        let logp = crate::nn::GkNet::log_softmax(&logits);
+        logp.into_iter().enumerate().map(|(i, p)| {
+            g.pol_weight * p + if g.net.has_adv_head { g.val_weight * adv[i] } else { 0.0 }
+        }).collect::<Vec<_>>()
+    });
+    let (scores, rollouts, steps) = eval_actions_across_worlds(
+        worlds, seeds, actions, budget_ms, threads, level, inner, None,
+    );
+    let mut best = actions[0];
+    let mut best_metric = f64::NEG_INFINITY;
+    let mut expected = Vec::with_capacity(actions.len());
+    for (i, (&a, samples)) in actions.iter().zip(&scores).enumerate() {
+        let mean_log = samples.iter().map(|&x| f64::from(x.max(1)).ln()).sum::<f64>() / samples.len().max(1) as f64;
+        // Templates pay arithmetic score. On observation-matched boards use expected points,
+        // not the most optimistic world's winner. The NN is a weak prior in this case.
+        let (value, prior_scale) = if mode == "belief" {
+            let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len().max(1) as f64;
+            (mean.max(1.0).ln(), 0.35)
+        } else { (mean_log, 1.0) };
+        let metric = value + prior_scale * prior.as_ref().map_or(0.0, |p| f64::from(p[i]));
+        if metric > best_metric { best_metric = metric; best = a; }
+        expected.push(data!({"action": a, "geo": if samples.is_empty() { 0 } else { mean_log.exp().round() as i64 }, "n": samples.len() as i32}));
+    }
+    Ok(data!({"action": best, "mode": mode, "worlds": worlds.len() as i32, "rollouts": rollouts as i64,
+        "steps": steps as i64, "earlyStop": false, "elapsedMs": start.elapsed().as_secs_f64() * 1000.0,
+        "expected": Cell::array(expected)}))
 }
 
 /// Evaluate 1-step post-action expected value `E_w[V_nn(s_after_a)]` across up to `n_worlds` worlds.
@@ -1327,11 +1344,7 @@ pub fn pimc_search_on_board_nn(
         }));
     }
 
-    let world_seeds: Vec<u32> = if world_seeds.is_empty() {
-        vec![0x574f_524c]
-    } else {
-        world_seeds.to_vec()
-    };
+    let world_seeds = if world_seeds.is_empty() { &[0x574f_524c] } else { world_seeds };
     let budget_ms = budget_ms.max(20);
     let threads = threads.clamp(1, 32);
     let mode = if mode.is_empty() { "hybrid" } else { mode };
@@ -1342,8 +1355,28 @@ pub fn pimc_search_on_board_nn(
     if mode == "nn" {
         let g = nn.ok_or("mode `nn` requires --nn-model")?;
         let mut root_clone = base.clone();
+        if g.net.has_actor_switch() {
+            let mut work = crate::nn::PolicyWorkspace::default();
+            g.net.action_scores(g.vocab, &mut root_clone, legal_actions, g.val_weight, g.pol_weight, &mut work);
+            if let Some(code) = work.switch_choice() {
+                return Ok(data!({"action":code,"mode":"nn-switch","switchConflict":work.switch_conflict(),
+                    "switchUsed":work.switch_used(),"worlds":0,"rollouts":0,"steps":0,"earlyStop":true,
+                    "elapsedMs":t0.elapsed().as_secs_f64()*1000.0}));
+            }
+            root_clone.rng = base.rng;
+        }
+        if g.net.has_cascade() {
+            let mut work = crate::nn::PolicyWorkspace::default();
+            let scores = g.net.action_scores(g.vocab,&mut root_clone,legal_actions,g.val_weight,g.pol_weight,&mut work);
+            let mut best = 0;
+            for i in 1..scores.len() { if scores[i] > scores[best] { best = i; } }
+            // A direct screen-policy trial must actually use the gate, not the
+            // full-teacher root prior used by public-tree's outer race.
+            return Ok(data!({"action":legal_actions[best],"mode":"nn-cascade","teacherUsed":work.used_teacher(),
+                "earlyStop":true,"worlds":0,"rollouts":0,"steps":0,"elapsedMs":t0.elapsed().as_secs_f64()*1000.0}));
+        }
         let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
-        let (logits, advs, root_v) = g.net.forward_v2(&st);
+        let (mut logits, advs, root_v) = g.net.forward_v2(&st);
         let logp = crate::nn::GkNet::log_softmax(&logits);
         let mut best_i = 0usize;
         let mut best_sc = f32::NEG_INFINITY;
@@ -1357,6 +1390,18 @@ pub fn pimc_search_on_board_nn(
                 best_sc = sc;
                 best_i = i;
             }
+            if g.priority.is_some() { logits[i] = sc; }
+        }
+        if let Some(p) = g.priority {
+            // Same raw bids, tie order and value head as the direct policy above.
+            // The teacher comparison is on this actual screen, before the change.
+            let eligible = p.adjust_window(base, legal_actions, &mut logits);
+            let mut adjusted = 0;
+            for i in 1..logits.len() { if logits[i] > logits[adjusted] { adjusted = i; } }
+            return Ok(data!({"action":legal_actions[adjusted],"mode":"nn-card-window",
+                "cardWindowRootArms":eligible,"cardWindowChanged":adjusted != best_i,
+                "earlyStop":true,"worlds":0,"rollouts":0,"steps":0,"rootVal":root_v as f64,
+                "elapsedMs":t0.elapsed().as_secs_f64()*1000.0}));
         }
         return Ok(data!({
             "action": legal_actions[best_i],
@@ -1405,7 +1450,8 @@ pub fn pimc_search_on_board_nn(
     }
 
     // Precompute root GKNet log-probabilities & counterfactual advantages for `nn-hybrid` / `locked-deck-nn` (~0.06ms)
-    let use_nn_hybrid = (mode == "nn-hybrid" || mode == "locked-deck-nn") && nn.is_some();
+    let paired = matches!(mode, "paired" | "paired-deck");
+    let use_nn_hybrid = matches!(mode, "nn-hybrid" | "locked-deck-nn") && nn.is_some();
     let (nn_root_logp, nn_root_adv, nn_top_actions): (HashMap<i32, f32>, HashMap<i32, f32>, Vec<i32>) =
         if use_nn_hybrid {
             let g = nn.unwrap();
@@ -1442,19 +1488,17 @@ pub fn pimc_search_on_board_nn(
             (HashMap::new(), HashMap::new(), Vec::new())
         };
 
-    let preserve_deck = mode == "locked-deck" || mode == "locked-deck-nn";
-    let worlds: Vec<Engine> = world_seeds
-        .iter()
-        .map(|&sd| {
-            if preserve_deck {
-                let mut w = base.clone();
-                w.rng = if sd == 0 { 1 } else { sd };
-                w
-            } else {
-                sample_world(base, sd)
-            }
-        })
-        .collect();
+    let preserve_deck = matches!(mode, "locked-deck" | "locked-deck-nn" | "paired-deck");
+    let make_world = |sd| {
+        if preserve_deck {
+            let mut w = base.clone();
+            w.rng = if sd == 0 { 1 } else { sd };
+            w
+        } else {
+            sample_world(base, sd)
+        }
+    };
+    let worlds: Vec<Engine> = world_seeds.iter().copied().map(make_world).collect();
     let mut total_rollouts = 0u64;
     let mut total_steps = 0u64;
 
@@ -1509,46 +1553,9 @@ pub fn pimc_search_on_board_nn(
         );
     }
 
-    if mode == "eval" {
-        let (scores, r, s) = eval_actions_across_worlds(
-            &worlds,
-            &world_seeds,
-            legal_actions,
-            budget_ms,
-            threads,
-            level,
-            inner_iter,
-            None,
-        );
-        total_rollouts += r;
-        total_steps += s;
-        let mut best_action = legal_actions[0];
-        let mut best_geo = f64::NEG_INFINITY;
-        let mut expected = Vec::with_capacity(legal_actions.len());
-        for (i, &act) in legal_actions.iter().enumerate() {
-            let scs = &scores[i];
-            let geo = if scs.is_empty() {
-                0.0
-            } else {
-                let sum_log: f64 = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum();
-                (sum_log / scs.len() as f64).exp()
-            };
-            if geo > best_geo {
-                best_geo = geo;
-                best_action = act;
-            }
-            expected.push(data!({"action": act, "geo": geo.round() as i64, "n": scs.len() as i32}));
-        }
-        return Ok(data!({
-            "action": best_action,
-            "mode": "eval",
-            "earlyStop": false,
-            "worlds": worlds.len() as i32,
-            "rollouts": total_rollouts as i64,
-            "steps": total_steps as i64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
-            "expected": Cell::array(expected)
-        }));
+    if mode == "eval" || paired {
+        return choose_on_world_bank(&worlds, world_seeds, legal_actions, budget_ms, threads,
+            level, inner_iter, nn.filter(|_| paired), mode);
     }
 
     let vote_budget_ms = if mode == "vote" || legal_actions.len() <= 2 {
@@ -1564,7 +1571,6 @@ pub fn pimc_search_on_board_nn(
     };
 
     let mut vote_counts: HashMap<i32, (usize, f64)> = HashMap::new();
-    let mut distilled_seqs: Vec<Vec<SeqStep>> = Vec::new();
     if vote_budget_ms > 0 {
         let t_count = threads.max(1).min(worlds.len());
         let chunk_size = worlds.len().div_ceil(t_count);
@@ -1572,7 +1578,7 @@ pub fn pimc_search_on_board_nn(
         let indices: Vec<usize> = (0..worlds.len()).collect();
         let worlds_ref: &[Engine] = &worlds;
         let seeds_ref: &[u32] = &world_seeds;
-        let vote_results: Vec<(Vec<(i32, i32, Vec<SeqStep>)>, u64, u64)> = std::thread::scope(|scope| {
+        let vote_results: Vec<(Vec<(i32, i32)>, u64, u64)> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(t_count);
             for chunk in indices.chunks(chunk_size) {
                 let filter = legal_actions;
@@ -1601,7 +1607,7 @@ pub fn pimc_search_on_board_nn(
                         r += st.rollouts;
                         s += st.steps;
                         if best.rank.score > i32::MIN && filter.contains(&best.first_action) {
-                            out.push((best.first_action, best.rank.score, best.seq));
+                            out.push((best.first_action, best.rank.score));
                         }
                     }
                     (out, r, s)
@@ -1616,13 +1622,10 @@ pub fn pimc_search_on_board_nn(
         for (triples, r, s) in vote_results {
             total_rollouts += r;
             total_steps += s;
-            for (act, sc, seq) in triples {
+            for (act, sc) in triples {
                 let entry = vote_counts.entry(act).or_insert((0, 0.0));
                 entry.0 += 1;
                 entry.1 += sc as f64;
-                if !seq.is_empty() {
-                    distilled_seqs.push(seq);
-                }
             }
         }
     }
@@ -1695,12 +1698,11 @@ pub fn pimc_search_on_board_nn(
             if s == 0 { 1 } else { s }
         })
         .collect();
-    let eval_worlds: Vec<Engine> = eval_seeds.iter().map(|&sd| sample_world(base, sd)).collect();
+    let eval_worlds: Vec<Engine> = eval_seeds.iter().copied().map(make_world).collect();
     let spent_ms = t0.elapsed().as_millis() as u64;
     let rem_ms = budget_ms.saturating_sub(spent_ms).max(30);
     // Keep Phase 2 unbiased (warm_policy = None) with strict world-major Paired CRN
     // so Phase 1's top action does not bias continuation exploration of competing finalists.
-    let _ = distilled_seqs;
     let (scores, r, s) = eval_actions_across_worlds(
         &eval_worlds,
         &eval_seeds,
@@ -2181,84 +2183,8 @@ fn pimc_is_search_on_board(
 }
 
 // =========================================================================
-// Exact Last-<=2-Turns Endgame Solver (`solve_tail_exact`) with 64-bit TT
+// Bounded exhaustive last-two-turn DFS. No merging by partial board fingerprints.
 // =========================================================================
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TailKey {
-    hash: u64,
-    score: i32,
-    stamina: i32,
-    block: i32,
-    turn_play: u32,
-}
-
-impl std::hash::Hash for TailKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-#[inline]
-fn mix64(mut h: u64, v: u64) -> u64 {
-    h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^ (h >> 27)
-}
-
-fn tail_state_key(e: &Engine) -> TailKey {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    h = mix64(h, e.rng as u64);
-    h = mix64(h, ((e.turn as u64) << 32) | ((e.play_count as u64) << 16) | (e.base_plays_spent as u64 & 0xffff));
-    h = mix64(h, ((e.stamina as u64) << 32) | (e.block as u64 & 0xffff_ffff));
-    h = mix64(h, ((e.score_of() as u64) << 32) | (e.full_power_point as u64 & 0xffff_ffff));
-    h = mix64(h, ((e.stance.ty as u64) << 16) | (e.stance.step as u64 & 0xffff));
-    for d in &e.drinks {
-        h = mix64(h, (d.uses as u64) ^ fnv1a(0x5566, d.id().as_bytes()));
-    }
-    h = mix64(
-        h,
-        ((e.pools.hand.len() as u64) << 48)
-            | ((e.pools.deck.len() as u64) << 32)
-            | ((e.pools.grave.len() as u64) << 16)
-            | (e.pools.hold.len() as u64),
-    );
-    h = mix64(h, e.pools.lost.len() as u64);
-    for &ch in &e.pools.hand {
-        let c = e.card(ch);
-        let chash = fnv1a(0x7788, c.id().as_bytes())
-            ^ ((c.upgrade_count() as u64) << 40)
-            ^ ((c.customize_count() as u64) << 32)
-            ^ ((c.effect_levels() as u64) << 24);
-        h = mix64(h, chash);
-    }
-    for &ch in e.pools.deck.iter().take(6) {
-        let c = e.card(ch);
-        h = mix64(h, fnv1a(0x99aa, c.id().as_bytes()) ^ (c.upgrade_count() as u64));
-    }
-    for st in e.statuses.iter() {
-        let sh = fnv1a(0xbbcc, st.kind().as_bytes())
-            ^ ((st.value() as u64) << 24)
-            ^ ((st.turns() as u64) & 0xffff);
-        h = mix64(h, sh);
-    }
-    for en in e.enchantments.iter() {
-        if !en.enchant_id().is_empty() {
-            let eh = fnv1a(0xddee, en.enchant_id().as_bytes())
-                ^ ((en.remaining_uses().unwrap_or(-1) as u64) << 16)
-                ^ (en.expires_turn().unwrap_or(-1) as u64 & 0xffff);
-            h = mix64(h, eh);
-        }
-    }
-    TailKey {
-        hash: h,
-        score: e.score_of(),
-        stamina: e.stamina,
-        block: e.block,
-        turn_play: ((e.turn as u32) << 16) | ((e.play_count as u32) & 0xff) | (((e.pools.hand.len() as u32) & 0xff) << 8),
-    }
-}
 
 fn gen_combinations(n: usize, min_k: usize, max_k: usize, cap: usize) -> (Vec<Vec<usize>>, bool) {
     fn dfs(start: usize, n: usize, target_k: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>, cap: usize, trunc: &mut bool) {
@@ -2309,9 +2235,7 @@ fn expand_action_with_selects(
     depth: usize,
 ) {
     if depth > 3 || out.len() >= 32 {
-        if out.len() >= 32 {
-            *truncated = true;
-        }
+        *truncated = true;
         return;
     }
     let mut trial = parent.clone();
@@ -2322,9 +2246,11 @@ fn expand_action_with_selects(
         }
         Err(msg) => {
             let Some(json_str) = msg.strip_prefix("SELECT_REQUIRED ") else {
+                *truncated = true;
                 return;
             };
             let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
+                *truncated = true;
                 return;
             };
             let n_cands = val
@@ -2334,6 +2260,7 @@ fn expand_action_with_selects(
             let min_k = val.get("min").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let max_k = val.get("max").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if n_cands == 0 && min_k > 0 {
+                *truncated = true;
                 return;
             }
             let (combos, trunc) = gen_combinations(n_cands, min_k, max_k, 24);
@@ -2359,7 +2286,6 @@ struct TailCtx {
     node_cap: u64,
     aborted: bool,
     truncated: bool,
-    tt: HashMap<TailKey, (LineRank, Vec<RecordedCommand>), BuildHasherDefault<IdentityHasher>>,
 }
 
 fn tail_dfs(
@@ -2368,19 +2294,17 @@ fn tail_dfs(
     root_filter: Option<&[i32]>,
     ctx: &mut TailCtx,
 ) -> (LineRank, Vec<RecordedCommand>) {
-    if e.is_finished() || depth >= 48 {
+    if e.is_finished() {
         return (LineRank::of(e), Vec::new());
     }
-    ctx.nodes += 1;
-    if ctx.nodes >= ctx.node_cap || (ctx.nodes & 63 == 0 && Instant::now() >= ctx.deadline) {
-        ctx.aborted = true;
+    if depth >= 48 {
+        ctx.truncated = true;
         return (LineRank::MIN, Vec::new());
     }
-    let key = tail_state_key(e);
-    if depth > 0 {
-        if let Some(cached) = ctx.tt.get(&key) {
-            return cached.clone();
-        }
+    ctx.nodes += 1;
+    if ctx.nodes >= ctx.node_cap || Instant::now() >= ctx.deadline {
+        ctx.aborted = true;
+        return (LineRank::MIN, Vec::new());
     }
 
     let mut probe = e.clone();
@@ -2388,16 +2312,11 @@ fn tail_dfs(
     let _ = legal_actions_into(&mut probe, &mut actions);
     if depth == 0 {
         if let Some(rf) = root_filter {
-            if !rf.is_empty() {
-                let filtered: Vec<i32> = actions.iter().copied().filter(|a| rf.contains(a)).collect();
-                if !filtered.is_empty() {
-                    actions = filtered;
-                }
-            }
+            actions.retain(|a| rf.contains(a));
         }
     }
     if actions.is_empty() {
-        return (LineRank::of(e), Vec::new());
+        return (LineRank::MIN, Vec::new());
     }
     // Order plays & drinks before `-1` (end turn) so strong lines are found immediately even if capped!
     actions.sort_by_key(|&a| if a == -1 { 2 } else if a >= 0 { 0 } else { 1 });
@@ -2413,9 +2332,6 @@ fn tail_dfs(
         expand_action_with_selects(e, act, &mut sel_buf, &mut children, &mut ctx.truncated, 0);
         for (child, sels) in children.drain(..) {
             let (r, mut tail_cmds) = tail_dfs(&child, depth + 1, None, ctx);
-            if ctx.aborted {
-                return (best_rank, best_cmds);
-            }
             if r > best_rank {
                 best_rank = r;
                 let mut full = Vec::with_capacity(1 + tail_cmds.len());
@@ -2426,12 +2342,12 @@ fn tail_dfs(
                 full.append(&mut tail_cmds);
                 best_cmds = full;
             }
+            if ctx.aborted {
+                return (best_rank, best_cmds);
+            }
         }
     }
 
-    if !ctx.aborted && depth > 0 && ctx.tt.len() < 250_000 {
-        ctx.tt.insert(key, (best_rank, best_cmds.clone()));
-    }
     (best_rank, best_cmds)
 }
 
@@ -2441,12 +2357,11 @@ fn solve_tail_exact(
     root_filter: Option<&[i32]>,
 ) -> (BestLine, u64, bool) {
     let mut ctx = TailCtx {
-        deadline: Instant::now() + Duration::from_millis(tail_budget_ms.max(10)),
+        deadline: Instant::now() + Duration::from_millis(tail_budget_ms),
         nodes: 0,
         node_cap: 300_000,
         aborted: false,
         truncated: false,
-        tt: HashMap::with_capacity_and_hasher(8192, BuildHasherDefault::default()),
     };
     let (rank, commands) = tail_dfs(base, 0, root_filter, &mut ctx);
     let proven = !ctx.aborted && !ctx.truncated && !commands.is_empty() && rank > LineRank::MIN;
@@ -2461,7 +2376,7 @@ fn solve_tail_exact(
 }
 
 /// Open-information GNRPA solver directly on an existing GexBoard (no deck reshuffle).
-/// Automatically activates Exact Last-<=2-Turns DFS + Transposition Table when `limit_turn - turn <= 1`,
+/// Uses bounded exhaustive DFS when `limit_turn - turn <= 1`,
 /// and runs multi-alpha / multi-level diverse 16-thread GNRPA otherwise.
 pub fn gnrpa_solve_board(
     base: &Engine,
@@ -2496,7 +2411,7 @@ pub fn gnrpa_solve_board_filtered(
     let mut best = BestLine::empty(-1);
     let mut proven_optimal = false;
 
-    // Last <=2 turns: run exact DFS + 64-bit Transposition Table first!
+    // Last <=2 turns: try exhaustive DFS; the deadline and truncated Selects preclude a proof.
     // If proved globally optimal within budget, return immediately (0ms on remaining steps!).
     if rem_turns <= 1 {
         let tail_ms = if rem_turns <= 0 {

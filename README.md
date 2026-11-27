@@ -147,6 +147,24 @@ cargo test --release --workspace
 .\target\release\gakumas.exe gkbench hosted -m data\master.gkmp --mode formal --confirm-formal --set hif --seeds 8 --label gakumas-engine-pimc-v1 --family gakumas-engine-pimc --budget-ms 3000 --worlds 16 -j 16 --out data\bench\hosted-v1.jsonl
 ```
 
+#### 主线固化的 5 条算法路线
+
+主线保留 5 条互相正交、共享同一套模拟器与观测层保真修复的解题路线（完整定位、命令预设与 v0–v26 迭代日志见 [docs/notes/algorithms.md](docs/notes/algorithms.md)；v7–v26 未晋级离线研究代码与原始实验报告归档在分支 `archive/v6-v26-research`）：
+
+| 路线 | `--mode` / `--pimc-mode` | 赛道 (`sees`) | 核心思路 | 推荐配置 & 代表成绩 |
+|---|---|---|---|---|
+| **1. 纯网络快打** | `nn` / `nn-1step` | `screen` | 零搜索，GKNet-v2 优势/策略头直接出牌 | `--nn-model data/nn/gknet-v2.gknn`（`<10ms/步`） |
+| **2. NN-Hybrid PIMC (v3)** | `hybrid` | `screen` | 独立随机世界 + GNRPA/NN 混合搜索 | 360 槽 `579,653` / `10.56s`（旧 `screen` #1） |
+| **3. Public-Tree（主力）** | **`public-tree`** | **`screen`** | 同未来配对赛跑 + 下回合重决策前瞻 + 公开策略/饮料计划 | `--nn-model data/nn/gknet-v2.gknn --budget-ms 800 --worlds 64 -j 16`<br>Core120×3 **[`dee8ce0ad153`](https://gakumas.wiki/api/runs/template-hif-gakumas-engine-public-c3-20261127t031855z-huochai67-dee8ce0ad153)**：**`625,173` / `6.37s` / `0 Err 0 Ov`**（**`screen` 1/24**，全榜 7/32） |
+| **4. Seedlock-Exact (v5.1)** | `seedlock` | `seed` | 锁种后每步全预算 GNRPA + `≤2T` 精确尾局 DFS | 4 难局 dev `2,188,927` / `88.37s` |
+| **5. Seedlock-Fast (v6/E)** | **`seedlock-fast`** | **`seed`** | 锁种 + 整局路线复用/局部修线 + 公开量校准 + 错锁自动退守 `public-tree` | `--nn-model data/nn/gknet-v2.gknn --budget-ms 800 -j 16`<br>原 4 难局 dev **`2,408,626` / `10.60s`**（见 [gkbench-v6.md](docs/notes/gkbench-v6.md)） |
+
+> 离线明牌求解器与诊断工具：
+> - 显式本地种子修线：`gkbench oracle --route-repair -c <cases.json> --nn-model data/nn/gknet-v2.gknn -p <problems> -m <master> -o <new.jsonl>`
+> - 单步录像保真核对：`gkbench replay-check <replay.json> [--screen] -m <master> -p <problems>`
+> - 榜单查询与回放拉取：`python scripts/gkbench_watch.py lb|run|compare|replay`
+> - 正式 Core120×3 逐槽明细：[docs/notes/gkbench-public-tree-core120x3.csv](docs/notes/gkbench-public-tree-core120x3.csv)
+
 ---
 
 ## 实测数据（Windows x64, 24 逻辑核, Rust 1.99.1 release）

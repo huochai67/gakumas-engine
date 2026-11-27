@@ -1,5 +1,7 @@
 //! `gakumas-bench` problem set loader (`hif-problems.json`, `nia-problems.json`, `hajime-problems.json`),
 //! case list loader (`dev.json`, `core.json`), and Master metadata index for audition setup & UIObs conversion.
+use crate::policy::visible_charges::ChargeCatalog;
+use crate::policy::visible_timers::TimerCatalog;
 use engine_core::{arr, data, n, s, Cell, Engine, Master, R};
 use engine_corpus::capture::compile_gimmick_group;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,8 @@ pub struct BenchProblem {
 
 pub struct BenchMasterIndex {
     pub master: Arc<Master>,
+    pub(crate) visible_timers: TimerCatalog,
+    pub(crate) visible_charges: ChargeCatalog,
     pub produce_by_id: HashMap<String, Cell>,
     pub setting_by_id: HashMap<String, Cell>,
     pub idol_by_id: HashMap<String, Cell>,
@@ -69,6 +73,8 @@ impl BenchMasterIndex {
             cust_by_key.insert(format!("{id}#{cnt}"), grows);
         }
         Self {
+            visible_timers: TimerCatalog::new(&master),
+            visible_charges: ChargeCatalog::new(&master),
             produce_by_id: index_by_id("Produce"),
             setting_by_id: index_by_id("ExamSetting"),
             idol_by_id: index_by_id("IdolCard"),
@@ -139,10 +145,10 @@ impl BenchMasterIndex {
         let mut grows = Vec::new();
         for (cid, cnt) in customizes {
             count += *cnt;
-            for k in 1..=*cnt {
-                if let Some(gs) = self.cust_by_key.get(&format!("{cid}#{k}")) {
-                    grows.extend(gs.iter().cloned());
-                }
+            // The selected tier is a complete variant for this path, not a delta
+            // to add on top of all earlier tiers. Distinct paths still stack.
+            if let Some(gs) = self.cust_by_key.get(&format!("{cid}#{cnt}")) {
+                grows.extend(gs.iter().cloned());
             }
         }
         (count, grows)

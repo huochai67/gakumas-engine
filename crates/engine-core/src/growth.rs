@@ -56,6 +56,51 @@ pub(crate) fn duration_grow_turns(effect: &Cell, mods: &[&Cell]) -> Option<i32> 
     turns.filter(|&v| base.as_i64() != Some(i64::from(v)))
 }
 
+/// Only the immutable form operands are shared by rollouts. A physical copy's
+/// grows, both clamps, and all board-dependent adjustments still run per quote.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BaseCosts {
+    cost: i32,
+    review: i32,
+    concentration: i32,
+    full_power: i32,
+    aggressive: i32,
+    good: i32,
+    excellent: i32,
+    is_stamina: bool,
+    penetrate: bool,
+}
+impl BaseCosts {
+    pub(crate) fn compile(row: &Cell) -> Option<Self> {
+        if row.is_null() {
+            return None;
+        }
+        let forced = n(&row["forceStamina"]);
+        let ty = s(&row["costType"]);
+        let v = n(&row["costValue"]);
+        let gauge = |k: &str| if ty.contains(k) { v } else { 0 };
+        Some(Self {
+            cost: if forced > 0 { forced } else { n(&row["stamina"]) },
+            review: gauge("ExamReview"),
+            concentration: gauge("ExamLessonBuff"),
+            full_power: gauge("ExamFullPowerPoint"),
+            aggressive: gauge("ExamCardPlayAggressive"),
+            good: if ty.ends_with("ExamParameterBuff") { v } else { 0 },
+            excellent: gauge("ExamParameterBuffMultiplePerTurn"),
+            is_stamina: pays_stamina(ty),
+            penetrate: forced > 0,
+        })
+    }
+    pub(crate) fn missing(card: &Card) -> Self {
+        Self {
+            cost: card.stamina_cost(),
+            is_stamina: true,
+            penetrate: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// Resolved costs of this physical card on the current board. Buff costs are
 /// separate wallets; the stance surcharge bypasses block.
 #[derive(Clone, Copy, Debug, Default)]
@@ -765,33 +810,22 @@ impl Engine {
             })
     }
     pub fn card_stats(&mut self, c: C) -> R<CardCosts> {
-        let master = self.master.clone();
-        let card = self.card(c);
-        let row = master.card(card.id(), card.upgrade_count());
-        let forced_base = n(&row["forceStamina"]);
-        let penetrate = row.is_null() || forced_base > 0;
-        let mut cost = if row.is_null() {
-            card.stamina_cost()
-        } else if penetrate {
-            forced_base
-        } else {
-            n(&row["stamina"])
-        };
-        let ty = s(&row["costType"]);
-        let is_stamina = pays_stamina(ty);
-        let v = n(&row["costValue"]);
-        let gauge = |k: &str| if ty.contains(k) { v } else { 0 };
-        let mut review = gauge("ExamReview");
-        let mut concentration = gauge("ExamLessonBuff");
-        let mut full_power = gauge("ExamFullPowerPoint");
-        let mut aggressive = gauge("ExamCardPlayAggressive");
-        let mut good = if ty.ends_with("ExamParameterBuff") {
-            v
-        } else {
-            0
-        };
-        let mut excellent = gauge("ExamParameterBuffMultiplePerTurn");
         let custom = self.custom_operands(c)?;
+        self.card_stats_with(c, &custom)
+    }
+    pub(crate) fn card_stats_with(&mut self, c: C, custom: &Cell) -> R<CardCosts> {
+        let card = self.card(c);
+        let BaseCosts {
+            mut cost,
+            mut review,
+            mut concentration,
+            mut full_power,
+            mut aggressive,
+            mut good,
+            mut excellent,
+            is_stamina,
+            penetrate,
+        } = self.master.base_costs(card);
         // The intrinsic base is clamped first, independently of later exam-time grants.
         for mods in [arr(&custom["modifiers"]), card.added_grows()] {
             for m in mods {
@@ -817,7 +851,7 @@ impl Engine {
         cost = self.stamina_cost_factor(cost as f32).ceil() as i32;
         let surcharge = (self.stance.ty == 1 && self.stance.step >= 2) as i32;
         let mut fixed = None;
-        if is_stamina {
+        if is_stamina && self.has("cardCostFix") {
             for i in 0..self.statuses.len() {
                 let st = &self.statuses[i];
                 if !st.is_kind("cardCostFix") || (st.uses_truthy() && st.used() >= st.uses()) {

@@ -230,8 +230,21 @@ pub fn run_hosted_eval(
                 "nn_pol_weight": pimc.nn_pol_weight,
             })
         };
-        let sees_str = if pimc.mode == "seedlock" { "seed" } else { "screen" };
-        let (summary_str, detail_arr) = if pimc.mode == "seedlock" {
+        let sees_str = if pimc.uses_seed() { "seed" } else { "screen" };
+        let (summary_str, detail_arr) = if pimc.mode == "public-tree" {
+            (
+                "Screen-only planning on independently sampled public card pools",
+                vec![format!("Rebuilds the public board on every observation and compares legal actions across possible draws ({} workers). No game seed or hidden deck order.", pimc.threads)],
+            )
+        } else if pimc.mode == "seedlock-fast" {
+            (
+                "Public-observation seed inference + checkpoint route repair",
+                vec![
+                    "Seed track. The policy uses the public loadout and observations; no private judge handle.".to_owned(),
+                    format!("Uses verified route repair while the model is trusted; a contradicted model retires to screen-only planning for the episode (target {} ms, {} search workers).", pimc.budget_ms, pimc.threads),
+                ],
+            )
+        } else if pimc.uses_seed() {
             (
                 "Pure-Rust gakumas-engine two-phase Xorshift32 seed-locking + pure Open-Info GNRPA solver",
                 vec![
@@ -339,7 +352,12 @@ pub fn run_hosted_eval(
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
         let mut tracked = ObsTracker::default();
         tracked.seed_tracker.online_hosted = true;
-        let mut world_rng: u32 = 0x574f_524c ^ ((slot_num as u32).wrapping_mul(0x9e37_79b9));
+        // Public comparisons must not depend on an evaluation's slot number,
+        // even as a source of artificial randomness. Match LocalJudge's tape.
+        let mut world_rng = crate::policy::PUBLIC_TAPE_START;
+        if !matches!(pimc.mode.as_str(), "public-tree" | "nn") {
+            world_rng ^= (slot_num as u32).wrapping_mul(0x9e37_79b9);
+        }
         let mut step_ms = Vec::new();
         let mut total_rollouts = 0u64;
         let mut final_score = 0i32;

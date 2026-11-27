@@ -10,6 +10,19 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+pub mod actor;
+mod actor_switch;
+mod advisor;
+mod cascade;
+mod packed_avx;
+mod quant;
+mod run_prior;
+pub mod search_premium;
+pub use run_prior::ReturnPrior;
+pub use advisor::ActionAdvisor;
+mod policy;
+pub use policy::{PolicyWorkspace, QuantDecision};
+
 pub const GLOBAL_DIM: usize = 64;
 pub const CARD_STATIC_DIM: usize = 20;
 pub const CARD_DYN_DIM: usize = 8;
@@ -53,7 +66,7 @@ pub struct NnVocab {
     pub n_drinks: usize, // includes 0 = UNK
     pub n_enchs: usize,  // includes 0 = UNK
     pub vocab_hash: u64,
-    card_static: HashMap<(String, i32), [f32; CARD_STATIC_DIM]>,
+    card_static: HashMap<String, Vec<(i32, [f32; CARD_STATIC_DIM])>>,
 }
 
 impl NnVocab {
@@ -109,7 +122,7 @@ impl NnVocab {
             }
             let up = n(&r["upgradeCount"]);
             let prof = compute_card_static(master, id, up, r);
-            card_static.insert((id.to_owned(), up), prof);
+            card_static.entry(id.to_owned()).or_insert_with(Vec::new).push((up, prof));
         }
 
         Self {
@@ -141,21 +154,21 @@ impl NnVocab {
 
     fn card_features(&self, e: &mut Engine, c: C, playable: bool) -> (u16, [f32; CARD_FEAT_DIM]) {
         let card = e.card(c);
-        let id = card.id().to_owned();
+        let id = card.id();
         let up = card.upgrade_count();
         let cust = card.customize_count();
         let added_len = card.added_grows().len();
         let l_val = card.lesson_value_add();
         let l_hit = card.lesson_hit_add();
-        let vocab_id = self.card_idx(&id);
+        let vocab_id = self.card_idx(id);
 
         let mut out = [0.0f32; CARD_FEAT_DIM];
-        if let Some(st) = self
-            .card_static
-            .get(&(id.clone(), up))
-            .or_else(|| self.card_static.get(&(id, 0)))
-        {
-            out[..CARD_STATIC_DIM].copy_from_slice(st);
+        if let Some(forms) = self.card_static.get(id) {
+            // Last master row wins, just as in the (id, upgrade) wire lookup.
+            let form = |u| forms.iter().rev().find(|(level, _)| *level == u);
+            if let Some((_, st)) = form(up).or_else(|| form(0)) {
+                out[..CARD_STATIC_DIM].copy_from_slice(st);
+            }
         }
 
         let stats = e.card_stats(c).unwrap_or_default();
@@ -172,8 +185,7 @@ impl NnVocab {
         (vocab_id, out)
     }
 
-    /// Extract a strictly blind-play public feature snapshot from `Engine`.
-    pub fn extract_state(&self, e: &mut Engine, legal_filter: Option<&[i32]>) -> ExtractedState {
+    fn global_features(e: &Engine) -> [f32; GLOBAL_DIM] {
         let mut g = [0.0f32; GLOBAL_DIM];
         let limit = e.limit_turn.max(1);
         let turn = e.turn.clamp(1, limit);
@@ -310,6 +322,12 @@ impl NnVocab {
         g[61] = (e.status_value("staminaConsumptionDownFix") as f32 / 3.0).min(3.0);
         g[62] = if e.has("slump") { 1.0 } else { 0.0 };
         g[63] = if e.has("pride") { 1.0 } else { 0.0 };
+        g
+    }
+
+    /// Extract a strictly blind-play public feature snapshot from `Engine`.
+    pub fn extract_state(&self, e: &mut Engine, legal_filter: Option<&[i32]>) -> ExtractedState {
+        let g = Self::global_features(e);
 
         // Legal actions
         let legal_actions: Vec<i32> = if let Some(filt) = legal_filter {
@@ -755,22 +773,57 @@ impl Gkds2Writer {
 struct LinearLayer {
     in_dim: usize,
     out_dim: usize,
-    weight: Vec<f32>, // [out_dim, in_dim] row-major
+    weight: Vec<f32>, // 8-output panels, then remaining scalar rows
     bias: Vec<f32>,   // [out_dim]
 }
 
 impl LinearLayer {
+    // Pack once on load. Adjacent lanes represent different output neurons:
+    // LLVM can vectorize the inner loop without reassociating any dot product.
+    const LANES: usize = 8;
+
+    fn from_rows(in_dim: usize, out_dim: usize, rows: Vec<f32>, bias: Vec<f32>) -> Self {
+        let packed_rows = out_dim / Self::LANES * Self::LANES;
+        let weight = if packed_rows == 0 {
+            rows
+        } else {
+            let mut packed = Vec::with_capacity(rows.len());
+            for r in (0..packed_rows).step_by(Self::LANES) {
+                for i in 0..in_dim {
+                    for lane in 0..Self::LANES {
+                        packed.push(rows[(r + lane) * in_dim + i]);
+                    }
+                }
+            }
+            packed.extend_from_slice(&rows[packed_rows * in_dim..]);
+            packed
+        };
+        Self { in_dim, out_dim, weight, bias }
+    }
+
     #[inline]
     fn forward(&self, x: &[f32], out: &mut [f32]) {
         debug_assert_eq!(x.len(), self.in_dim);
         debug_assert_eq!(out.len(), self.out_dim);
-        for (o, dst) in out.iter_mut().enumerate() {
+        let mut o = packed_avx::write_panels(&self.weight, &self.bias, x, out);
+        while o + Self::LANES <= out.len() {
+            let mut sums: [f32; Self::LANES] = self.bias[o..o + Self::LANES].try_into().unwrap();
+            let panel = &self.weight[o * self.in_dim..(o + Self::LANES) * self.in_dim];
+            for (&xi, weights) in x.iter().zip(panel.chunks_exact(Self::LANES)) {
+                for lane in 0..Self::LANES {
+                    sums[lane] += weights[lane] * xi;
+                }
+            }
+            out[o..o + Self::LANES].copy_from_slice(&sums);
+            o += Self::LANES;
+        }
+        for o in o..out.len() {
             let row = &self.weight[o * self.in_dim..(o + 1) * self.in_dim];
             let mut sum = self.bias[o];
             for i in 0..self.in_dim {
                 sum += row[i] * x[i];
             }
-            *dst = sum;
+            out[o] = sum;
         }
     }
 }
@@ -817,21 +870,53 @@ struct ResBlock {
 }
 
 impl ResBlock {
-    fn forward_inplace(&self, x: &mut [f32], buf: &mut [f32]) {
+    fn forward_inplace(&self, x: &mut [f32], buf: &mut [f32], out2: &mut [f32]) {
         self.fc1.forward(x, buf);
         self.ln1.forward_inplace(buf);
         silu_inplace(buf);
-        let mut out2 = vec![0.0f32; x.len()];
-        self.fc2.forward(buf, &mut out2);
-        self.ln2.forward_inplace(&mut out2);
+        self.fc2.forward(buf, out2);
+        self.ln2.forward_inplace(out2);
         for i in 0..x.len() {
             x[i] = silu(x[i] + out2[i]);
         }
     }
 }
 
+/// The teacher and compact policy differ only in this state transform and its
+/// projection into the shared action head.
+struct StateTrunk {
+    input: LinearLayer,
+    norm: LayerNorm,
+    blocks: [ResBlock; 2],
+}
+
+impl StateTrunk {
+    fn read(r: &mut impl Read, input_dim: usize, width: usize) -> R<Self> {
+        let input = read_linear(r, input_dim, width)?;
+        let norm = read_ln(r, width)?;
+        let mut block = || -> R<ResBlock> {
+            Ok(ResBlock {
+                fc1: read_linear(r, width, width)?,
+                ln1: read_ln(r, width)?,
+                fc2: read_linear(r, width, width)?,
+                ln2: read_ln(r, width)?,
+            })
+        };
+        Ok(Self { input, norm, blocks: [block()?, block()?] })
+    }
+
+    fn forward(&self, x: &[f32], h: &mut [f32], tmp: &mut [f32], out: &mut [f32]) {
+        self.input.forward(x, h);
+        self.norm.forward_inplace(h);
+        silu_inplace(h);
+        for block in &self.blocks { block.forward_inplace(h, tmp, out); }
+    }
+}
+
 /// Pure-Rust zero-dependency `GKNet` Policy + Value network loaded from `.gknn`.
 pub struct GkNet {
+    // Identifies immutable encoder weights even if a later model reuses its address.
+    cache_epoch: u64,
     pub n_cards: usize,
     pub n_drinks: usize,
     pub n_enchs: usize,
@@ -846,10 +931,10 @@ pub struct GkNet {
     card_enc: LinearLayer, // (emb_dim + CARD_FEAT_DIM) -> card_hid
     drink_enc: LinearLayer,// (emb_dim + DRINK_AUX_DIM) -> card_hid
     end_emb: Vec<f32>,     // [card_hid]
-    trunk_in: LinearLayer, // (GLOBAL_DIM + 2*card_hid + 3*card_hid + 2*emb_dim) -> trunk_hid
-    trunk_ln: LayerNorm,
-    res1: ResBlock,
-    res2: ResBlock,
+    trunk: StateTrunk,
+    quant_trunk: Option<Box<quant::QuantTrunk>>,
+    cascade: Option<Box<cascade::Cascade>>,
+    actor_switch: Option<Box<actor_switch::ActorSwitch>>,
     val_fc1: LinearLayer,  // trunk_hid -> head_hid
     val_fc2: LinearLayer,  // head_hid -> 1
     pol_state: LinearLayer,// trunk_hid -> head_hid
@@ -881,26 +966,54 @@ fn read_f32_vec(r: &mut impl Read, len: usize) -> R<Vec<f32>> {
     Ok(out)
 }
 
+// Decode directly into the final tensor. A malformed, truncated file cannot
+// trigger a speculative allocation for an entire enormous embedding table.
+fn read_weights(r: &mut impl Read, len: usize) -> R<Vec<f32>> {
+    let mut out = Vec::with_capacity(len.min(1 << 18));
+    let mut buf = [0u8; 8192];
+    while out.len() < len {
+        let n = (len - out.len()).min(buf.len() / 4) * 4;
+        r.read_exact(&mut buf[..n]).map_err(|e| format!("read {len} weights: {e}"))?;
+        for bytes in buf[..n].chunks_exact(4) {
+            let w = f32::from_le_bytes(bytes.try_into().unwrap());
+            if !w.is_finite() { return Err("nonfinite neural weight".into()); }
+            out.push(w);
+        }
+    }
+    Ok(out)
+}
+
 fn read_linear(r: &mut impl Read, in_dim: usize, out_dim: usize) -> R<LinearLayer> {
-    let weight = read_f32_vec(r, out_dim * in_dim)?;
-    let bias = read_f32_vec(r, out_dim)?;
-    Ok(LinearLayer {
-        in_dim,
-        out_dim,
-        weight,
-        bias,
-    })
+    let weight = read_weights(r, out_dim * in_dim)?;
+    let bias = read_weights(r, out_dim)?;
+    Ok(LinearLayer::from_rows(in_dim, out_dim, weight, bias))
 }
 
 fn read_ln(r: &mut impl Read, dim: usize) -> R<LayerNorm> {
-    let weight = read_f32_vec(r, dim)?;
-    let bias = read_f32_vec(r, dim)?;
+    let weight = read_weights(r, dim)?;
+    let bias = read_weights(r, dim)?;
     Ok(LayerNorm { dim, weight, bias })
 }
 
 impl GkNet {
+    /// Prepare the auxiliary rollout path without changing any default or
+    /// exact policy, including `forward_v2` and the two real root nominations.
+    pub fn enable_quant_rollout(&mut self) -> R<()> {
+        if !self.supports_actor() || self.actor_switch.is_some() {
+            return Err("quantized rollouts require an unmodified crossed GKNN0002 teacher".into());
+        }
+        if self.quant_trunk.is_none() {
+            self.quant_trunk = Some(Box::new(quant::QuantTrunk::new(&self.trunk)?));
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path, expected_vocab_hash: Option<u64>) -> R<Self> {
-        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        Self::from_reader(f, path, expected_vocab_hash)
+    }
+
+    fn from_reader(mut f: impl Read, path: &Path, expected_vocab_hash: Option<u64>) -> R<Self> {
         let mut magic = [0u8; 8];
         f.read_exact(&mut magic)
             .map_err(|e| format!("read magic: {e}"))?;
@@ -927,35 +1040,32 @@ impl GkNet {
         let trunk_hid = read_u32(&mut f)? as usize;
         let head_hid = read_u32(&mut f)? as usize;
 
-        let emb_card = read_f32_vec(&mut f, n_cards * emb_dim)?;
-        let emb_drink = read_f32_vec(&mut f, n_drinks * emb_dim)?;
-        let emb_ench = read_f32_vec(&mut f, n_enchs * emb_dim)?;
+        // Vocab IDs are u16. Bound layer widths before computing tensor sizes
+        // (including on 32-bit targets), not after allocating their payloads.
+        if [n_cards, n_drinks, n_enchs].iter().any(|&n| !(1..=65536).contains(&n))
+            || [emb_dim, card_hid, trunk_hid, head_hid].iter().any(|&d| !(1..=4096).contains(&d))
+        {
+            return Err("invalid .gknn dimensions".into());
+        }
+        let emb_card = read_weights(&mut f, n_cards * emb_dim)?;
+        let emb_drink = read_weights(&mut f, n_drinks * emb_dim)?;
+        let emb_ench = read_weights(&mut f, n_enchs * emb_dim)?;
         let card_enc = read_linear(&mut f, emb_dim + CARD_FEAT_DIM, card_hid)?;
         let drink_enc = read_linear(&mut f, emb_dim + DRINK_AUX_DIM, card_hid)?;
-        let end_emb = read_f32_vec(&mut f, card_hid)?;
+        let end_emb = read_weights(&mut f, card_hid)?;
 
         let trunk_in_dim = GLOBAL_DIM + card_hid * 5 + emb_dim * 2;
-        let trunk_in = read_linear(&mut f, trunk_in_dim, trunk_hid)?;
-        let trunk_ln = read_ln(&mut f, trunk_hid)?;
-        let res1 = ResBlock {
-            fc1: read_linear(&mut f, trunk_hid, trunk_hid)?,
-            ln1: read_ln(&mut f, trunk_hid)?,
-            fc2: read_linear(&mut f, trunk_hid, trunk_hid)?,
-            ln2: read_ln(&mut f, trunk_hid)?,
-        };
-        let res2 = ResBlock {
-            fc1: read_linear(&mut f, trunk_hid, trunk_hid)?,
-            ln1: read_ln(&mut f, trunk_hid)?,
-            fc2: read_linear(&mut f, trunk_hid, trunk_hid)?,
-            ln2: read_ln(&mut f, trunk_hid)?,
-        };
+        let trunk = StateTrunk::read(&mut f, trunk_in_dim, trunk_hid)?;
         let val_fc1 = read_linear(&mut f, trunk_hid, head_hid)?;
         let val_fc2 = read_linear(&mut f, head_hid, 1)?;
         let pol_state = read_linear(&mut f, trunk_hid, head_hid)?;
         let pol_act = read_linear(&mut f, card_hid, head_hid)?;
         let pol_out = read_linear(&mut f, head_hid, if has_adv_head { 2 } else { 1 })?;
 
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_MODEL: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            cache_epoch: NEXT_MODEL.fetch_add(1, Ordering::Relaxed),
             n_cards,
             n_drinks,
             n_enchs,
@@ -970,10 +1080,10 @@ impl GkNet {
             card_enc,
             drink_enc,
             end_emb,
-            trunk_in,
-            trunk_ln,
-            res1,
-            res2,
+            trunk,
+            quant_trunk: None,
+            cascade: None,
+            actor_switch: None,
             val_fc1,
             val_fc2,
             pol_state,
@@ -984,14 +1094,12 @@ impl GkNet {
     }
 
     #[inline]
-    fn encode_card(&self, vid: u16, feats: &[f32; CARD_FEAT_DIM], out: &mut [f32]) {
+    fn encode_card(&self, vid: u16, feats: &[f32; CARD_FEAT_DIM], inp: &mut [f32], out: &mut [f32]) {
         let id = (vid as usize).min(self.n_cards - 1);
         let emb = &self.emb_card[id * self.emb_dim..(id + 1) * self.emb_dim];
-        let mut inp = [0.0f32; 64]; // emb_dim (32) + CARD_FEAT_DIM (28) = 60 <= 64
-        let tot = self.emb_dim + CARD_FEAT_DIM;
         inp[..self.emb_dim].copy_from_slice(emb);
-        inp[self.emb_dim..tot].copy_from_slice(feats);
-        self.card_enc.forward(&inp[..tot], out);
+        inp[self.emb_dim..].copy_from_slice(feats);
+        self.card_enc.forward(inp, out);
         silu_inplace(out);
     }
 
@@ -1007,6 +1115,7 @@ impl GkNet {
     pub fn forward_v2(&self, st: &ExtractedState) -> (Vec<f32>, Vec<f32>, f32) {
         let ch = self.card_hid;
         let ed = self.emb_dim;
+        let mut card_input = vec![0.0; ed + CARD_FEAT_DIM];
 
         // Encode hand cards & compute mean + max pool
         let mut hand_h: Vec<Vec<f32>> = Vec::with_capacity(st.hand_ids.len());
@@ -1016,7 +1125,7 @@ impl GkNet {
             let inv = 1.0 / st.hand_ids.len() as f32;
             for (i, &vid) in st.hand_ids.iter().enumerate() {
                 let mut h = vec![0.0f32; ch];
-                self.encode_card(vid, &st.hand_feats[i], &mut h);
+                self.encode_card(vid, &st.hand_feats[i], &mut card_input, &mut h);
                 for k in 0..ch {
                     hand_mean[k] += h[k] * inv;
                     if h[k] > hand_max[k] {
@@ -1029,7 +1138,7 @@ impl GkNet {
             hand_max.fill(0.0);
         }
 
-        let pool_mean = |ids: &[u16], feats: &[[f32; CARD_FEAT_DIM]]| -> Vec<f32> {
+        let mut pool_mean = |ids: &[u16], feats: &[[f32; CARD_FEAT_DIM]]| -> Vec<f32> {
             let mut mean = vec![0.0f32; ch];
             if ids.is_empty() {
                 return mean;
@@ -1037,7 +1146,7 @@ impl GkNet {
             let inv = 1.0 / ids.len() as f32;
             let mut tmp = vec![0.0f32; ch];
             for (i, &vid) in ids.iter().enumerate() {
-                self.encode_card(vid, &feats[i], &mut tmp);
+                self.encode_card(vid, &feats[i], &mut card_input, &mut tmp);
                 for k in 0..ch {
                     mean[k] += tmp[k] * inv;
                 }
@@ -1085,11 +1194,8 @@ impl GkNet {
 
         let mut h = vec![0.0f32; self.trunk_hid];
         let mut buf = vec![0.0f32; self.trunk_hid];
-        self.trunk_in.forward(&trunk_x, &mut h);
-        self.trunk_ln.forward_inplace(&mut h);
-        silu_inplace(&mut h);
-        self.res1.forward_inplace(&mut h, &mut buf);
-        self.res2.forward_inplace(&mut h, &mut buf);
+        let mut out2 = vec![0.0; self.trunk_hid];
+        self.trunk.forward(&trunk_x, &mut h, &mut buf, &mut out2);
 
         // Value head
         let mut vh = vec![0.0f32; self.head_hid];
@@ -1108,7 +1214,6 @@ impl GkNet {
         let mut a_proj = vec![0.0f32; self.head_hid];
         let mut d_emb = vec![0.0f32; ch];
         let mut d_inp = vec![0.0f32; ed + DRINK_AUX_DIM];
-        let mut l_out = [0.0f32; 2];
 
         for i in 0..st.legal_actions.len() {
             let kind = st.legal_kinds[i];
@@ -1122,32 +1227,14 @@ impl GkNet {
                     }
                 }
                 1 => {
-                    let did = (st.legal_ids[i] as usize).min(self.n_drinks - 1);
-                    let emb = &self.emb_drink[did * ed..(did + 1) * ed];
-                    d_inp[..ed].copy_from_slice(emb);
-                    d_inp[ed] = st.global[0]; // turn / limit
-                    d_inp[ed + 1] = st.global[1]; // rem_turns / 12
-                    d_inp[ed + 2] = st.global[13]; // cur_permil / max_rem_permil
-                    d_inp[ed + 3] = st.global[32]; // total_drinks / 4
-                    self.drink_enc.forward(&d_inp, &mut d_emb);
-                    silu_inplace(&mut d_emb);
+                    self.encode_drink(st.legal_ids[i], &st.global, &mut d_inp, &mut d_emb);
                     &d_emb
                 }
                 _ => &self.end_emb,
             };
-            self.pol_act.forward(act_vec, &mut a_proj);
-            for k in 0..self.head_hid {
-                a_proj[k] = silu(s_proj[k] + a_proj[k]);
-            }
-            if self.has_adv_head {
-                self.pol_out.forward(&a_proj, &mut l_out[..2]);
-                logits.push(l_out[0]);
-                advs.push(l_out[1]);
-            } else {
-                self.pol_out.forward(&a_proj, &mut l_out[..1]);
-                logits.push(l_out[0]);
-                advs.push(0.0);
-            }
+            let [logit, adv] = self.policy_outputs(&s_proj, act_vec, &mut a_proj);
+            logits.push(logit);
+            advs.push(adv);
         }
 
         (logits, advs, ln_value)

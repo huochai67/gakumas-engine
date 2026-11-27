@@ -11,6 +11,7 @@
 //!     with a state-signature-verified monotonic anytime plan cache + self-healing re-anchoring to
 //!     `hydrated_base` so minor online simulator stat/upgrade diffs NEVER drop the locked deck order.
 use crate::problem::{build_loadout_template_engine, BenchMasterIndex};
+use engine_core::search::{route::improve_route, RecordedCommand};
 use engine_core::{arr, n, Engine};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -476,7 +477,7 @@ fn hand_upgrades_match_obs(eng: &Engine, obs: &Value) -> bool {
     }
     for (k, &c) in eng.pools.hand.iter().enumerate() {
         let card = eng.card(c);
-        let ou = obs_hand[k].get("u").and_then(Value::as_i64).unwrap_or(-1) as i32;
+        let ou = obs_hand[k].get("u").and_then(Value::as_i64).unwrap_or(0) as i32;
         if card.upgrade_count() != ou {
             return false;
         }
@@ -541,6 +542,39 @@ fn patch_minor_stats_inplace(eng: &mut Engine, obs: &Value) -> bool {
         }
     }
     resource_changed
+}
+
+/// Correct the gauges whose totals are public. Never rebuild the locked board from an
+/// unordered handout: card identities, RNG, grant provenance and item counters carry history.
+pub(crate) fn correct_public_gauges(locked: &mut Engine, public: &Engine) -> bool {
+    let mut changed = locked.full_power_point != public.full_power_point;
+    if changed {
+        locked.full_power_point = public.full_power_point;
+        locked.full_power_point_sum = locked.full_power_point_sum.max(public.full_power_point);
+    }
+    for (kind, timed) in [
+        ("concentration", false), ("review", false), ("enthusiastic", false), ("zeal", false),
+        ("antiDebuff", false), ("parameterBuff", true), ("parameterBuffPerTurn", true),
+    ] {
+        let total = |e: &Engine| if timed { e.status_turns(kind) } else { e.status_value(kind) };
+        let observed = total(public);
+        if total(locked) == observed { continue; }
+        changed = true;
+        if locked.count_statuses(kind) == 1 && public.count_statuses(kind) == 1 {
+            // Preserve when/how the status was granted; only its quantity was contradicted.
+            if timed {
+                locked.set_status_turns(kind, observed);
+            } else if let Some(row) = locked.statuses.iter_mut().find(|s| s.is_kind(kind)) {
+                row.set_value(observed);
+            }
+        } else {
+            // One stack may have expired or split. Copy this kind's observed rows, not
+            // unrelated or unobservable statuses such as a pending extra playable action.
+            locked.statuses.retain(|s| !s.is_kind(kind));
+            locked.statuses.extend(public.statuses.iter().filter(|s| s.is_kind(kind)).cloned());
+        }
+    }
+    changed
 }
 
 /// Strict match including core numeric stats so we know when `locked_engine` can keep `CachedPlan`
@@ -715,12 +749,13 @@ fn same_multiset(a: &[String], b: &[String]) -> bool {
 }
 
 #[derive(Clone, Default)]
-pub struct CachedPlan {
-    pub best_score: i32,
-    pub proven_optimal: bool,
-    pub expected_sig: Option<String>,
-    pub actions: VecDeque<i32>,
-    pub selects: VecDeque<Vec<Vec<usize>>>,
+struct CachedPlan {
+    best_score: i32,
+    proven_optimal: bool,
+    expected_sig: Option<String>,
+    searched_turn: Option<i32>,
+    commands_at_search: usize,
+    commands: VecDeque<RecordedCommand>,
 }
 
 fn engine_state_sig(eng: &Engine) -> String {
@@ -771,7 +806,7 @@ pub fn locked_code_to_obs_action(
 }
 
 /// Map a `UIObs` action value to the exact `Engine` action code using the fixed `ref_eng.drinks` layout.
-fn obs_action_to_engine_code(ref_eng: &Engine, obs: &Value, action: &Value) -> Option<i32> {
+pub(crate) fn obs_action_to_engine_code(ref_eng: &Engine, obs: &Value, action: &Value) -> Option<i32> {
     let op = action.get(0).and_then(Value::as_str)?;
     match op {
         "end" => Some(-1),
@@ -791,6 +826,16 @@ fn obs_action_to_engine_code(ref_eng: &Engine, obs: &Value, action: &Value) -> O
         }
         _ => None,
     }
+}
+
+pub(crate) fn public_root_codes(eng: &Engine, obs: &Value, legal: &[Value]) -> Vec<i32> {
+    let mut codes = Vec::with_capacity(legal.len());
+    for a in legal {
+        if let Some(c) = obs_action_to_engine_code(eng, obs, a) {
+            if !codes.contains(&c) { codes.push(c); }
+        }
+    }
+    codes
 }
 
 #[derive(Clone)]
@@ -848,7 +893,7 @@ pub struct SeedTracker {
     pending_action: Option<(i32, Vec<Vec<usize>>)>,
     locked_pre_select: Option<Engine>,
     last_filter_sig: String,
-    pub plan: CachedPlan,
+    plan: CachedPlan,
     pub active_selects: VecDeque<Vec<usize>>,
     pub scan_ms: f64,
 }
@@ -856,6 +901,14 @@ pub struct SeedTracker {
 impl SeedTracker {
     pub fn is_locked(&self) -> bool {
         self.locked_engine.is_some()
+    }
+
+    pub(crate) fn sync_public_gauges(&mut self, public: &Engine) {
+        if self.locked_engine.as_mut().is_some_and(|e| correct_public_gauges(e, public)) {
+            // The commands are still a candidate, not a priced suffix or an optimality proof.
+            self.plan.proven_optimal = false;
+            self.plan.searched_turn = None;
+        }
     }
 
     /// True when we hold the exact current-cycle deck order via self-healing re-anchor
@@ -891,6 +944,27 @@ impl SeedTracker {
         } else {
             self.candidates.len()
         }
+    }
+
+    /// A bounded sample of *already discovered* hypotheses, including when the opening
+    /// scan is incomplete. Validate each against the public state after our own history.
+    /// An incomplete bank is merely a proposal distribution, never evidence of a lock.
+    pub(crate) fn public_worlds(&self, obs: &Value, base: &Engine, count: usize, offset: u32, until: Instant) -> Vec<Engine> {
+        let n = self.candidates.len();
+        let Some(template) = self.template.as_ref().filter(|_| !self.failed && n >= 2) else { return Vec::new(); };
+        let attempts = n.min(count * 4);
+        let mut worlds = Vec::with_capacity(count.min(n));
+        for i in 0..attempts {
+            if worlds.len() == count || Instant::now() >= until { break; }
+            let (seed, burn) = self.candidates[(offset as usize % n + i * n / attempts) % n];
+            let Some(mut e) = instantiate_seed_engine(template, seed, burn) else { continue; };
+            if self.history.iter().any(|(a, sels)| e.step_with_selects(*a, sels.clone()).is_err()) { continue; }
+            if e.play_count == base.play_count && e.score_of() == base.score_of() && e.stamina == base.stamina
+                && e.block == base.block && engine_matches_obs(&e, obs) && hand_upgrades_match_obs(&e, obs) {
+                worlds.push(e);
+            }
+        }
+        worlds
     }
 
     fn setup_turn1_scan(&mut self, idx: &BenchMasterIndex, obs: &Value, loadout: &Value) {
@@ -1095,7 +1169,7 @@ impl SeedTracker {
         let threads = 24usize;
         let cursor = AtomicU64::new(st.next_seed);
         let end = st.end_seed;
-        let block_sz = 4_000_000u64;
+        let block_sz = if deadline.saturating_duration_since(t0) < Duration::from_millis(400) { 250_000 } else { 4_000_000 };
         let found: Arc<Mutex<Vec<(u32, u8)>>> = Arc::new(Mutex::new(Vec::new()));
 
         let slots = st.slots;
@@ -1362,11 +1436,12 @@ impl SeedTracker {
         obs: &Value,
         loadout: &Value,
         hydrated: &Engine,
+        scan_slice_ms: Option<u64>,
     ) {
         if self.failed {
             return;
         }
-        let deadline = Instant::now() + Duration::from_millis(STEP_SCAN_CAP_MS);
+        let deadline = Instant::now() + Duration::from_millis(scan_slice_ms.unwrap_or(STEP_SCAN_CAP_MS).min(STEP_SCAN_CAP_MS));
         let obs_turn = obs.pointer("/exam/turn").and_then(Value::as_i64).unwrap_or(1) as i32;
         let obs_hand_ids = extract_pool_ids(obs, "hand");
         let obs_deck_ids = extract_pool_ids(obs, "deck");
@@ -1538,7 +1613,10 @@ impl SeedTracker {
                         self.plan = CachedPlan::default();
                         self.active_selects.clear();
                     } else if let Some(ref mut exp) = self.plan.expected_sig {
-                        // Score-only rounding diff: update expected_sig so monotonic CachedPlan stays alive!
+                        // A correction changes the value of the suffix. Keep it as a candidate,
+                        // but reprice it before trusting its terminal score or proof.
+                        self.plan.searched_turn = None;
+                        self.plan.proven_optimal = false;
                         *exp = engine_state_sig(eng);
                     }
                 }
@@ -1776,6 +1854,28 @@ impl SeedTracker {
             return;
         }
 
+        // On a small belief set, replay is cheaper than making a false commitment. A search
+        // or hold can change draw order; the heuristic stream filter is not an exact test.
+        if scan_slice_ms.is_some() && self.candidates.len() <= 256 && Instant::now() < deadline {
+            let (mut hits, _, complete) =
+                self.filter_candidates_budgeted(&template, &self.candidates, 0, obs, deadline);
+            if complete {
+                hits.retain(|(_, _, e)| hand_upgrades_match_obs(e, obs)
+                    && e.score_of() == hydrated.score_of() && e.stamina == hydrated.stamina
+                    && e.block == hydrated.block && e.play_count == hydrated.play_count);
+                if hits.len() == 1 {
+                    let (sd, burn, board) = hits.pop().unwrap();
+                    self.commit_lock(sd, burn, Some(board), hydrated, obs, obs_turn, "public-replay");
+                    self.last_filter_sig = sig;
+                    return;
+                } else if !hits.is_empty() {
+                    self.candidates = hits.into_iter().map(|(sd, burn, _)| (sd, burn)).collect();
+                    self.last_filter_sig = sig;
+                    return;
+                }
+            }
+        }
+
         // Tier 1: Ultra-fast (<1ms) simulator-agnostic Draw-Stream & Remaining-Deck filter!
         let mut work_cands = self.candidates.clone();
         if !self.reshuffled_seen && deck_shrank {
@@ -1953,18 +2053,18 @@ impl SeedTracker {
         }
     }
 
-    /// Run monotonic pure-search Open-Info GNRPA on the locked exact `Engine` (ZERO NN!)
-    /// with strict state-signature verification so stale plans can NEVER corrupt decisions.
-    pub fn decide_locked_action(
+    /// Reconcile the public root with the cached continuation before paying for a new solve.
+    pub(crate) fn decide_locked_action(
         &mut self,
         obs: &Value,
         legal: &[Value],
         budget_ms: u64,
-        threads: usize,
-        level: u8,
-        inner_iter: usize,
+        cfg: &crate::policy::PimcConfig,
         rng_seed: u32,
-    ) -> Option<(Value, u64, i32)> {
+        nn: Option<&engine_core::search::NnGuidance<'_>>,
+    ) -> Option<(Value, u64, i32, bool)> {
+        let fast = cfg.mode == "seedlock-fast";
+        let (threads, level, inner_iter) = (cfg.threads, cfg.level, cfg.inner_iter);
         let eng = self.locked_engine.as_ref()?;
         let cur_sig = engine_state_sig(eng);
 
@@ -1974,64 +2074,55 @@ impl SeedTracker {
 
         let cache_valid_pre = self
             .plan
-            .actions
+            .commands
             .front()
-            .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
+            .and_then(|c| locked_code_to_obs_action(eng, c.action, obs, legal))
             .is_some();
 
-        // If exact tail solver already proved this plan globally optimal, execute immediately in 0ms!
-        let rollouts = if self.plan.proven_optimal && cache_valid_pre {
+        let same_turn = cache_valid_pre && self.plan.searched_turn == Some(eng.turn);
+        let reconsider = self.plan.commands.front().is_some_and(|c| c.action < -1)
+            || (legal.len() >= 3 && self.plan.commands_at_search.saturating_sub(self.plan.commands.len()) >= 3);
+        let reuse = cache_valid_pre && (self.plan.proven_optimal || (fast && same_turn && !reconsider));
+        let rollouts = if reuse {
             0u64
         } else {
-            let mut root_codes = Vec::with_capacity(legal.len());
-            for a in legal {
-                if let Some(code) = obs_action_to_engine_code(eng, obs, a) {
-                    if !root_codes.contains(&code) {
-                        root_codes.push(code);
-                    }
+            let root_codes = public_root_codes(eng, obs, legal);
+            if root_codes.is_empty() { return None; }
+            if fast {
+                let incumbent = if cache_valid_pre { self.plan.commands.make_contiguous() } else { &mut [] };
+                // Front-load the first locked decision. Later searches have a priced suffix;
+                // do not repay a cold-start allowance on every turn or every drink.
+                let slice = if same_turn { (budget_ms / 2).clamp(1, 140) }
+                    else if cache_valid_pre { budget_ms.min(300) } else { budget_ms };
+                let route = improve_route(eng, &root_codes, incumbent, slice, threads, level, inner_iter, rng_seed, nn)?;
+                self.plan.commands_at_search = route.commands.len();
+                self.plan.commands = route.commands.into();
+                self.plan.best_score = route.score;
+                self.plan.proven_optimal = route.exhaustive;
+                self.plan.searched_turn = Some(eng.turn);
+                route.rollouts
+            } else {
+                let res = engine_core::search::gnrpa_solve_board_filtered(
+                    eng, budget_ms, threads, level, inner_iter, rng_seed, Some(&root_codes),
+                );
+                let new_score = n(&res["score"]);
+                let proven = engine_core::b(&res["provenOptimal"]);
+                let actions = arr(&res["actions"]);
+                let new_valid = actions.first()
+                    .and_then(|c| locked_code_to_obs_action(eng, n(c), obs, legal)).is_some();
+                if new_valid && (!cache_valid_pre || new_score > self.plan.best_score || (proven && new_score >= self.plan.best_score)) {
+                    self.plan.best_score = new_score;
+                    self.plan.proven_optimal = proven;
+                    self.plan.commands = actions.iter().zip(arr(&res["selects"])).map(|(a, s)| RecordedCommand {
+                        action: n(a),
+                        selects: arr(s).iter().map(|sel| arr(sel).iter().map(|v| n(v).max(0) as usize).collect()).collect(),
+                    }).collect();
                 }
+                res["rollouts"].as_u64().unwrap_or(0)
             }
-            let res = engine_core::search::gnrpa_solve_board_filtered(
-                eng,
-                budget_ms,
-                threads,
-                level,
-                inner_iter,
-                rng_seed,
-                (!root_codes.is_empty()).then_some(root_codes.as_slice()),
-            );
-            let new_score = n(&res["score"]);
-            let proven = engine_core::b(&res["provenOptimal"]);
-            let r = res["rollouts"].as_u64().unwrap_or(0);
-            let new_actions: Vec<i32> = arr(&res["actions"]).iter().map(n).collect();
-            let new_selects: Vec<Vec<Vec<usize>>> = arr(&res["selects"])
-                .iter()
-                .map(|row| {
-                    arr(row)
-                        .iter()
-                        .map(|sel| arr(sel).iter().map(|v| n(v).max(0) as usize).collect())
-                        .collect()
-                })
-                .collect();
-
-            let new_valid = new_actions
-                .first()
-                .and_then(|&c| locked_code_to_obs_action(eng, c, obs, legal))
-                .is_some();
-
-            if new_valid && (!cache_valid_pre || new_score > self.plan.best_score || (proven && new_score >= self.plan.best_score)) {
-                self.plan.best_score = new_score;
-                self.plan.proven_optimal = proven;
-                self.plan.actions = new_actions.into_iter().collect();
-                self.plan.selects = new_selects.into_iter().collect();
-            } else if proven && cache_valid_pre && self.plan.best_score >= new_score {
-                self.plan.proven_optimal = true;
-            }
-            r
         };
 
-        let chosen_code = self.plan.actions.pop_front()?;
-        let step_sels = self.plan.selects.pop_front().unwrap_or_default();
+        let RecordedCommand { action: chosen_code, selects: step_sels } = self.plan.commands.pop_front()?;
         let obs_act = locked_code_to_obs_action(eng, chosen_code, obs, legal)?;
 
         let mut next_eng = eng.clone();
@@ -2044,7 +2135,19 @@ impl SeedTracker {
             self.plan.expected_sig = None;
         }
         self.active_selects = step_sels.into_iter().collect();
-        Some((obs_act, rollouts, self.plan.best_score))
+        Some((obs_act, rollouts, self.plan.best_score, reuse))
+    }
+
+    /// Consume every prompt, including forced ones. A mismatched choice invalidates the
+    /// remaining positional commands even when the next public hand happens to look identical.
+    pub(crate) fn planned_select(&mut self, legal: &[Value]) -> Option<Value> {
+        if let Some(picks) = self.active_selects.pop_front() {
+            let want = serde_json::json!(["select", picks]);
+            if legal.contains(&want) { return Some(want); }
+        }
+        self.plan = CachedPlan::default();
+        self.active_selects.clear();
+        None
     }
 
     /// Keep `expected_sig` advancing cleanly through forced (`legal.len() == 1`) steps.
@@ -2061,9 +2164,8 @@ impl SeedTracker {
             self.plan = CachedPlan::default();
             return;
         };
-        if self.plan.actions.front() == Some(&code) {
-            let _ = self.plan.actions.pop_front();
-            let step_sels = self.plan.selects.pop_front().unwrap_or_default();
+        if let Some(cmd) = self.plan.commands.pop_front().filter(|c| c.action == code) {
+            let step_sels = cmd.selects;
             let mut next_eng = eng.clone();
             if next_eng
                 .step_with_selects(code, step_sels.clone())

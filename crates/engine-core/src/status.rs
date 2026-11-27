@@ -424,6 +424,11 @@ impl Status {
     pub(crate) fn ticks_on_grant(&self) -> bool {
         self.truth & (Slot::TurnStartGrant.bit() | Slot::ItemGrant.bit()) != 0
     }
+    /// Native grant date and whether the first end-of-turn *does* decrement
+    /// duration. Public countdowns need both; a missing date is not turn zero.
+    pub fn grant_clock(&self) -> Option<(i32, bool)> {
+        Some((self.granted_turn_i64()?.try_into().ok()?, self.ticks_on_grant()))
+    }
     pub fn set_value(&mut self, v: i32) {
         self.canonical(Slot::Value);
         self.value = v
@@ -445,6 +450,17 @@ impl Status {
     pub(crate) fn mark_turn_start(&mut self) {
         self.canonical(Slot::TurnStartGrant);
         self.set_flag(Slot::TurnStartGrant, true);
+    }
+    /// Public reconstruction only: an individually witnessed direct grant does
+    /// not spend a turn immediately. Never change its amount, duration, or uses.
+    pub fn mark_observed_midturn(&mut self, turn: i32) -> bool {
+        if self.truth & Slot::ItemGrant.bit() != 0
+            || (self.granted_turn == i64::from(turn) && !self.ticks_on_grant()) { return false; }
+        self.canonical(Slot::GrantedTurn);
+        self.granted_turn = i64::from(turn);
+        self.canonical(Slot::TurnStartGrant);
+        self.set_flag(Slot::TurnStartGrant, false);
+        true
     }
     pub(crate) fn metamorphose(&mut self) {
         self.canonical(Slot::Kind);

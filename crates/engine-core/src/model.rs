@@ -589,7 +589,7 @@ impl Engine {
                 let slot = (-2_i64 - i as i64) as usize;
                 let drink = self.drinks.get(slot).ok_or("invalid drink slot")?;
                 let id = drink.id.clone();
-                self.use_drink(id.as_deref().unwrap_or(""))?;
+                self.consume_drink(id.as_deref().unwrap_or(""), Some(slot))?;
             }
         }
         self.verify_choices()

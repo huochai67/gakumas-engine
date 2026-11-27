@@ -5,6 +5,8 @@
 //!   - `obs` never contains RNG state, seed, or private engine handles.
 //!   - Every policy action is checked against `obs.legal`; illegal actions are rejected.
 //!   - Interactive `Select` prompts are handled via `SELECT_REQUIRED` replay-from-parent.
+pub mod open_route;
+
 use crate::problem::{build_problem_engine, BenchMasterIndex, BenchProblem, ProblemRuntimeMeta};
 use engine_core::{arr, n, s, Cell, Engine, R};
 use serde_json::{Map, Value};
@@ -223,6 +225,19 @@ impl LocalJudge {
         if self.engine.full_power_point > 0 {
             statuses.push(serde_json::json!(["full_power_point", self.engine.full_power_point, -1]));
         }
+        let mut costs = Vec::new();
+        let mut pcount = Vec::new();
+        for st in self.engine.statuses.iter() {
+            if st.search_id().is_empty() || !st.uses_truthy() { continue; }
+            let left = st.uses() - st.used();
+            if left <= 0 { continue; }
+            if st.is_kind("cardCostFix") && st.turns() >= 900 {
+                costs.push(serde_json::json!([st.search_id(), st.value(), left]));
+            } else if st.is_kind("effectPlayCountBuff") {
+                let duration = if st.turns() >= 900 { -1 } else { st.turns() };
+                pcount.push(serde_json::json!([st.search_id(), st.value(), left, duration]));
+            }
+        }
         for st in arr(&snap["statuses"]) {
             let kind = s(&st["kind"]);
             let val = n(&st["value"]);
@@ -313,6 +328,8 @@ impl LocalJudge {
             "drinks": drinks_expanded,
             "status": statuses,
             "ench": ench,
+            "costs": costs,
+            "pcount": pcount,
             "legal": legal,
         });
         if let Some(sel) = select_obj {

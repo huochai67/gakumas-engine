@@ -25,7 +25,7 @@ mod turn;
 pub use card::Card;
 pub use config::Config;
 pub use data::{Cell, Fields};
-pub use enchant_state::{Enchant, Enchantments};
+pub use enchant_state::{Enchant, Enchantments, ObservedEncores};
 pub use growth::CardCosts;
 pub use master::Master;
 pub use master_pack::{MasterPackHeader, MASTER_PACK_MAGIC, MASTER_PACK_VERSION};

@@ -423,16 +423,24 @@ impl Engine {
     }
     pub fn play_condition(&mut self, card: C) -> R<bool> {
         let mods = self.custom_operands(card)?;
-        let master = Arc::clone(&self.master);
+        self.play_condition_with(card, &mods)
+    }
+    pub(crate) fn play_condition_with(&mut self, card: C, mods: &Cell) -> R<bool> {
         let c = self.card(card);
-        let base = master.card(c.id(), c.upgrade_count());
+        let base = self.master.card(c.id(), c.upgrade_count());
         let swapped = arr(&mods["modifiers"])
             .iter()
             .find(|m| s(&m["growType"]).ends_with("PlayTriggerChange"))
             .map(|m| s(&m["triggerId"]))
             .filter(|id| !id.is_empty());
-        let id = swapped.unwrap_or(s(&base["playProduceExamTriggerId"]));
-        Ok(id.is_empty() || self.trigger_condition_met(master.trigger(id), None)?)
+        let id = swapped.unwrap_or_else(|| s(&base["playProduceExamTriggerId"]));
+        if id.is_empty() {
+            return Ok(true);
+        }
+        // Hold only this immutable trigger across a mutable (possibly random)
+        // search, not a reference count on the master shared by every worker.
+        let trigger = self.master.trigger(id).clone();
+        self.trigger_condition_met(&trigger, None)
     }
 
     pub fn register_enchant(&mut self, id: &str, opts: &Cell) -> R<Option<usize>> {
@@ -1289,18 +1297,29 @@ impl Engine {
         self.consume_effects(id, false, opts)
     }
     pub fn use_drink(&mut self, id: &str) -> R {
+        // ID-only replay commands consume the first live copy. Indexed commands
+        // already identify a particular bottle and must not look it up again.
+        let carried = self.drinks.iter().position(|d| d.uses > 0 && d.matches_id(id));
+        self.consume_drink(id, carried)
+    }
+
+    pub(crate) fn consume_drink(&mut self, id: &str, carried: Option<usize>) -> R {
         if self.is_finished() {
             return Err("exam already finished".into());
         }
         if self.master.row("ProduceDrink", id).is_null() {
             return Err(format!("drink {id} not in master data"));
         }
-        let carried = self.drinks.iter().position(|d| d.matches_id(id));
-        if !self.drinks.is_empty() {
-            let i = carried.ok_or_else(|| format!("drink {id} is not in this run's inventory"))?;
+        if let Some(i) = carried {
             if self.drinks[i].uses <= 0 {
                 return Err(format!("drink {id} already used"));
             }
+        } else if !self.drinks.is_empty() {
+            return Err(if self.drinks.iter().any(|d| d.matches_id(id)) {
+                format!("drink {id} already used")
+            } else {
+                format!("drink {id} is not in this run's inventory")
+            });
         }
         let deferred = std::mem::replace(&mut self.x.defer_score_limit, true);
         self.x.using_drink = true;

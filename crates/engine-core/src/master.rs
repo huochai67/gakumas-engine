@@ -1,4 +1,5 @@
 use crate::effects::{EffectProgram, EffectView};
+use crate::growth::BaseCosts;
 use crate::*;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,6 +15,7 @@ struct Table {
 }
 struct Form {
     row: usize,
+    costs: Option<BaseCosts>,
     custom: usize,
     plays: Range<usize>,
     effects: OnceLock<Cell>,
@@ -97,6 +99,7 @@ pub struct Master {
     pub(crate) rules: Cell,
     empty_custom: Cell,
     pub(crate) selection: OnceLock<crate::selection::SelectionTables>,
+    boundary_only_full_power: OnceLock<bool>,
 }
 
 pub(crate) fn grow_modifier(row: &Cell) -> Cell {
@@ -290,6 +293,7 @@ impl Master {
             }));
             forms.push(Form {
                 row: i,
+                costs: BaseCosts::compile(row),
                 plays: start..play_indices.len(),
                 custom,
                 effects: OnceLock::new(),
@@ -338,6 +342,7 @@ impl Master {
             rules: pack["rules"].take(),
             empty_custom: data!({"effects":[],"candidates":[],"modifiers":[],"ambiguous":false}),
             selection: OnceLock::new(),
+            boundary_only_full_power: OnceLock::new(),
         })
     }
     fn named_table(&self, name: &str) -> Option<&Table> {
@@ -352,6 +357,41 @@ impl Master {
         self.named_table(table)
             .map(|t| t.rows.as_ref())
             .unwrap_or_default()
+    }
+    /// Can a program originating in this pack enter FullPower without the
+    /// turn-boundary transition? An unreferenced effect definition is not an
+    /// executable root. Callers must separately exclude externally bound
+    /// timers and arbitrary inline scene actions.
+    pub fn excludes_free_full_power_entry(&self) -> bool {
+        fn direct(v: &Cell) -> bool {
+            matches!(v.as_str(), Some("ExamFullPower" | "ProduceExamEffectType_ExamFullPower"))
+        }
+        fn mentions(v: &Cell, ids: &[&str]) -> bool {
+            match v {
+                Cell::String(s) => ids.contains(&s.as_ref()),
+                Cell::Array(a) => a.iter().any(|x| mentions(x, ids)),
+                Cell::Object(o) => o.iter().any(|(k, x)| {
+                    (matches!(k, "effectType" | "EffectType") && direct(x)) || mentions(x, ids)
+                }),
+                _ => false,
+            }
+        }
+        *self.boundary_only_full_power.get_or_init(|| {
+            let definition = |r: &Cell| direct(&r["effectType"]) || direct(&r["EffectType"]);
+            let mut ids = Vec::new();
+            for row in self.effect_table.rows.iter().filter(|r| definition(r)) {
+                let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else { return false };
+                ids.push(id);
+            }
+            let effects_safe = self.effect_table.rows.iter().all(|row| {
+                if !definition(row) { return !mentions(row, &ids); }
+                row.as_object().is_some_and(|o| o.iter().all(|(k, v)| {
+                    matches!(k, "id" | "effectType" | "EffectType") || !mentions(v, &ids)
+                }))
+            });
+            effects_safe && [&self.card_table, &self.item_table].into_iter().chain(self.tables.values())
+                .all(|table| table.rows.iter().all(|row| !mentions(row, &ids)))
+        })
     }
     pub fn row(&self, table: &str, id: &str) -> &Cell {
         self.named_table(table)
@@ -399,6 +439,11 @@ impl Master {
         self.form(id, up)
             .map(|f| &self.card_table.rows[f.row])
             .unwrap_or(&Cell::Null)
+    }
+    pub(crate) fn base_costs(&self, card: &Card) -> BaseCosts {
+        self.form(card.id(), card.upgrade_count())
+            .and_then(|f| f.costs)
+            .unwrap_or_else(|| BaseCosts::missing(card))
     }
     pub fn card_can_upgrade(&self, id: &str, up: i32) -> Option<bool> {
         let forms = self.cards.get(id)?;
