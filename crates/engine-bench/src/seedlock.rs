@@ -553,7 +553,7 @@ pub(crate) fn correct_public_gauges(locked: &mut Engine, public: &Engine) -> boo
         locked.full_power_point_sum = locked.full_power_point_sum.max(public.full_power_point);
     }
     for (kind, timed) in [
-        ("concentration", false), ("review", false), ("enthusiastic", false), ("zeal", false),
+        ("concentration", false), ("review", false), ("enthusiastic", false),
         ("antiDebuff", false), ("parameterBuff", true), ("parameterBuffPerTurn", true),
     ] {
         let total = |e: &Engine| if timed { e.status_turns(kind) } else { e.status_value(kind) };
@@ -573,6 +573,18 @@ pub(crate) fn correct_public_gauges(locked: &mut Engine, public: &Engine) -> boo
             locked.statuses.retain(|s| !s.is_kind(kind));
             locked.statuses.extend(public.statuses.iter().filter(|s| s.is_kind(kind)).cloned());
         }
+    }
+    // Anomaly zeal (`熱意`) splits across turn-local `gimmick_zeal` and multi-turn `zeal`
+    // statuses; compare the combined active total so turn-local zeal is never double-counted
+    // or turned into a permanent status.
+    let locked_zeal = locked.status_value("zeal") + locked.gimmick_zeal;
+    let public_zeal = public.status_value("zeal") + public.gimmick_zeal;
+    if locked_zeal != public_zeal {
+        changed = true;
+        locked.gimmick_zeal = public.gimmick_zeal;
+        locked.statuses.retain(|s| !s.is_kind("zeal"));
+        locked.statuses.extend(public.statuses.iter().filter(|s| s.is_kind("zeal")).cloned());
+        locked.gimmick_enthusiastic = locked.gimmick_zeal + locked.status_value("zeal");
     }
     changed
 }
@@ -2479,5 +2491,39 @@ mod tests {
             ],
         );
         assert_eq!(match_revealed_select_indices(&opt_prompt, &added2), Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn correct_public_gauges_respects_turn_local_gimmick_zeal_without_doubling() {
+        let mut tables = engine_core::data!({});
+        for &name in engine_core::master_pack::REQUIRED_TABLES {
+            tables[name] = engine_core::data!([]);
+        }
+        let master = Arc::new(
+            engine_core::Master::from_pack(engine_core::data!({"version":2,"rules":{},"tables":tables}))
+                .unwrap(),
+        );
+        let mut locked = engine_core::search::hydrate_obs_engine(
+            Arc::clone(&master),
+            engine_core::data!({"gimmickZeal": 111}),
+        )
+        .unwrap();
+        let mut public = engine_core::search::hydrate_obs_engine(
+            master,
+            engine_core::data!({"gimmickZeal": 111}),
+        )
+        .unwrap();
+        assert_eq!(locked.gimmick_zeal, 111);
+        assert_eq!(locked.gimmick_enthusiastic, 111);
+        assert!(!correct_public_gauges(&mut locked, &public));
+        assert_eq!(locked.gimmick_zeal, 111);
+        assert_eq!(locked.status_value("zeal"), 0);
+
+        // If public reports a different turn-local zeal, update `gimmick_zeal` cleanly without adding a permanent status.
+        public.gimmick_zeal = 90;
+        assert!(correct_public_gauges(&mut locked, &public));
+        assert_eq!(locked.gimmick_zeal, 90);
+        assert_eq!(locked.gimmick_enthusiastic, 90);
+        assert_eq!(locked.status_value("zeal"), 0);
     }
 }

@@ -252,6 +252,9 @@ impl LocalJudge {
                 statuses.push(serde_json::json!([uobs_name, wire_val, wire_turns]));
             }
         }
+        if self.engine.gimmick_zeal > 0 {
+            statuses.push(serde_json::json!(["enthusiastic", self.engine.gimmick_zeal, -1]));
+        }
 
         let cur_turn = self.engine.turn;
         let ench: Vec<Value> = self

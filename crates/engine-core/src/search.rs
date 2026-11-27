@@ -854,6 +854,7 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
     let base_plays_spent = n(&take_field(&mut spec, "basePlaysSpent"));
     let fpp = n(&take_field(&mut spec, "fullPowerPoint"));
     let fpp_sum = n(&take_field(&mut spec, "fullPowerPointSum"));
+    let gimmick_zeal = n(&take_field(&mut spec, "gimmickZeal")).max(0);
     let want_playable_total = n(&take_field(&mut spec, "wantPlayableTotal"));
 
     let mut e = Engine::new(master, spec)?;
@@ -934,6 +935,8 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
     for st in raw_statuses {
         e.statuses.push(Status::from_cell(&st));
     }
+    e.gimmick_zeal = gimmick_zeal;
+    e.gimmick_enthusiastic = gimmick_zeal + e.status_value("zeal");
     if want_playable_total > 0 {
         let base_cap = e.playable_this_turn();
         if want_playable_total > base_cap {

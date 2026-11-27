@@ -714,6 +714,7 @@ fn build_board_spec(
     };
 
     let mut fpp = 0i32;
+    let mut gimmick_zeal = 0i32;
     let mut raw_statuses: Vec<Value> = Vec::new();
     let mut param_buff_idx: Option<usize> = None;
     if let Some(st_list) = obs.get("status").and_then(Value::as_array) {
@@ -723,6 +724,12 @@ fn build_board_spec(
             let raw_turns = st.get(2).and_then(Value::as_i64);
             if name == "full_power_point" {
                 fpp += raw_val.round() as i32;
+                continue;
+            }
+            if name == "enthusiastic" && raw_turns.is_none_or(|t| t < 0 || t > 999) {
+                // UIObs reports turn-local Anomaly zeal (`熱意`, resets at turn end) with
+                // `turns = -1`; store it in `gimmick_zeal`, NEVER as a 999-turn permanent status!
+                gimmick_zeal += raw_val.round() as i32;
                 continue;
             }
             if name == "extra_turn" {
@@ -878,6 +885,7 @@ fn build_board_spec(
         "totalConsumeStamina": tracked.total_consume_stamina,
         "fullPowerPoint": fpp,
         "fullPowerPointSum": fpp.max(tracked.full_power_point_sum),
+        "gimmickZeal": gimmick_zeal,
         "wantPlayableTotal": plays + playable,
         "rawStatuses": raw_statuses,
         "activeEnchants": active_enchants,

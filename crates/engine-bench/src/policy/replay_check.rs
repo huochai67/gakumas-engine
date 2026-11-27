@@ -141,7 +141,13 @@ fn check_impl(idx: &BenchMasterIndex, loadout: &Value, replay: &Value, screen: b
                 for st in states {
                     let Some(name) = st[0].as_str() else { continue; };
                     let Some(spec) = status_spec(name) else { continue; };
-                    let total = |e: &Engine| if spec.duration_kind { e.status_turns(spec.kind) } else { e.status_value(spec.kind) };
+                    let total = |e: &Engine| if spec.duration_kind {
+                        e.status_turns(spec.kind)
+                    } else if spec.kind == "zeal" {
+                        e.status_value("zeal") + e.gimmick_zeal
+                    } else {
+                        e.status_value(spec.kind)
+                    };
                     let (a, b) = (total(&model), total(&public));
                     if a != b { status_drift.insert(name.to_owned(), serde_json::json!([a, b])); }
                 }
