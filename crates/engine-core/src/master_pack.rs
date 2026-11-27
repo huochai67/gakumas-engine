@@ -50,6 +50,7 @@ pub const OPTIONAL_TABLES: &[&str] = &[
     "MemoryAbility",
     "ProduceSkill",
     "ProduceStepAuditionDifficulty",
+    "ProduceExamBattleNpcGroup",
 ];
 
 #[derive(Debug, Clone)]

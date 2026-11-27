@@ -22,6 +22,22 @@ thread_local! {
     static PICKS: RefCell<Picks> = RefCell::new(Picks::default());
 }
 
+pub(super) fn record_fixed_select(picked: &[usize]) {
+    PICKS.with_borrow_mut(|p| p.actual.push(picked.to_vec()));
+}
+
+pub(super) fn clear_and_take_fixed_selects(clear_only: bool) -> Vec<Vec<usize>> {
+    PICKS.with_borrow_mut(|p| {
+        p.hint.clear();
+        if clear_only {
+            p.actual.clear();
+            Vec::new()
+        } else {
+            std::mem::take(&mut p.actual)
+        }
+    })
+}
+
 pub(super) fn select(n: usize, lo: usize, hi: usize) -> Vec<usize> {
     PICKS.with_borrow_mut(|p| {
         let hint = p.hint.get(p.actual.len()).filter(|h| {
@@ -222,11 +238,102 @@ pub fn solve_opening(base: &mut Engine, budget_ms: u64, threads: usize, level: u
     improve_route(base, &legal, &[], budget_ms, threads, level, inner, search_seed, nn)
 }
 
+/// Fast single-thread evaluation of one forced root action on one world:
+/// 1) Steps the forced root action ONCE (resolving any root `SELECT_REQUIRED` non-adaptively
+///    so hidden-deck selects like `DeckGrave -> Hold` cannot be clairvoyantly cherry-picked).
+/// 2) Seeds from a GKNet teacher trajectory (~2ms) to get a warm `PolicyMap` prior, then runs
+///    GNRPA (`level=1` on tight slices) from that warm prior so complex multi-play turns are
+///    properly valued instead of being starved by random level-2 rollouts.
+pub(super) fn eval_action_fast(
+    world: &Engine,
+    forced_action: i32,
+    nn: &NnGuidance<'_>,
+    seed: u32,
+    level: u8,
+    inner_iter: usize,
+    deadline: Instant,
+) -> Option<(i32, u64, u64)> {
+    let mut rng = if seed == 0 { 0x6d2b_79f5 } else { seed };
+    PICKS.with_borrow_mut(|p| {
+        p.rng = sample_u32(&mut rng);
+        p.hint.clear();
+        p.actual.clear();
+    });
+    // Step the forced root action once. If it triggers SELECT_REQUIRED (e.g. DeckGrave Hold),
+    // `select_live = true` with `LIVE_SELECT = None` resolves it via one fair uniform draw
+    // (`route::select`) without letting NRPA adapt to cherry-pick hidden deck cards.
+    let mut child = world.clone();
+    child.select_live = true;
+    if child.step(forced_action).is_err() {
+        return None;
+    }
+    child.select_live = false;
+    if child.is_finished() {
+        return Some((child.score_of(), 1, 1));
+    }
+
+    let mut legal = Vec::with_capacity(12);
+    legal_actions_into(&mut child, &mut legal);
+    let mut best_score = i32::MIN;
+    let mut rollouts = 0u64;
+    let mut steps = 1u64;
+    let mut warm: Option<PolicyMap> = None;
+
+    if let Some(t) = teacher(&child, &legal, nn, &mut rng, false, deadline) {
+        best_score = t.rank.score;
+        rollouts += 1;
+        steps += t.commands.len() as u64;
+        // Moderate warm prior (1.4 instead of 2.8) so GNRPA keeps the NN combo backbone
+        // while remaining free to discover superior lines in this specific world.
+        let mut p: PolicyMap = HashMap::with_hasher(BuildHasherDefault::default());
+        for (b, c) in t.before.iter().zip(&t.commands) {
+            p.insert(move_code(b, c.action), 1.4);
+        }
+        warm = Some(p);
+    }
+
+    let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+    if rem_ms >= 3 {
+        let (eff_level, eff_inner) = if rem_ms < 90 {
+            (1u8, inner_iter.clamp(8, 16))
+        } else {
+            (level.clamp(1, 2), inner_iter.clamp(8, 20))
+        };
+        let (line, st) = search_world_gnrpa_cfg(
+            &child,
+            sample_u32(&mut rng),
+            deadline,
+            eff_level,
+            eff_inner,
+            1.0,
+            None,
+            warm.as_ref(),
+        );
+        rollouts += st.rollouts;
+        steps += st.steps;
+        if line.rank.score > best_score {
+            best_score = line.rank.score;
+        }
+    }
+    (best_score > i32::MIN).then_some((best_score, rollouts, steps))
+}
+
 /// Validate the old suffix on *this* root. Some workers explore from scratch with GNRPA;
 /// all hill-climb a terminal line by mutating a window and repairing the remaining turns.
 #[allow(clippy::too_many_arguments)]
 pub fn improve_route(base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
                      level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>) -> Option<RouteResult> {
+    improve_route_with_auto_hold(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, None)
+}
+
+/// Same as `improve_route`, with optional `online_auto_deck_hold = Some(initial_deck_len)`
+/// to model hosted `gakumas.wiki` deterministic `Deck`/`DeckGrave -> Hold` auto-selection.
+#[allow(clippy::too_many_arguments)]
+pub fn improve_route_with_auto_hold(
+    base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
+    level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
+) -> Option<RouteResult> {
+    let _adh_main = AutoDeckHoldGuard::set(online_auto_deck_hold);
     let start = Instant::now();
     let budget = Duration::from_millis(budget_ms);
     let deadline = start + budget;
@@ -255,6 +362,7 @@ pub fn improve_route(base: &Engine, legal: &[i32], incumbent: &[RecordedCommand]
         if slot.as_ref().is_none_or(|old| g.rank > old.rank) { *slot = Some(Arc::clone(g)); }
     };
     let run = |ti: usize| {
+        let _adh = AutoDeckHoldGuard::set(online_auto_deck_hold);
         let mut rng = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
         let mut rollouts = 0;
         let mut local = initial.clone();

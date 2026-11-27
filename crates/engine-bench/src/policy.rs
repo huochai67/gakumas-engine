@@ -1156,14 +1156,11 @@ pub fn decide_action(
     }
 
     let (mut base, legal_int, int_to_obs) = hydrate_with_shadow(idx, obs, loadout, tracked)?;
-    let retired_before = tracked.public_guard.retired();
-    if fast && !retired_before && tracked.seed_tracker.locked_engine.as_ref()
-        .is_some_and(|board| !public_guard::agrees_with_screen(board, obs)) {
-        tracked.public_guard.retire("public-contradiction");
-    }
 
     // Both seed modes use the public tracker; fast shares each decision between
     // synchronization and play rather than charging a separate opening budget.
+    // Run `sync_obs` BEFORE screen-agreement checks so `seedlock` can resolve
+    // unprompted Deck/DeckGrave holds, auto-recover false locks, and re-lock reshuffles.
     if cfg.uses_seed() && (!fast || !tracked.public_guard.retired()) {
         let scan_slice = fast.then(|| cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64) * 2 / 3);
         tracked.seed_tracker.sync_obs(idx, obs, loadout, &base, scan_slice);
@@ -1171,11 +1168,22 @@ pub fn decide_action(
             tracked.seed_tracker.sync_public_gauges(&base);
         }
     }
+    let retired_before = tracked.public_guard.retired();
+    if fast && !retired_before && tracked.seed_tracker.locked_engine.as_ref()
+        .is_some_and(|board| !public_guard::agrees_with_screen(board, obs)) {
+        tracked.public_guard.retire("public-contradiction");
+    }
     let public_cause = if cfg.mode == "public-tree" {
         Some("screen")
     } else if fast {
-        tracked.public_guard.route_veto(base.turn, tracked.seed_tracker.is_locked(),
-            tracked.seed_tracker.reanchor_count != 0, tracked.seed_tracker.failed)
+        if tracked.public_guard.retired() {
+            tracked.public_guard.route_veto(base.turn, tracked.seed_tracker.is_locked(), false, tracked.seed_tracker.failed)
+        } else if tracked.seed_tracker.failed {
+            tracked.public_guard.retire("model-exhausted");
+            Some("model-exhausted")
+        } else {
+            None
+        }
     } else { None };
     if !retired_before && tracked.public_guard.retired() {
         // Stop updating the rejected prediction, its cache and any pending Select hints.
@@ -1296,8 +1304,18 @@ pub fn decide_action(
             if !codes.is_empty() {
                 let seeds = world_seeds(world_rng, proposals.len());
                 let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).clamp(1, 240);
-                let r = engine_core::search::choose_on_world_bank(&proposals, &seeds, &codes, remaining, cfg.threads,
-                    cfg.level, cfg.inner_iter, nn_guidance.as_ref(), "belief")?;
+                let r = engine_core::search::choose_on_world_bank_with_auto_hold(
+                    &proposals,
+                    &seeds,
+                    &codes,
+                    remaining,
+                    cfg.threads,
+                    cfg.level,
+                    cfg.inner_iter,
+                    nn_guidance.as_ref(),
+                    "belief",
+                    tracked.seed_tracker.online_auto_deck_hold(),
+                )?;
                 if let Some(action) = crate::seedlock::locked_code_to_obs_action(&proposals[0], n(&r["action"]), obs, legal) {
                     return Ok(Decision {
                         action, rollouts: r["rollouts"].as_u64().unwrap_or(0), early_stop: false,

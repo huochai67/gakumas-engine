@@ -11,7 +11,7 @@
 //!     with a state-signature-verified monotonic anytime plan cache + self-healing re-anchoring to
 //!     `hydrated_base` so minor online simulator stat/upgrade diffs NEVER drop the locked deck order.
 use crate::problem::{build_loadout_template_engine, BenchMasterIndex};
-use engine_core::search::{route::improve_route, RecordedCommand};
+use engine_core::search::RecordedCommand;
 use engine_core::{arr, n, Engine};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -760,16 +760,25 @@ struct CachedPlan {
 
 fn engine_state_sig(eng: &Engine) -> String {
     let mut s = format!(
-        "{}|{}|{}|{}|{}|{}|{}|",
+        "{}|{}|{}|{}|{}|{}|{}|{}|",
         eng.turn,
         eng.score_of(),
         eng.stamina,
         eng.block,
         eng.play_count,
+        eng.stance.ty,
         eng.pools.deck.len(),
         eng.pools.grave.len(),
     );
     for &c in &eng.pools.hand {
+        let card = eng.card(c);
+        s.push_str(card.id());
+        s.push(':');
+        s.push_str(&card.upgrade_count().to_string());
+        s.push(',');
+    }
+    s.push('|');
+    for &c in &eng.pools.hold {
         let card = eng.card(c);
         s.push_str(card.id());
         s.push(':');
@@ -821,7 +830,8 @@ pub(crate) fn obs_action_to_engine_code(ref_eng: &Engine, obs: &Value, action: &
             ref_eng
                 .drinks
                 .iter()
-                .position(|d| d.id() == did)
+                .position(|d| d.uses > 0 && d.id() == did)
+                .or_else(|| ref_eng.drinks.iter().position(|d| d.id() == did))
                 .map(|di| -2 - di as i32)
         }
         _ => None,
@@ -856,6 +866,123 @@ struct Turn1ScanState {
     draw_cnt: usize,
 }
 
+#[derive(Clone)]
+struct HistoryStep {
+    action: i32,
+    selects: Vec<Vec<usize>>,
+    /// Cards newly observed in `obs.hold` immediately after an action that completed
+    /// without emitting a `select` prompt (e.g. online auto-resolved Deck/DeckGrave holds).
+    revealed_hold: Vec<(String, i32)>,
+}
+
+fn extract_pool_faces(obs: &Value, key: &str) -> Vec<(String, i32)> {
+    obs.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    let id = c.get("id").and_then(Value::as_str)?;
+                    let up = c.get("u").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    Some((id.to_owned(), up))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Multiset difference `after - before`: cards newly added to a pool.
+fn diff_added_faces(before: &[(String, i32)], after: &[(String, i32)]) -> Vec<(String, i32)> {
+    if after.len() <= before.len() {
+        return Vec::new();
+    }
+    let mut rem: HashMap<(&str, i32), usize> = HashMap::new();
+    for (id, up) in before {
+        *rem.entry((id.as_str(), *up)).or_insert(0) += 1;
+    }
+    let mut added = Vec::new();
+    for (id, up) in after {
+        if let Some(cnt) = rem.get_mut(&(id.as_str(), *up)) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        added.push((id.clone(), *up));
+    }
+    added
+}
+
+/// Match `revealed` target `(id, up)` cards against a `SELECT_REQUIRED` prompt's `candidates`.
+fn match_revealed_select_indices(prompt: &Value, revealed: &[(String, i32)]) -> Option<Vec<usize>> {
+    let cands = prompt.get("candidates").and_then(Value::as_array)?;
+    let min = prompt.get("min").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let max = prompt.get("max").and_then(Value::as_u64).unwrap_or(min as u64).max(min as u64) as usize;
+    if revealed.is_empty() || max == 0 {
+        return None;
+    }
+    let mut used = vec![false; cands.len()];
+    let mut picks = Vec::new();
+    for (want_id, want_up) in revealed {
+        if picks.len() >= max {
+            break;
+        }
+        // Prefer exact `(id, upgradeCount)` match; fallback to `id`-only match.
+        let pos = cands
+            .iter()
+            .enumerate()
+            .position(|(i, c)| {
+                !used[i]
+                    && c.get("id").and_then(Value::as_str) == Some(want_id.as_str())
+                    && c.get("upgradeCount").and_then(Value::as_i64).unwrap_or(0) as i32 == *want_up
+            })
+            .or_else(|| {
+                cands
+                    .iter()
+                    .enumerate()
+                    .position(|(i, c)| !used[i] && c.get("id").and_then(Value::as_str) == Some(want_id.as_str()))
+            });
+        if let Some(idx) = pos {
+            used[idx] = true;
+            picks.push(idx);
+        }
+    }
+    if picks.len() >= min && picks.len() <= max {
+        Some(picks)
+    } else {
+        None
+    }
+}
+
+/// Replay a recorded history step on `eng`. If the action triggers `SELECT_REQUIRED` locally
+/// because the live server auto-resolved a Deck/DeckGrave hold without prompting, patch the
+/// select index using `step.revealed_hold` and re-execute cleanly from the pre-action board.
+fn replay_step_resilient(eng: &mut Engine, step: &HistoryStep) -> bool {
+    if step.revealed_hold.is_empty() {
+        return eng.step_with_selects(step.action, step.selects.clone()).is_ok();
+    }
+    let orig = eng.clone();
+    let mut sels = step.selects.clone();
+    for _ in 0..2 {
+        match eng.step_with_selects(step.action, sels.clone()) {
+            Ok(()) => return true,
+            Err(msg) => {
+                let Some(json_str) = msg.strip_prefix("SELECT_REQUIRED ") else {
+                    return false;
+                };
+                let Ok(prompt) = serde_json::from_str::<Value>(json_str) else {
+                    return false;
+                };
+                let Some(picks) = match_revealed_select_indices(&prompt, &step.revealed_hold) else {
+                    return false;
+                };
+                sels.push(picks);
+                *eng = orig.clone();
+            }
+        }
+    }
+    eng.step_with_selects(step.action, sels).is_ok()
+}
+
 #[derive(Clone, Default)]
 pub struct SeedTracker {
     pub online_hosted: bool,
@@ -880,6 +1007,7 @@ pub struct SeedTracker {
     last_obs_deck_len: usize,
     last_obs_grave_len: usize,
     prev_obs_hand_ids: Vec<String>,
+    prev_obs_hold_faces: Vec<(String, i32)>,
     exact_grave_order: Vec<String>,
     cycle_base_rng: u32,
     reshuffle_cands: Vec<(Vec<String>, u32)>,
@@ -889,9 +1017,10 @@ pub struct SeedTracker {
     // Candidate pool & replay state
     candidates: Vec<(u32, u8)>,
     backup_candidates: Vec<(u32, u8)>,
-    history: Vec<(i32, Vec<Vec<usize>>)>,
+    history: Vec<HistoryStep>,
     pending_action: Option<(i32, Vec<Vec<usize>>)>,
     locked_pre_select: Option<Engine>,
+    locked_needs_select_resolve: bool,
     last_filter_sig: String,
     plan: CachedPlan,
     pub active_selects: VecDeque<Vec<usize>>,
@@ -901,6 +1030,10 @@ pub struct SeedTracker {
 impl SeedTracker {
     pub fn is_locked(&self) -> bool {
         self.locked_engine.is_some()
+    }
+
+    pub(crate) fn online_auto_deck_hold(&self) -> Option<usize> {
+        (self.online_hosted && self.deck_len > 0).then_some(self.deck_len)
     }
 
     pub(crate) fn sync_public_gauges(&mut self, public: &Engine) {
@@ -958,7 +1091,7 @@ impl SeedTracker {
             if worlds.len() == count || Instant::now() >= until { break; }
             let (seed, burn) = self.candidates[(offset as usize % n + i * n / attempts) % n];
             let Some(mut e) = instantiate_seed_engine(template, seed, burn) else { continue; };
-            if self.history.iter().any(|(a, sels)| e.step_with_selects(*a, sels.clone()).is_err()) { continue; }
+            if self.history.iter().any(|step| !replay_step_resilient(&mut e, step)) { continue; }
             if e.play_count == base.play_count && e.score_of() == base.score_of() && e.stamina == base.stamina
                 && e.block == base.block && engine_matches_obs(&e, obs) && hand_upgrades_match_obs(&e, obs) {
                 worlds.push(e);
@@ -1044,10 +1177,9 @@ impl SeedTracker {
             is_init.push(if ini { 1u8 } else { 0u8 });
         }
         let has_any_init = is_init.iter().any(|&x| x != 0);
-        // Exact stage-aware `burn_k = slots + num_rivals * limit_turn` (emp. verified live on gakumas.wiki):
-        //   - final (produce-007 & produce-008): 2 rivals (burn=33 for T=12)
-        //   - produce-008 mid1 (T=9): 2 rivals (burn=24)
-        //   - produce-007 mid1 (T=10) & mid2 (T=12): 5 rivals (burn=57 / burn=69)
+        // Exact stage-aware `burn_k = slots + num_rivals * limit_turn` (verified against Master NPC groups):
+        //   - produce-008 (H.I.F main1/main2): 2 rivals (burn=24 for T=9, burn=33 for T=12)
+        //   - produce-007 (H.I.F sel1/sel2/sel3, incl. AUDITION_FINAL!): 5 rivals (burn=57 for T=10, burn=69 for T=12)
         //   - LocalJudge (offline): burn=7
         let prod_id = obs
             .pointer("/exam/produce")
@@ -1059,26 +1191,37 @@ impl SeedTracker {
             .and_then(Value::as_str)
             .or_else(|| obs.pointer("/exam/step").and_then(Value::as_str))
             .unwrap_or("");
-        let rivals_list: &[usize] = if round.eq_ignore_ascii_case("final")
-            || round.eq_ignore_ascii_case("AUDITION_FINAL")
-            || prod_id == "produce-008"
-        {
-            &[2]
-        } else if prod_id == "produce-007"
-            && (round.eq_ignore_ascii_case("mid1")
-                || round.eq_ignore_ascii_case("mid2")
-                || round.eq_ignore_ascii_case("AUDITION_MID1")
-                || round.eq_ignore_ascii_case("AUDITION_MID2"))
-        {
+        let idol_id = loadout
+            .get("idol_card_id")
+            .and_then(Value::as_str)
+            .or_else(|| obs.pointer("/exam/idol").and_then(Value::as_str))
+            .unwrap_or("");
+        let step_select_number = loadout
+            .get("step_select_number")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let exact_rivals = idx.audition_rival_count(prod_id, idol_id, round, step_select_number);
+        let fallback_rivals: &[usize] = if prod_id == "produce-007" {
             &[5]
+        } else if prod_id == "produce-008" {
+            // 293/342 produce-008 problems have 2 rivals; 43 have 3 rivals; 6 have 1 rival.
+            &[2, 3, 1]
+        } else if round.eq_ignore_ascii_case("final")
+            || round.eq_ignore_ascii_case("AUDITION_FINAL")
+        {
+            &[2, 5, 3, 1]
         } else {
-            &[2, 5, 3, 4]
+            &[5, 2, 3, 1, 4]
         };
         let mut burns: Vec<u8> = if self.online_hosted {
-            rivals_list
-                .iter()
-                .map(|&r| (slots + r * limit_turn as usize) as u8)
-                .collect()
+            if let Some(r) = exact_rivals {
+                vec![(slots + r * limit_turn as usize) as u8]
+            } else {
+                fallback_rivals
+                    .iter()
+                    .map(|&r| (slots + r * limit_turn as usize) as u8)
+                    .collect()
+            }
         } else {
             vec![7u8]
         };
@@ -1282,8 +1425,8 @@ impl SeedTracker {
                                 continue;
                             };
                             let mut ok = true;
-                            for (act, sels) in hist {
-                                if eng.step_with_selects(*act, sels.clone()).is_err() {
+                            for step in hist {
+                                if !replay_step_resilient(&mut eng, step) {
                                     ok = false;
                                     break;
                                 }
@@ -1336,8 +1479,8 @@ impl SeedTracker {
         let replayed: Option<Engine> = exact_eng.or_else(|| {
             let tpl = self.template.as_ref()?;
             let mut eng = instantiate_seed_engine(tpl, sd, burn)?;
-            for (act, sels) in &self.history {
-                if eng.step_with_selects(*act, sels.clone()).is_err() {
+            for step in &self.history {
+                if !replay_step_resilient(&mut eng, step) {
                     return None;
                 }
             }
@@ -1446,14 +1589,39 @@ impl SeedTracker {
         let obs_hand_ids = extract_pool_ids(obs, "hand");
         let obs_deck_ids = extract_pool_ids(obs, "deck");
         let obs_grave_ids = extract_pool_ids(obs, "grave");
+        let obs_hold_faces = extract_pool_faces(obs, "hold");
         let obs_deck_len = obs_deck_ids.len();
         let obs_grave_len = obs_grave_ids.len();
 
         // Finalize any pending action that has now completed (since `obs` is non-select!)
         if let Some((act, sels)) = self.pending_action.take() {
-            self.history.push((act, sels));
-            self.locked_pre_select = None;
+            let revealed_hold = if sels.is_empty() {
+                diff_added_faces(&self.prev_obs_hold_faces, &obs_hold_faces)
+            } else {
+                Vec::new()
+            };
+            let step = HistoryStep { action: act, selects: sels, revealed_hold };
+            if self.locked_needs_select_resolve {
+                if let Some(mut pre) = self.locked_pre_select.take() {
+                    if replay_step_resilient(&mut pre, &step) {
+                        let sig_matches = self.plan.expected_sig.as_deref()
+                            == Some(engine_state_sig(&pre).as_str());
+                        self.locked_engine = Some(pre);
+                        // Keep cached plan if the server's auto-hold matched our predicted
+                        // state; otherwise invalidate immediately to re-search on actual hold.
+                        if !sig_matches {
+                            self.plan = CachedPlan::default();
+                            self.active_selects.clear();
+                        }
+                    }
+                }
+                self.locked_needs_select_resolve = false;
+            } else {
+                self.locked_pre_select = None;
+            }
+            self.history.push(step);
         }
+        self.prev_obs_hold_faces = obs_hold_faces;
         if !self.initialized {
             self.setup_turn1_scan(idx, obs, loadout);
             if self.failed {
@@ -1877,20 +2045,30 @@ impl SeedTracker {
         }
 
         // Tier 1: Ultra-fast (<1ms) simulator-agnostic Draw-Stream & Remaining-Deck filter!
+        // Note: `strict = true` assumes every removed deck card was popped contiguously from the top
+        // of `Q`. If any mid-deck search/hold occurred (e.g. `revealed_hold`, `selects`, or `obs.hold`
+        // non-empty), `strict = true` would falsely keep only wrong seeds that happened to have the
+        // held card at `Q[0]` and discard the true seed — so skip straight to `relaxed`!
+        let allow_strict_stream = self.prev_obs_hold_faces.is_empty()
+            && self.history.iter().all(|h| h.revealed_hold.is_empty() && h.selects.is_empty());
         let mut work_cands = self.candidates.clone();
         if !self.reshuffled_seen && deck_shrank {
-            let strict_hits = filter_candidates_draw_stream(
-                self.deck_len,
-                &self.deck_id_idx,
-                &self.is_init_flags,
-                self.has_any_init,
-                self.draw_cnt,
-                &self.id_map,
-                &work_cands,
-                obs,
-                prev_deck_len,
-                true,
-            );
+            let strict_hits = if allow_strict_stream {
+                filter_candidates_draw_stream(
+                    self.deck_len,
+                    &self.deck_id_idx,
+                    &self.is_init_flags,
+                    self.has_any_init,
+                    self.draw_cnt,
+                    &self.id_map,
+                    &work_cands,
+                    obs,
+                    prev_deck_len,
+                    true,
+                )
+            } else {
+                Vec::new()
+            };
             if !strict_hits.is_empty() {
                 work_cands = strict_hits;
             } else {
@@ -1920,8 +2098,8 @@ impl SeedTracker {
             let mut exact_hit = None;
             if let Some(mut eng) = instantiate_seed_engine(&template, sd, burn) {
                 let mut ok = true;
-                for (act, sels) in &self.history {
-                    if eng.step_with_selects(*act, sels.clone()).is_err() {
+                for step in &self.history {
+                    if !replay_step_resilient(&mut eng, step) {
                         ok = false;
                         break;
                     }
@@ -2028,26 +2206,69 @@ impl SeedTracker {
                 sels.push(picks);
                 if let Some(ref pre) = self.locked_pre_select {
                     let mut trial = pre.clone();
-                    if trial.step_with_selects(act_code, sels.clone()).is_ok() {
-                        self.locked_engine = Some(trial);
+                    match trial.step_with_selects(act_code, sels.clone()) {
+                        Ok(()) => {
+                            self.locked_engine = Some(trial);
+                            self.locked_needs_select_resolve = false;
+                        }
+                        Err(msg) if msg.starts_with("SELECT_REQUIRED ") => {
+                            self.locked_needs_select_resolve = true;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
             return;
         }
         if let Some((prev_act, prev_sels)) = self.pending_action.take() {
-            self.history.push((prev_act, prev_sels));
+            self.history.push(HistoryStep { action: prev_act, selects: prev_sels, revealed_hold: Vec::new() });
             self.locked_pre_select = None;
+            self.locked_needs_select_resolve = false;
         }
-        let ref_eng = self.locked_engine.as_ref().or(self.template.as_ref());
-        let code = ref_eng.and_then(|e| obs_action_to_engine_code(e, obs, action));
+        let code = if let Some(ref eng) = self.locked_engine {
+            obs_action_to_engine_code(eng, obs, action)
+        } else if let Some(ref tpl) = self.template {
+            if action.get(0).and_then(Value::as_str) == Some("drink") {
+                let slot = action.get(1).and_then(Value::as_u64).map(|x| x as usize);
+                let did = slot
+                    .and_then(|s| obs.get("drinks").and_then(Value::as_array).and_then(|a| a.get(s)))
+                    .and_then(Value::as_str);
+                did.and_then(|did| {
+                    tpl.drinks
+                        .iter()
+                        .enumerate()
+                        .position(|(di, d)| {
+                            let code = -2 - di as i32;
+                            let used = self.history.iter().filter(|h| h.action == code).count() as i32;
+                            d.id() == did && used < d.uses
+                        })
+                        .or_else(|| tpl.drinks.iter().position(|d| d.id() == did))
+                        .map(|di| -2 - di as i32)
+                })
+            } else {
+                obs_action_to_engine_code(tpl, obs, action)
+            }
+        } else {
+            None
+        };
         if let Some(c) = code {
             self.pending_action = Some((c, Vec::new()));
             if let Some(base) = self.locked_engine.clone() {
                 self.locked_pre_select = Some(base.clone());
                 let mut trial = base;
-                if trial.step_with_selects(c, Vec::new()).is_ok() {
-                    self.locked_engine = Some(trial);
+                match trial.step_with_selects(c, Vec::new()) {
+                    Ok(()) => {
+                        self.locked_engine = Some(trial);
+                        self.locked_needs_select_resolve = false;
+                    }
+                    Err(msg) if msg.starts_with("SELECT_REQUIRED ") => {
+                        // Server may either emit a `select` prompt next OR auto-resolve it
+                        // (e.g. `pdrink_03-2-007` DeckGrave hold). Defer until next `obs`!
+                        self.locked_needs_select_resolve = true;
+                    }
+                    Err(_) => {
+                        self.locked_needs_select_resolve = false;
+                    }
                 }
             }
         }
@@ -2089,12 +2310,24 @@ impl SeedTracker {
             let root_codes = public_root_codes(eng, obs, legal);
             if root_codes.is_empty() { return None; }
             if fast {
+                let auto_hold = self.online_auto_deck_hold();
                 let incumbent = if cache_valid_pre { self.plan.commands.make_contiguous() } else { &mut [] };
                 // Front-load the first locked decision. Later searches have a priced suffix;
                 // do not repay a cold-start allowance on every turn or every drink.
                 let slice = if same_turn { (budget_ms / 2).clamp(1, 140) }
                     else if cache_valid_pre { budget_ms.min(300) } else { budget_ms };
-                let route = improve_route(eng, &root_codes, incumbent, slice, threads, level, inner_iter, rng_seed, nn)?;
+                let route = engine_core::search::route::improve_route_with_auto_hold(
+                    eng,
+                    &root_codes,
+                    incumbent,
+                    slice,
+                    threads,
+                    level,
+                    inner_iter,
+                    rng_seed,
+                    nn,
+                    auto_hold,
+                )?;
                 self.plan.commands_at_search = route.commands.len();
                 self.plan.commands = route.commands.into();
                 self.plan.best_score = route.score;
@@ -2199,4 +2432,52 @@ fn obs_hand_sig(obs: &Value) -> String {
     let hand = obs.get("hand").map(|v| v.to_string()).unwrap_or_default();
     let deck_n = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
     format!("{turn}|{score}|{deck_n}|{hand}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_added_faces_and_match_revealed_select_handles_unprompted_hold() {
+        let before = vec![("card_a".to_owned(), 1)];
+        let after = vec![
+            ("card_a".to_owned(), 1),
+            ("p_card-03-ido-3_135".to_owned(), 1),
+        ];
+        let added = diff_added_faces(&before, &after);
+        assert_eq!(added, vec![("p_card-03-ido-3_135".to_owned(), 1)]);
+
+        let prompt = serde_json::json!({
+            "ordinal": 0,
+            "min": 1,
+            "max": 1,
+            "candidates": [
+                {"id": "p_card-00-sup-3_152", "upgradeCount": 1},
+                {"id": "p_card-03-ido-3_135", "upgradeCount": 0},
+                {"id": "p_card-03-ido-3_135", "upgradeCount": 1}
+            ]
+        });
+        assert_eq!(match_revealed_select_indices(&prompt, &added), Some(vec![2]));
+
+        // Also cover optional DeckGrave hold prompts (`min = 0, max = 2`, e.g. `p_card-03-men-3_060`).
+        let opt_prompt = serde_json::json!({
+            "ordinal": 0,
+            "min": 0,
+            "max": 2,
+            "candidates": [
+                {"id": "p_card-03-act-2_102", "upgradeCount": 1},
+                {"id": "p_card-01-act-2_030", "upgradeCount": 1},
+                {"id": "p_card-03-act-3_188", "upgradeCount": 1}
+            ]
+        });
+        let added2 = diff_added_faces(
+            &[("p_card-03-ido-3_135".to_owned(), 1)],
+            &[
+                ("p_card-01-act-2_030".to_owned(), 1),
+                ("p_card-03-act-3_188".to_owned(), 1),
+            ],
+        );
+        assert_eq!(match_revealed_select_indices(&opt_prompt, &added2), Some(vec![1, 2]));
+    }
 }

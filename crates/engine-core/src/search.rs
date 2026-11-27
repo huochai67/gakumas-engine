@@ -248,6 +248,92 @@ struct LiveSelectCtx {
 
 thread_local! {
     static LIVE_SELECT: RefCell<Option<LiveSelectCtx>> = const { RefCell::new(None) };
+    static AUTO_DECK_HOLD_INIT_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) struct AutoDeckHoldGuard(Option<usize>);
+impl AutoDeckHoldGuard {
+    pub(super) fn set(init_len: Option<usize>) -> Self {
+        let prev = AUTO_DECK_HOLD_INIT_LEN.with(|c| c.replace(init_len));
+        Self(prev)
+    }
+}
+impl Drop for AutoDeckHoldGuard {
+    fn drop(&mut self) {
+        AUTO_DECK_HOLD_INIT_LEN.with(|c| c.set(self.0));
+    }
+}
+
+fn is_deck_hold_select(e: &Engine, effect: &Cell) -> bool {
+    tail(s(&effect["effectType"])) == "ExamCardMove"
+        && tail(s(&effect["movePositionType"])) == "Hold"
+        && {
+            let sid = s(&effect["produceCardSearchId"]);
+            s(&e.master.search(sid)["cardPositionType"]).contains("Deck")
+        }
+}
+
+fn action_has_deck_hold(e: &Engine, action: i32) -> bool {
+    if action < -1 {
+        let slot = (-2_i64 - i64::from(action)) as usize;
+        let Some(d) = e.drinks.get(slot) else { return false; };
+        return e
+            .master
+            .consumable_effect_views(d.id(), true)
+            .into_iter()
+            .any(|v| is_deck_hold_select(e, v.as_row()));
+    }
+    if action >= 0 {
+        let Some(&cid) = e.pools.hand.get(action as usize) else { return false; };
+        let card = e.card(cid);
+        let row = e.master.card(card.id(), card.upgrade_count());
+        return arr(&row["playEffects"]).iter().any(|pe| {
+            e.master
+                .effect_view(s(&pe["produceExamEffectId"]))
+                .is_some_and(|v| is_deck_hold_select(e, v.as_row()))
+        });
+    }
+    false
+}
+
+/// Deterministic `gakumas.wiki` auto-selection rule for unprompted `Deck`/`DeckGrave -> Hold`
+/// effects (verified 10/10 across live B8 replays):
+///   1) Non-trouble cards before Trouble/Accident cards
+///   2) Higher `upgradeCount` first
+///   3) Dynamically created cards (`cid >= init_len`) before initial loadout deck cards
+///   4) Initial loadout deck index ascending (`cid`)
+fn pick_online_auto_deck_hold(
+    e: &Engine,
+    candidates: &[C],
+    min_u: usize,
+    max_u: usize,
+    init_len: usize,
+) -> Vec<usize> {
+    if max_u == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, bool, i32, bool, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, &cid)| {
+            let card = e.card(cid);
+            let is_trouble = card.id().contains("-trb-") || card.id().contains("-acc-");
+            (i, is_trouble, -card.upgrade_count(), cid < init_len, cid)
+        })
+        .collect();
+    ranked.sort_by_key(|&(_, trb, neg_up, is_init, cid)| (trb, neg_up, is_init, cid));
+    let mut picks = Vec::with_capacity(max_u);
+    for (i, trb, _, _, _) in ranked {
+        if picks.len() >= max_u {
+            break;
+        }
+        if trb && picks.len() >= min_u {
+            break;
+        }
+        picks.push(i);
+    }
+    picks.sort_unstable();
+    picks
 }
 
 struct LiveSelectGuard;
@@ -272,6 +358,23 @@ pub(crate) fn sample_select_live(
     let k = candidates.len();
     let max_u = (max.max(0) as usize).min(k);
     let min_u = (min.max(0) as usize).min(max_u);
+
+    if let Some(init_len) = AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get) {
+        if is_deck_hold_select(e, effect) {
+            let picked = pick_online_auto_deck_hold(e, candidates, min_u, max_u, init_len);
+            let mut recorded_in_live = false;
+            LIVE_SELECT.with(|slot| {
+                if let Some(ctx) = slot.borrow_mut().as_mut() {
+                    ctx.recorded.push(picked.clone());
+                    recorded_in_live = true;
+                }
+            });
+            if !recorded_in_live {
+                route::record_fixed_select(&picked);
+            }
+            return picked;
+        }
+    }
 
     LIVE_SELECT.with(|slot| {
         let mut borrow = slot.borrow_mut();
@@ -1053,6 +1156,8 @@ fn eval_actions_across_worlds(
     level: u8,
     inner_iter: usize,
     warm_policy: Option<&PolicyMap>,
+    nn_fast: Option<&NnGuidance<'_>>,
+    online_auto_deck_hold: Option<usize>,
 ) -> (Vec<Vec<i32>>, u64, u64) {
     if worlds.is_empty() || actions.is_empty() {
         return (vec![Vec::new(); actions.len()], 0, 0);
@@ -1065,6 +1170,7 @@ fn eval_actions_across_worlds(
     let deadline = Instant::now() + budget;
     let slice = budget / jobs.div_ceil(workers) as u32;
     let run = |lane: usize| {
+        let _adh = AutoDeckHoldGuard::set(online_auto_deck_hold);
         let mut cells = Vec::with_capacity(jobs.div_ceil(workers));
         let (mut rollouts, mut steps) = (0, 0);
         for j in (lane..jobs).step_by(workers) {
@@ -1073,6 +1179,18 @@ fn eval_actions_across_worlds(
             let (wi, ai) = (j / actions.len(), j % actions.len());
             let forced = [actions[ai]];
             let world = &worlds[wi];
+            let seed = world_seeds[wi].wrapping_mul(2654435761) ^ ((ai as u32 + 1).wrapping_mul(0x9e37_79b9));
+            let cell_deadline = (now + slice).min(deadline);
+            if let Some(g) = nn_fast {
+                if let Some((sc, r, s)) = route::eval_action_fast(
+                    world, forced[0], g, seed, level, inner_iter, cell_deadline,
+                ) {
+                    rollouts += r;
+                    steps += s;
+                    cells.push((j, sc));
+                    continue;
+                }
+            }
             // When no Select is encountered, this forced transition is common to every
             // rollout in the cell. An interactive root must still sample its Selects.
             let mut child = world.clone();
@@ -1082,9 +1200,8 @@ fn eval_actions_across_worlds(
                 steps += 1;
                 continue;
             }
-            let seed = world_seeds[wi].wrapping_mul(2654435761) ^ ((ai as u32 + 1).wrapping_mul(0x9e37_79b9));
             let (line, st) = search_world_gnrpa_warm(
-                if applies { &child } else { world }, seed, (now + slice).min(deadline),
+                if applies { &child } else { world }, seed, cell_deadline,
                 level, inner_iter, if applies { None } else { Some(&forced) }, warm_policy,
             );
             rollouts += st.rollouts;
@@ -1219,12 +1336,119 @@ pub struct NnGuidance<'a> {
     pub prior: Option<crate::nn::ReturnPrior>,
 }
 
+/// Pure Master-driven pre-lock option-value / hand-room adjustment for `seedlock-fast`
+/// `belief` mode (only before seed lock, early in the exam when `limit_turn - turn >= 3`).
+///
+/// Permanent setup drinks (`ExamStatusEnchant` with `effectTurn < 0`, or permanent
+/// `ExamLessonBuff` / `ExamReview` / `ExamFullPowerPoint` buffs) incur zero penalty.
+/// Irreversible tactical drinks (Create/Draw/Hold/Boost/Repeat/ExtraPlay/etc.) require a
+/// modest margin before locking so noisy shallow rollouts don't burn scarce drinks or fill
+/// the hand ahead of a playable draw card (which both wastes draws and delays seed lock).
+fn belief_option_adjust(root: &Engine, action: i32, has_card: bool, max_playable_draw: usize) -> f64 {
+    if !has_card || root.turn > 3 || root.limit_turn - root.turn < 3 {
+        return 0.0;
+    }
+    if action < -1 {
+        let slot = (-2_i64 - i64::from(action)) as usize;
+        let Some(drink) = root.drinks.get(slot) else {
+            return 0.0;
+        };
+        let mut is_setup = true;
+        let mut adds_hand = false;
+        let mut moves_deck = false;
+        let mut seen = 0usize;
+        for e in root.master.consumable_effect_views(drink.id(), true) {
+            seen += 1;
+            let row = e.as_row();
+            let turns = n(&row["effectTurn"]);
+            let val = n(&row["effectValue1"]);
+            let ty = tail(e.ty());
+            match ty {
+                "ExamReview" | "ExamLessonBuff" | "ExamFullPowerPoint" if val > 0 => {}
+                "ExamStatusEnchant" if turns < 0 => {}
+                "ExamCardCreateSearch"
+                    if tail(s(&row["movePositionType"])) == "Hand" =>
+                {
+                    is_setup = false;
+                    adds_hand = true;
+                }
+                "ExamCardDraw" => {
+                    is_setup = false;
+                    adds_hand = true;
+                }
+                "ExamCardMove" => {
+                    is_setup = false;
+                    let sid = s(&row["produceCardSearchId"]);
+                    let pos = s(&root.master.search(sid)["cardPositionType"]);
+                    if pos.contains("Deck") {
+                        moves_deck = true;
+                    }
+                }
+                _ => {
+                    is_setup = false;
+                }
+            }
+        }
+        if seen > 0 && is_setup {
+            return 0.0;
+        }
+        let mut pen = -0.08;
+        if adds_hand {
+            let hand_limit = root.config.settings.hand_limit.max(1) as usize;
+            let room_after_drink = hand_limit.saturating_sub(root.pools.hand.len() + 1);
+            // Playing a card frees 1 slot before its draw resolves, so draws overflow if
+            // `max_playable_draw > room_after_drink + 1` (or if drink caps hand at limit).
+            if room_after_drink == 0 || max_playable_draw > room_after_drink + 1 {
+                pen -= 0.08;
+            }
+        }
+        if moves_deck {
+            // Mid-deck moves (e.g. DeckGrave -> Hold) both spend a tactical drink and
+            // perturb the hidden deck order before seed lock.
+            pen -= 0.08;
+        }
+        return pen;
+    }
+    if action >= 0 && root.turn <= 2 && root.pools.deck.len() >= 2 {
+        if card_draw_amount(root, action as usize) > 0 {
+            return 0.03;
+        }
+    }
+    0.0
+}
+
+fn card_draw_amount(root: &Engine, hand_idx: usize) -> usize {
+    let Some(&cid) = root.pools.hand.get(hand_idx) else {
+        return 0;
+    };
+    let card = root.card(cid);
+    let row = root.master.card(card.id(), card.upgrade_count());
+    let mut draw = 0usize;
+    for pe in arr(&row["playEffects"]) {
+        if let Some(ev) = root.master.effect_view(s(&pe["produceExamEffectId"])) {
+            if tail(ev.ty()) == "ExamCardDraw" {
+                draw += n(&ev.as_row()["effectValue1"]).max(0) as usize;
+            }
+        }
+    }
+    draw
+}
+
 /// Compare the same public roots on a supplied belief bank. The search seeds randomize
 /// exploration, not the decks. No private world is singled out as the actual episode.
 #[allow(clippy::too_many_arguments)]
 pub fn choose_on_world_bank(
     worlds: &[Engine], seeds: &[u32], actions: &[i32], budget_ms: u64, threads: usize,
     level: u8, inner: usize, nn: Option<&NnGuidance<'_>>, mode: &str,
+) -> R<Cell> {
+    choose_on_world_bank_with_auto_hold(worlds, seeds, actions, budget_ms, threads, level, inner, nn, mode, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn choose_on_world_bank_with_auto_hold(
+    worlds: &[Engine], seeds: &[u32], actions: &[i32], budget_ms: u64, threads: usize,
+    level: u8, inner: usize, nn: Option<&NnGuidance<'_>>, mode: &str,
+    online_auto_deck_hold: Option<usize>,
 ) -> R<Cell> {
     if worlds.is_empty() || worlds.len() != seeds.len() || actions.is_empty() {
         return Err("empty or unpaired world bank".into());
@@ -1240,7 +1464,20 @@ pub fn choose_on_world_bank(
     });
     let (scores, rollouts, steps) = eval_actions_across_worlds(
         worlds, seeds, actions, budget_ms, threads, level, inner, None,
+        nn.filter(|_| mode == "belief"),
+        online_auto_deck_hold,
     );
+    let has_card = actions.iter().any(|&a| a >= 0);
+    let max_playable_draw = if mode == "belief" {
+        actions
+            .iter()
+            .filter(|&&a| a >= 0)
+            .map(|&a| card_draw_amount(&worlds[0], a as usize))
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let mut best = actions[0];
     let mut best_metric = f64::NEG_INFINITY;
     let mut expected = Vec::with_capacity(actions.len());
@@ -1248,11 +1485,11 @@ pub fn choose_on_world_bank(
         let mean_log = samples.iter().map(|&x| f64::from(x.max(1)).ln()).sum::<f64>() / samples.len().max(1) as f64;
         // Templates pay arithmetic score. On observation-matched boards use expected points,
         // not the most optimistic world's winner. The NN is a weak prior in this case.
-        let (value, prior_scale) = if mode == "belief" {
+        let (value, prior_scale, opt_adj) = if mode == "belief" {
             let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / samples.len().max(1) as f64;
-            (mean.max(1.0).ln(), 0.35)
-        } else { (mean_log, 1.0) };
-        let metric = value + prior_scale * prior.as_ref().map_or(0.0, |p| f64::from(p[i]));
+            (mean.max(1.0).ln(), 0.35, belief_option_adjust(&worlds[0], a, has_card, max_playable_draw))
+        } else { (mean_log, 1.0, 0.0) };
+        let metric = value + prior_scale * prior.as_ref().map_or(0.0, |p| f64::from(p[i])) + opt_adj;
         if metric > best_metric { best_metric = metric; best = a; }
         expected.push(data!({"action": a, "geo": if samples.is_empty() { 0 } else { mean_log.exp().round() as i64 }, "n": samples.len() as i32}));
     }
@@ -1711,6 +1948,8 @@ pub fn pimc_search_on_board_nn(
         threads,
         level,
         inner_iter,
+        None,
+        None,
         None,
     );
     total_rollouts += r;
@@ -2238,6 +2477,21 @@ fn expand_action_with_selects(
         *truncated = true;
         return;
     }
+    if prefix.is_empty()
+        && AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get).is_some()
+        && action_has_deck_hold(parent, action)
+    {
+        let mut trial = parent.clone();
+        trial.select_live = true;
+        route::clear_and_take_fixed_selects(true);
+        if trial.step(action).is_ok() {
+            trial.select_live = false;
+            let sels = route::clear_and_take_fixed_selects(false);
+            out.push((trial, sels));
+            return;
+        }
+        route::clear_and_take_fixed_selects(true);
+    }
     let mut trial = parent.clone();
     trial.select_live = false;
     match trial.step_with_selects(action, prefix.clone()) {
@@ -2498,4 +2752,93 @@ pub fn gnrpa_solve_board_filtered(
         "steps": total_steps as i64,
         "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
     })
+}
+
+#[cfg(test)]
+mod belief_option_tests {
+    use super::*;
+
+    #[test]
+    fn belief_option_preserves_setup_drinks_and_guards_crowding_and_deck_moves() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceDrink"] = data!([
+            {"id":"d_setup","produceDrinkEffectIds":["e_setup"]},
+            {"id":"d_create","produceDrinkEffectIds":["e_create"]},
+            {"id":"d_hold","produceDrinkEffectIds":["e_hold"]}
+        ]);
+        tables["ProduceExamEffect"] = data!([
+            {"id":"e_setup","effectType":"ProduceExamEffectType_ExamStatusEnchant","effectTurn":-1},
+            {"id":"e_create","effectType":"ProduceExamEffectType_ExamCardCreateSearch","movePositionType":"ProduceCardMovePositionType_Hand"},
+            {"id":"e_hold","effectType":"ProduceExamEffectType_ExamCardMove","movePositionType":"ProduceCardMovePositionType_Hold","produceCardSearchId":"s_dg"},
+            {"id":"e_draw3","effectType":"ProduceExamEffectType_ExamCardDraw","effectValue1":3}
+        ]);
+        tables["ProduceCardSearch"] = data!([
+            {"id":"s_dg","cardPositionType":"ProduceCardPositionType_DeckGrave"}
+        ]);
+        tables["ProduceCard"] = data!([
+            {"id":"c_draw","upgradeCount":1,"playEffects":[{"produceExamEffectId":"e_draw3"}]},
+            {"id":"c_plain","upgradeCount":0,"playEffects":[]}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{"handLimit":5},"tables":tables})).unwrap());
+        let mut b = Engine::empty(master, &mut data!({}));
+        b.turn = 1;
+        b.limit_turn = 12;
+        for id in ["d_setup", "d_create", "d_hold"] {
+            b.drinks.push(Drink::new(data!(id)).unwrap());
+        }
+        let h0 = b.add_card(data!({"id":"c_draw","upgradeCount":1}));
+        let h1 = b.add_card(data!({"id":"c_plain","upgradeCount":0}));
+        let h2 = b.add_card(data!({"id":"c_plain","upgradeCount":0}));
+        b.pools.hand = vec![h0, h1, h2];
+        let d0 = b.add_card(data!({"id":"c_plain","upgradeCount":0}));
+        let d1 = b.add_card(data!({"id":"c_plain","upgradeCount":0}));
+        b.pools.deck = vec![d0, d1];
+
+        assert_eq!(belief_option_adjust(&b, -2, true, 3), 0.0);
+        assert!((belief_option_adjust(&b, -3, true, 3) - (-0.16)).abs() < 1e-9);
+        assert!((belief_option_adjust(&b, -4, true, 3) - (-0.16)).abs() < 1e-9);
+        assert!((belief_option_adjust(&b, 0, true, 3) - 0.03).abs() < 1e-9);
+        assert_eq!(belief_option_adjust(&b, 1, true, 3), 0.0);
+        assert_eq!(belief_option_adjust(&b, -3, true, 0), -0.08);
+    }
+
+    #[test]
+    fn online_auto_deck_hold_matches_verified_priority_order() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceCard"] = data!([
+            {"id":"p_card-03-ido-3_135","upgradeCount":1},
+            {"id":"p_card-03-act-0_042","upgradeCount":1},
+            {"id":"p_card-03-men-0_044","upgradeCount":0},
+            {"id":"p_card-01-act-2_030","upgradeCount":1},
+            {"id":"p_card-03-men-2_112","upgradeCount":1},
+            {"id":"p_card-03-act-3_188","upgradeCount":1},
+            {"id":"p_card-00-acc-0_002","upgradeCount":0}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        let mut b = Engine::empty(master, &mut data!({}));
+        // Initial loadout deck: 0..5
+        let c0 = b.add_card(data!({"id":"p_card-03-ido-3_135","upgradeCount":1}));
+        let c1 = b.add_card(data!({"id":"p_card-03-act-0_042","upgradeCount":1}));
+        let c2 = b.add_card(data!({"id":"p_card-03-men-0_044","upgradeCount":0}));
+        let c3 = b.add_card(data!({"id":"p_card-01-act-2_030","upgradeCount":1}));
+        let c4 = b.add_card(data!({"id":"p_card-03-men-2_112","upgradeCount":1}));
+        let c5 = b.add_card(data!({"id":"p_card-01-act-2_030","upgradeCount":1}));
+        let init_len = 6;
+        // Dynamically created mid-exam cards: >= init_len
+        let c_gen = b.add_card(data!({"id":"p_card-03-act-3_188","upgradeCount":1}));
+        let c_trb = b.add_card(data!({"id":"p_card-00-acc-0_002","upgradeCount":0}));
+
+        // Initial cards only: picks loadout index 0 (`135+1`) regardless of shuffled pool position.
+        assert_eq!(pick_online_auto_deck_hold(&b, &[c3, c2, c1, c0], 1, 1, init_len), vec![3]);
+        // Without index 0, `max=2` skips unupgraded `c2` and trouble `c_trb`, picks `c1` and `c3`.
+        assert_eq!(pick_online_auto_deck_hold(&b, &[c_trb, c5, c4, c2, c3, c1], 0, 2, init_len), vec![4, 5]);
+        // Dynamically created upgraded card `c_gen` beats initial deck cards; second pick is `c3`.
+        assert_eq!(pick_online_auto_deck_hold(&b, &[c2, c5, c_gen, c3], 0, 2, init_len), vec![2, 3]);
+    }
 }

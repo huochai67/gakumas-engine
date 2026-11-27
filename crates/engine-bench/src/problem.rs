@@ -47,6 +47,7 @@ pub struct BenchMasterIndex {
     pub pskill_by_id: HashMap<String, Cell>,
     pub peffect_by_id: HashMap<String, Cell>,
     pub aud_rows: Vec<Cell>,
+    pub npc_count_by_group: HashMap<String, usize>,
     pub cust_by_key: HashMap<String, Vec<String>>,
 }
 
@@ -72,6 +73,13 @@ impl BenchMasterIndex {
                 .collect();
             cust_by_key.insert(format!("{id}#{cnt}"), grows);
         }
+        let mut npc_count_by_group: HashMap<String, usize> = HashMap::new();
+        for r in master.table("ProduceExamBattleNpcGroup") {
+            let gid = s(&r["id"]);
+            if !gid.is_empty() {
+                *npc_count_by_group.entry(gid.to_owned()).or_insert(0) += 1;
+            }
+        }
         Self {
             visible_timers: TimerCatalog::new(&master),
             visible_charges: ChargeCatalog::new(&master),
@@ -83,9 +91,28 @@ impl BenchMasterIndex {
             pskill_by_id: index_by_id("ProduceSkill"),
             peffect_by_id: index_by_id("ProduceEffect"),
             aud_rows: master.table("ProduceStepAuditionDifficulty").to_vec(),
+            npc_count_by_group,
             cust_by_key,
             master,
         }
+    }
+
+    /// Exact NPC rival count for `(prod_id, idol_id, round)` when `ProduceExamBattleNpcGroup`
+    /// is present in the loaded Master pack.
+    pub fn audition_rival_count(
+        &self,
+        prod_id: &str,
+        idol_id: &str,
+        round: &str,
+        step_select_number: Option<i32>,
+    ) -> Option<usize> {
+        if self.npc_count_by_group.is_empty() || prod_id.is_empty() {
+            return None;
+        }
+        let step_type = round_to_step_enum(round);
+        let row = self.resolve_audition(prod_id, idol_id, step_type, step_select_number)?;
+        let gid = s(&row["produceExamBattleNpcGroupId"]);
+        self.npc_count_by_group.get(gid).copied().filter(|&n| n > 0)
     }
 
     pub fn resolve_audition(&self, prod_id: &str, idol_id: &str, step_type: &str, step_select_number: Option<i32>) -> Option<&Cell> {
