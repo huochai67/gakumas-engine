@@ -146,8 +146,8 @@ enum GkbenchCmd {
         /// NN policy log-prob blend weight
         #[arg(long, default_value_t = 0.02)]
         nn_pol_weight: f32,
-        /// Think budget per step in milliseconds
-        #[arg(short, long, default_value_t = 300)]
+        /// Nominal think budget per step in ms (seedlock-fast defaults to 500, with episode admission control)
+        #[arg(short, long, default_value_t = 300, default_value_if("mode", "seedlock-fast", "500"))]
         budget_ms: u64,
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
@@ -215,10 +215,46 @@ enum GkbenchCmd {
         /// Optional GKNet opening route proposals (only used by --route-repair).
         #[arg(long, requires = "route_repair")]
         nn_model: Option<PathBuf>,
+        /// Replay this public wire prefix before solving one explicit local case.
+        /// JSON: {"actions":[["play",0]],"planningTape":123}; never used by a blind or hosted policy.
+        #[arg(long, requires = "route_repair")]
+        public_prefix: Option<PathBuf>,
         #[arg(short, long)]
         out: PathBuf,
         #[arg(long)]
         resume: bool,
+    },
+    /// Reprice same-turn edits on completed explicit local route receipts (default: adjacent swap).
+    OrderProbe {
+        /// JSONL from `oracle --route-repair`, optionally with a frozen public prefix.
+        #[arg(required = true)]
+        receipts: Vec<PathBuf>,
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Move one existing drink use across or within turns; preserve all other physical commands.
+        #[arg(long)]
+        charge_retime: bool,
+        /// Bounded one-turn rewrites versus replacing just the first command.
+        #[arg(long, conflicts_with = "charge_retime")]
+        turn_rewrite: bool,
+        /// Replay a completed local suffix and emit each screen's funded course length and legal faces, without search.
+        #[arg(long, conflicts_with_all = ["charge_retime", "turn_rewrite"])]
+        funded_trace: bool,
+    },
+    /// Rejudge one completed local eval --trace against every recorded public screen.
+    TraceCheck {
+        trace: PathBuf,
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Exactly one locally specified case (id, slot and seed); never a Hosted run.
+        #[arg(short, long)]
+        cases: PathBuf,
     },
     /// Compare a candidate JSONL run against oracle and/or baseline JSONL
     Compare {
@@ -245,6 +281,107 @@ enum GkbenchCmd {
         /// Reconstruct only the screen (never search for a game seed); check public scheduled effects.
         #[arg(long)]
         screen: bool,
+        /// Verify the seedlock-fast public-evidence tracker rather than the legacy seedlock model
+        #[arg(long, conflicts_with = "screen")]
+        fast: bool,
+    },
+    /// Price public opening actions offline on hypothetical shuffled worlds, not evidence of a game seed.
+    OpeningProbe {
+        /// Your saved replay; only earlier observations/actions and the requested public screen are used.
+        replay: PathBuf,
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Exact zero-based command index, counting Selects. The root itself must not be a Select.
+        #[arg(long)]
+        at: usize,
+        /// Hypothetical deals: 3 for paired probes, 4/6/8 for donor cohorts (default 4), otherwise 2–4 (default 2).
+        #[arg(long)]
+        worlds: Option<usize>,
+        /// Discovery plus confirmation command allowance per method.
+        #[arg(long, default_value_t = 16384)]
+        transitions: u64,
+        /// Extra reference search commands per action and independent validation world.
+        #[arg(long, default_value_t = 2048)]
+        reference_transitions: u64,
+        #[arg(long, default_value_t = 3)]
+        tapes: u8,
+        /// Price alternative second commands on the same payoff matrix; distinguish visible replies from hindsight.
+        #[arg(long)]
+        reply_matrix: bool,
+        /// Compare transferring the winning arm's preferences vs each arm's own on disjoint hypothetical deals.
+        #[arg(long, conflicts_with = "reply_matrix")]
+        donor_scope: bool,
+        /// Choose among disjoint training donors by the positive keys present in the actual successor menu.
+        #[arg(long, conflicts_with_all = ["reply_matrix", "donor_scope"])]
+        menu_donor: bool,
+        /// Compare common entity draws with sequential and private draws on three hypothetical deals; does not search reference deals.
+        #[arg(long, conflicts_with_all = ["reply_matrix", "donor_scope", "menu_donor", "transitions", "reference_transitions"])]
+        paired_rollouts: bool,
+        /// Match one deep quote to a cheap continuation on the same forced opening; no reference deals.
+        #[arg(long, conflicts_with_all = ["reply_matrix", "donor_scope", "menu_donor", "paired_rollouts", "transitions", "reference_transitions"])]
+        paired_fidelity: bool,
+        /// Cross three local hypothetical deals with their three root Select tapes, pricing only new literal replies.
+        #[arg(long, conflicts_with_all = ["reply_matrix", "donor_scope", "menu_donor", "paired_rollouts", "paired_fidelity", "transitions", "reference_transitions"])]
+        crossed_prompts: bool,
+    },
+    /// Compare discovery policies at one certified public replay root. No network or future labels.
+    RouteProbe {
+        replay: PathBuf,
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Exact zero-based decision, counting Selects; default: first certified menu of at least three actions.
+        #[arg(long)]
+        at: Option<usize>,
+        /// Attempted engine commands per search (default 8192), or per repair arm after a timed pilot.
+        #[arg(long)]
+        transitions: Option<u64>,
+        #[arg(long, default_value_t = 3)]
+        tapes: u8,
+        /// Policy network for teacher methods, passive-market or child-value.
+        #[arg(long)]
+        nn_model: Option<PathBuf>,
+        /// SHA-bound GKCT for routed-teacher, teacher-contrast or policy-switch; requires its matching --nn-model.
+        #[arg(long)]
+        nn_cascade: Option<PathBuf>,
+        /// Prior paths in tape order: one narrow id for teacher-contrast, a full,narrow pair for fixed policy-switch.
+        /// With --lane-ms 200, policy-switch must discover both parents from scratch; omit this option.
+        #[arg(long, value_delimiter = ',')]
+        parent_paths: Vec<usize>,
+        /// Fitted public action offsets for corpus-prior (single worker) or corpus-lanes (full team).
+        #[arg(long)]
+        rollout_prior: Option<PathBuf>,
+        /// Price-free ordered commands to replay at a certified unanswered root (--method prefix-inventory, --at, --tapes 2).
+        #[arg(long, requires = "nn_model")]
+        setup_prefixes: Option<PathBuf>,
+        /// One method or paired comparison. rule-sharing times 16 fixed-work lanes; belief-screen-cover audits --at after an issued move.
+        /// draw-context compares the two ends of the certified simulated deck against no draw-order signal.
+        /// frozen-gradient compares how a winning trajectory updates its policy; fortified-sweep prices each decision's legal alternatives.
+        /// signed-batch compares rewarding strong rollouts, penalizing poor ones, and score-blind penalties at fixed command count.
+        /// fortified-team compares three complete 16-worker teams at 1,500 ms, including a team fed an early verified top-two sweep.
+        /// payout-cut compares three checkpoint turns on the same strictly priced warm route.
+        /// policy-space compares root-local teacher readouts and distinct teacher paths; readout-space / unique-space isolate each pair.
+        /// bank-strata checks the next actual public hand and a disjoint reference after one issued command (--at child, --tapes 4).
+        /// consumable-card compares passing one expendable skill this turn with playing it at its next legal encounter.
+        /// prefix-value collects distinct early setups and independently reprices their continuations (--transitions 8192, --tapes 2).
+        /// turn-calendar compares inherited per-turn teacher choices with score-blind mutation, independent calendars and noisy restarts (--lane-ms 200).
+        /// phase-design covers all pairs of early/middle/late teacher schedules in 36 routes per method (--at, --tapes 3, --nn-model).
+        /// turn-beam ranks exact whole-turn prefixes by completed futures and compares full-menu, top-two, and blind retention (--lane-ms 200).
+        /// option-frontier keeps two high-price setups and contests the third by real next-turn teacher options (--at, --tapes 3, --lane-ms 200).
+        /// teacher-quartet compares scalar and exact four-state FP32 play on 32 named paths by default, or in a 200 ms search with --lane-ms 200.
+        /// teacher-coalescence times the same 32 paths by three schedules; add --lane-ms 200 to spend the remaining clock on identical warm repair.
+        /// rank-quant audits guarded precision on fixed exact paths, or compares four paid policies with --lane-ms 200.
+        #[arg(long)]
+        method: Option<String>,
+        /// First build a common, verified incumbent with this many separate NRPA commands; compare repair methods on it.
+        #[arg(long, default_value_t = 0)]
+        warm_transitions: u64,
+        /// Wall milliseconds per arm: full team for team probes, one worker for teacher-discrepancy, fortified-sweep, stranded-repair or policy-space (200; omit --transitions).
+        #[arg(long, conflicts_with = "warm_transitions")]
+        lane_ms: Option<u64>,
     },
     /// Run online hosted evaluation against `https://gakumas.wiki` (requires GKBENCH_TOKEN env var)
     Hosted {
@@ -295,8 +432,8 @@ enum GkbenchCmd {
         /// NN policy log-prob blend weight
         #[arg(long, default_value_t = 0.02)]
         nn_pol_weight: f32,
-        /// Local think budget per step in ms (auto-clamped for RTT headroom)
-        #[arg(short, long, default_value_t = 3000)]
+        /// Nominal local think budget in ms (seedlock-fast defaults to 500; hosted also reserves RTT)
+        #[arg(short, long, default_value_t = 3000, default_value_if("pimc_mode", "seedlock-fast", "500"))]
         budget_ms: u64,
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
@@ -782,6 +919,15 @@ fn run() -> R<i32> {
     }
 }
 
+fn saved_replay(replay: &Path, problems: &Path, master: &Path) -> R<(BenchMasterIndex, serde_json::Value, serde_json::Value)> {
+    let bytes = fs::read(replay).map_err(|e| format!("{}: {e}", replay.display()))?;
+    let replay: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let id = replay["id"].as_str().ok_or("replay missing problem ID")?;
+    let problem = load_problems(problems)?.into_iter().find(|p| p.id == id).ok_or_else(|| format!("problem not found: {id}"))?;
+    let idx = BenchMasterIndex::build(Arc::new(Master::open(master)?));
+    Ok((idx, problem.loadout, replay))
+}
+
 fn run_gkbench(action: GkbenchCmd) -> R<i32> {
     match action {
         GkbenchCmd::Eval {
@@ -868,6 +1014,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             inner,
             route_repair,
             nn_model,
+            public_prefix,
             out,
             resume,
         } => {
@@ -886,7 +1033,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 prob_list.into_iter().map(|p| (p.id.clone(), p)).collect();
             if route_repair {
                 let rows = engine_bench::judge::open_route::run(&idx, &prob_map, &case_list, budget_ms,
-                    threads, level, inner, nn_model.as_deref(), None, &out)?;
+                    threads, level, inner, nn_model.as_deref(), public_prefix.as_deref(), &out)?;
                 print_comparison_report("local explicit-seed route repair", &rows, None, None);
                 return Ok(0);
             }
@@ -922,15 +1069,122 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             );
             Ok(0)
         }
-        GkbenchCmd::ReplayCheck { replay, problems, master, screen } => {
-            let bytes = fs::read(&replay).map_err(|e| format!("{}: {e}", replay.display()))?;
-            let replay: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let id = replay["id"].as_str().ok_or("replay missing problem ID")?;
-            let problem = load_problems(&problems)?.into_iter().find(|p| p.id == id)
-                .ok_or_else(|| format!("problem not found: {id}"))?;
+        GkbenchCmd::TraceCheck { trace, problems, master, cases } => {
+            let cases = load_cases(&cases)?;
+            let [c] = cases.as_slice() else { return Err("trace-check needs exactly one explicit local case".into()); };
+            let problem = load_problems(&problems)?.into_iter().find(|p| p.id == c.id)
+                .ok_or_else(|| format!("unknown local problem {}", c.id))?;
             let idx = BenchMasterIndex::build(Arc::new(Master::open(&master)?));
-            let check = if screen { engine_bench::policy::replay_check::check_screen } else { engine_bench::policy::replay_check::check };
-            println!("{}", check(&idx, &problem.loadout, &replay)?);
+            println!("{}", engine_bench::runner::check_local_trace(&idx, &problem, c, &trace)?);
+            Ok(0)
+        }
+        GkbenchCmd::OrderProbe { receipts, problems, master, out, charge_retime, turn_rewrite, funded_trace } => {
+            use engine_bench::judge::open_route::order::Mode;
+            let mode = if funded_trace { Mode::FundedTrace } else if turn_rewrite { Mode::TurnRewrite }
+                else if charge_retime { Mode::ChargeRetime } else { Mode::Adjacent };
+            let idx = BenchMasterIndex::build(Arc::new(Master::open(&master)?));
+            let problems = load_problems(&problems)?.into_iter().map(|p| (p.id.clone(),p)).collect();
+            let n = engine_bench::judge::open_route::order::run(&idx,&problems,&receipts,&out,mode)?;
+            println!("{n} local order audits -> {}",out.display());
+            Ok(0)
+        }
+        GkbenchCmd::ReplayCheck { replay, problems, master, screen, fast } => {
+            let (idx, loadout, replay) = saved_replay(&replay, &problems, &master)?;
+            let check = if screen { engine_bench::policy::replay_check::check_screen }
+                else if fast { engine_bench::policy::replay_check::check_fast }
+                else { engine_bench::policy::replay_check::check };
+            println!("{}", check(&idx, &loadout, &replay)?);
+            Ok(0)
+        }
+        GkbenchCmd::OpeningProbe { replay, problems, master, at, worlds, transitions, reference_transitions, tapes, reply_matrix, donor_scope, menu_donor, paired_rollouts, paired_fidelity, crossed_prompts } => {
+            let (idx, loadout, replay) = saved_replay(&replay, &problems, &master)?;
+            use engine_bench::policy::replay_check::{opening_probe, OpeningMethod, OpeningSearch};
+            let fixed = paired_rollouts || paired_fidelity || crossed_prompts;
+            let method = if crossed_prompts { OpeningMethod::CrossedPrompts } else if paired_fidelity { OpeningMethod::PairedFidelity } else if paired_rollouts { OpeningMethod::PairedRollouts }
+                else if menu_donor { OpeningMethod::MenuDonors } else if donor_scope { OpeningMethod::Donors }
+                else if reply_matrix { OpeningMethod::Replies } else { OpeningMethod::Market };
+            let sample = opening_probe(&idx, &loadout, &replay, at, &OpeningSearch {
+                worlds: worlds.unwrap_or(if fixed { 3 } else if donor_scope || menu_donor { 4 } else { 2 }),
+                transitions: if fixed { 0 } else { transitions },
+                reference_transitions: if fixed { 0 } else { reference_transitions }, tapes, method,
+            })?;
+            println!("{sample}");
+            Ok(0)
+        }
+        GkbenchCmd::RouteProbe { replay, problems, master, at, transitions, tapes, nn_model, nn_cascade, parent_paths, rollout_prior, setup_prefixes, method, warm_transitions, lane_ms } => {
+            let inventory = method.as_deref() == Some("prefix-inventory");
+            if inventory != setup_prefixes.is_some() {
+                return Err("--setup-prefixes is required by, and only accepted for, prefix-inventory".into());
+            }
+            let routed = method.as_deref() == Some("routed-teacher");
+            let contrast = method.as_deref() == Some("teacher-contrast");
+            let switch = method.as_deref() == Some("policy-switch");
+            let bound_teacher = routed || contrast || switch;
+            let rank_quant = method.as_deref() == Some("rank-quant");
+            if rank_quant && (at.is_none() || nn_model.is_none() || transitions.is_some() || warm_transitions != 0 || !matches!(lane_ms, None | Some(200))) {
+                return Err("rank-quant takes --at, --nn-model and optionally --lane-ms 200, without command or warm budgets".into());
+            }
+            if bound_teacher != nn_cascade.is_some()
+                || bound_teacher && (nn_model.is_none() || transitions.is_some() || warm_transitions != 0) {
+                return Err("routed-teacher, teacher-contrast and policy-switch take --nn-model and --nn-cascade without command or warm budgets".into());
+            }
+            if routed && lane_ms != Some(200) { return Err("routed-teacher requires --lane-ms 200".into()); }
+            let parent_count = if switch && lane_ms.is_none() { 2 } else { usize::from(contrast) };
+            if parent_paths.len() != usize::from(tapes) * parent_count
+                || (switch || contrast) && (at.is_none() || tapes == 0)
+                || contrast && lane_ms.is_some() || switch && !matches!(lane_ms, None | Some(200)) {
+                return Err("specify --at and positive tapes; teacher-contrast needs one path per tape, policy-switch needs full,narrow pairs or --lane-ms 200 without any paths".into());
+            }
+            let fixed_paths = inventory || matches!(method.as_deref(), Some("teacher-quartet" | "phase-design" | "teacher-coalescence"));
+            if fixed_paths && transitions.is_some() {
+                return Err("fixed-path teacher probes set their own number of routes; omit --transitions".into());
+            }
+            if method.as_deref() == Some("bank-strata") && (transitions.is_some() || lane_ms.is_some()) {
+                return Err("bank-strata forecasts one issued command; omit --transitions and --lane-ms".into());
+            }
+            if method.as_deref() == Some("turn-budget") && (transitions.is_some() || lane_ms.is_some()) {
+                return Err("turn-budget uses two fixed clock allocations; omit --transitions and --lane-ms".into());
+            }
+            if method.as_deref() == Some("payout-cut") && (transitions.is_some() || lane_ms.is_some()) {
+                return Err("payout-cut uses fixed pilot and worker clocks; omit --transitions and --lane-ms".into());
+            }
+            if lane_ms.is_some() && transitions.is_some() && !matches!(method.as_deref(), Some("plateau-walk" | "separated-repair")) {
+                return Err("only warm-window comparisons take both a timed team and a fixed repair budget".into());
+            }
+            let transitions = transitions.unwrap_or(if bound_teacher || rank_quant || fixed_paths { 0 } else { 8192 });
+            use engine_core::search::route::{CorpusPrior, work_probe::Settings};
+            if matches!(method.as_deref(), Some("corpus-prior" | "corpus-lanes")) != rollout_prior.is_some() {
+                return Err("exactly the corpus-prior and corpus-lanes methods require --rollout-prior".into());
+            }
+            if rollout_prior.is_some() && (warm_transitions != 0 || method.as_deref() == Some("corpus-prior") && nn_model.is_some()) {
+                return Err("corpus methods require a cold root; only the full team uses --nn-model".into());
+            }
+            let (idx, loadout, replay) = saved_replay(&replay, &problems, &master)?;
+            let net = if inventory { None } else if rank_quant {
+                let vocab = engine_core::nn::NnVocab::from_master(&idx.master);
+                let mut net = engine_core::nn::GkNet::load(nn_model.as_deref().unwrap(), Some(vocab.vocab_hash))?;
+                net.enable_quant_rollout()?;
+                Some(Arc::new(NnBundle { net, vocab }))
+            } else if let (Some(teacher), Some(compact)) = (nn_model.as_deref(), nn_cascade.as_deref()) {
+                let vocab = engine_core::nn::NnVocab::from_master(&idx.master);
+                let net = engine_core::nn::GkNet::load_cascade(teacher, compact, vocab.vocab_hash, 0.20, 0.02)?;
+                Some(Arc::new(NnBundle { net, vocab }))
+            } else {
+                nn_model.as_deref().map(|p| NnBundle::load(&idx, p)).transpose()?
+            };
+            let standalone;
+            let prior = if let Some(path) = rollout_prior.as_deref() {
+                let vocab = match &net {
+                    Some(bundle) => &bundle.vocab,
+                    None => { standalone = engine_core::nn::NnVocab::from_master(&idx.master); &standalone }
+                };
+                Some(CorpusPrior::load(path, vocab)?)
+            } else { None };
+            let work = Settings { transitions, warm_transitions, method: method.as_deref(), lane_ms, rollout_prior: prior.as_ref(), parent_paths: &parent_paths,
+                sharing_pack: (method.as_deref() == Some("rule-sharing")).then_some(master.as_path()) };
+            let sample = engine_bench::policy::replay_check::probe(&idx, &loadout, &replay, at, tapes, net.as_deref(), &work,
+                setup_prefixes.as_deref().zip(nn_model.as_deref()))?;
+            println!("{sample}");
             Ok(0)
         }
         GkbenchCmd::Hosted {
@@ -1299,6 +1553,9 @@ fn run_bench(
 
 fn main() {
     match run() {
+        // Return through the C runtime on success. On Windows, process::exit
+        // calls ExitProcess directly, skipping LLVM's profile flush at exit.
+        Ok(0) => (),
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("error: {e}");
