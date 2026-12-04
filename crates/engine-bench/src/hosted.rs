@@ -108,6 +108,17 @@ fn api_request(
     Err(last_err)
 }
 
+// Only the local Hosted JSONL has request clocks. Its flattened episode fields
+// remain the same ones read by resume and the common offline comparison tools.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostedReceipt<'a> {
+    #[serde(flatten)]
+    row: &'a EpisodeRow,
+    open_request_ms: f64,
+    step_request_ms: &'a [f64],
+}
+
 pub fn run_hosted_eval(
     idx: &BenchMasterIndex,
     cfg: &HostedConfig,
@@ -238,10 +249,10 @@ pub fn run_hosted_eval(
             )
         } else if pimc.mode == "seedlock-fast" {
             (
-                "Public-observation seed inference + checkpoint route repair",
+                "Public replay seed inference, paired terminal root pricing and resource-timed route search",
                 vec![
-                    "Seed track. The policy uses the public loadout and observations; no private judge handle.".to_owned(),
-                    format!("Uses verified route repair while the model is trusted; a contradicted model retires to screen-only planning for the episode (target {} ms, {} search workers).", pimc.budget_ms, pimc.threads),
+                    "Seed track. Blockwise schedule/hand matching and public replay only; no private judge handle.".to_owned(),
+                    format!("Independent deals confirm public root choices; locked workers cross setup/conversion policies and retime individual drink uses. Only replayed terminal routes are kept. Wall-clock admission includes transport; nominal {} ms, {} workers.", pimc.budget_ms, pimc.threads),
                 ],
             )
         } else if pimc.uses_seed() {
@@ -343,6 +354,7 @@ pub fn run_hosted_eval(
             &format!("/api/evals/{eval_id}/episodes"),
             Some(&serde_json::json!({ "id": prob_id, "slot": slot_num })),
         )?;
+        let mut request_log = out_path.map(|p| (p, ep_t0.elapsed(), Vec::new()));
         let ep_id = open
             .get("episode")
             .and_then(Value::as_str)
@@ -350,12 +362,12 @@ pub fn run_hosted_eval(
             .to_owned();
         let mut obs = open.get("obs").cloned().unwrap_or(Value::Null);
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
-        let mut tracked = ObsTracker::default();
+        let mut tracked = ObsTracker::for_episode(ep_t0);
         tracked.seed_tracker.online_hosted = true;
         // Public comparisons must not depend on an evaluation's slot number,
         // even as a source of artificial randomness. Match LocalJudge's tape.
         let mut world_rng = crate::policy::PUBLIC_TAPE_START;
-        if !matches!(pimc.mode.as_str(), "public-tree" | "nn") {
+        if !matches!(pimc.mode.as_str(), "public-tree" | "nn" | "seedlock-fast") {
             world_rng ^= (slot_num as u32).wrapping_mul(0x9e37_79b9);
         }
         let mut step_ms = Vec::new();
@@ -377,7 +389,9 @@ pub fn run_hosted_eval(
             step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
             total_rollouts += dec.rollouts;
             tracked.record_action(&obs, &dec.action);
-            let rep = match api_request(
+            let track_rtt = pimc.mode == "seedlock-fast";
+            let sent = (track_rtt || request_log.is_some()).then(Instant::now);
+            let response = api_request(
                 &agent,
                 &cfg.base_url,
                 &token,
@@ -388,7 +402,13 @@ pub fn run_hosted_eval(
                     "meta": dec.meta,
                     "client_ms": (dec.elapsed_ms * 100.0).round() / 100.0,
                 })),
-            ) {
+            );
+            if let Some(sent) = sent {
+                let elapsed = sent.elapsed();
+                if track_rtt && response.is_ok() { tracked.note_round_trip(elapsed); }
+                if let Some((_, _, steps)) = &mut request_log { steps.push(elapsed.as_secs_f64() * 1000.0); }
+            }
+            let rep = match response {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
@@ -425,7 +445,7 @@ pub fn run_hosted_eval(
             step_ms,
             error: err_msg,
         };
-        if let Some(p) = out_path {
+        if let Some((p, open, requests)) = request_log {
             if let Some(parent) = p.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -436,7 +456,8 @@ pub fn run_hosted_eval(
                 .append(true)
                 .open(p)
                 .map_err(|e| e.to_string())?;
-            serde_json::to_writer(&mut f, &row).map_err(|e| e.to_string())?;
+            let receipt = HostedReceipt { row: &row, open_request_ms: open.as_secs_f64() * 1000.0, step_request_ms: &requests };
+            serde_json::to_writer(&mut f, &receipt).map_err(|e| e.to_string())?;
             f.write_all(b"\n").map_err(|e| e.to_string())?;
         }
         eprintln!(

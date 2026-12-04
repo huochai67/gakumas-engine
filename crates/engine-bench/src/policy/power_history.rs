@@ -55,7 +55,7 @@ impl Screen {
                 [name, step] => match (name.as_str(), step.as_i64()) {
                     (Some("FullPower"), Some(1)) => Some(true),
                     (Some("Concentration" | "Preservation"), Some(1 | 2)) |
-                    (Some("OverPreservation"), Some(1)) => Some(false),
+                    (Some("OverPreservation" | "Leisurely"), Some(1)) => Some(false),
                     _ => None,
                 },
                 _ => None,
@@ -181,7 +181,7 @@ fn play_fee(b: &mut Engine, obs: &Value, slot: usize, s: Screen) -> i32 {
     let Ok(cost) = b.card_stats(c) else { return 0 };
     let surcharge = i32::from(b.stance.ty == 1 && b.stance.step >= 2);
     if b.stamina > 0 && cost.stamina - cost.blockable.min(b.block) > surcharge { return 0; }
-    cost.full_power.clamp(0, s.balance) // a legal play can drain a partial wallet
+    cost.full_power.clamp(0, s.balance) // bound an observed debit, not permission for a future play
 }
 
 // Public benchmark scene hooks are compiled from named pack references.

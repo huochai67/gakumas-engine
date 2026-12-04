@@ -5,7 +5,6 @@ use serde_json::Value;
 
 #[derive(Clone, Default)]
 pub(super) struct PublicGuard {
-    discovery_turn: Option<i32>,
     retired: Option<&'static str>,
     // A Select is a continuation of its parent, possibly on a different turn.
     pub(super) public_parent: bool,
@@ -18,18 +17,7 @@ impl PublicGuard {
         self.retired.get_or_insert(reason);
     }
 
-    /// A newly reported model cannot drive an irreversible decision on its discovery
-    /// turn. Once contradicted, the rest of the episode is played from public observations.
-    pub(super) fn route_veto(&mut self, turn: i32, present: bool, reanchored: bool, exhausted: bool) -> Option<&'static str> {
-        if self.retired.is_none() {
-            if reanchored { self.retire("public-reanchor"); }
-            else if exhausted { self.retire("model-exhausted"); }
-            else if !present && self.discovery_turn.is_some() { self.retire("model-lost"); }
-        }
-        if let Some(cause) = self.retired { return Some(cause); }
-        if present && turn == *self.discovery_turn.get_or_insert(turn) { return Some("discovery-turn"); }
-        None
-    }
+    pub(super) fn reason(&self) -> Option<&'static str> { self.retired }
 }
 
 pub(super) fn face(card: &Value) -> Option<(&str, i32)> {
@@ -66,19 +54,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn route_cannot_revive_after_public_contradiction_or_loss() {
-        let mut guard = PublicGuard::default();
-        assert_eq!(guard.route_veto(2, true, false, false), Some("discovery-turn"));
-        assert_eq!(guard.route_veto(2, true, false, false), Some("discovery-turn"));
-        assert_eq!(guard.route_veto(3, true, false, false), None);
-        let mut lost = guard.clone();
-        guard.retire("public-contradiction");
-        assert_eq!(guard.route_veto(4, true, false, false), Some("public-contradiction"));
-        assert_eq!(lost.route_veto(4, false, false, false), Some("model-lost"));
-        assert_eq!(lost.route_veto(5, true, false, false), Some("model-lost"));
-    }
-
-    #[test]
     fn contradicted_and_exhausted_routes_still_choose_the_scoring_public_action() {
         use crate::policy::{decide_action, hydrate_with_shadow, ObsTracker, PimcConfig};
         use crate::problem::BenchMasterIndex;
@@ -93,21 +68,30 @@ mod tests {
             "hand":[],"deck":[],"grave":[],"lost":[],"hold":[],"status":[],"drinks":["juice"],"legal":[["end"],["drink",0]]});
         let loadout = json!({});
         let cfg = PimcConfig { mode:"seedlock-fast".into(), budget_ms:200, worlds:8, threads:1, ..Default::default() };
-        for reason in ["public-contradiction", "model-exhausted"] {
-            let mut t = ObsTracker::default();
+        for reason in ["public-contradiction", "model-exhausted", "episode-budget"] {
+            let mut t = if reason == "episode-budget" {
+                ObsTracker::for_episode(std::time::Instant::now() - std::time::Duration::from_secs(31))
+            } else { ObsTracker::default() };
             t.observe(&obs);
             if reason == "public-contradiction" {
                 let (mut inconsistent, _, _) = hydrate_with_shadow(&idx, &obs, &loadout, &t).unwrap();
                 inconsistent.turn += 1;
                 t.seed_tracker.initialized = true;
                 t.seed_tracker.locked_engine = Some(inconsistent);
-            } else {
+            } else if reason == "model-exhausted" {
                 t.seed_tracker.failed = true;
             }
             let d = decide_action(&idx, &obs, &loadout, &mut t, &mut 77, &cfg).unwrap();
             assert_eq!(d.action, json!(["drink",0]));
             assert_eq!(d.meta["publicCause"], reason);
             assert!(t.public_guard.retired() && !t.seed_tracker.is_locked());
+            // A new turn cannot revive a contradicted route.
+            let mut next = obs.clone();
+            next["exam"] = json!({"turn":2,"limit":2,"types":[1,1],"permil":[1000,1000,1000],"plan":2});
+            t.observe(&next);
+            let again = decide_action(&idx, &next, &loadout, &mut t, &mut 99, &cfg).unwrap();
+            assert_eq!(again.action, json!(["drink",0]));
+            assert_eq!(again.meta["publicCause"], reason);
         }
     }
 

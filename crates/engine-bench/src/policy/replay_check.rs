@@ -156,7 +156,7 @@ fn check_impl(idx: &BenchMasterIndex, loadout: &Value, replay: &Value, screen: b
             // One-step counterfactual on the *same* locked board, not the unordered public
             // reconstruction. Keep tracking the original command history for comparable rows.
             if let Some(raw) = tracked.seed_tracker.locked_engine.as_ref() {
-                if obs["status"].is_array() && crate::seedlock::correct_public_gauges(&mut model, &public) {
+                if obs["status"].is_array() && crate::seedlock::correct_public_gauges(&mut model, &public, false) {
                     match model.step_with_selects(code, choices.clone()) {
                         Ok(_) => row["gaugeSyncedScore"] = model.score_of().into(),
                         Err(e) => row["gaugeSyncError"] = Value::String(e),

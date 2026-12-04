@@ -172,6 +172,50 @@ fn write_trace_step(
     writer.write_all(b"\n")
 }
 
+// Compare the public pre-action fields written by write_trace_step. Do not use
+// solver metadata, a predicted terminal, or the trace's target as a substitute
+// for the current judge's physical hand or ordered Select menu.
+fn traced_action<'a>(c: &BenchCase, obs: &Value, row: &'a Value) -> R<&'a Value> {
+    if row["id"].as_str() != Some(c.id.as_str()) || row["slot"].as_u64() != Some(c.slot as u64) {
+        return Err("trace is not for the supplied case".into());
+    }
+    for (name, value) in [
+        ("step", &obs["i"]), ("turn", &obs["exam"]["turn"]), ("score", &obs["num"]["score"]),
+        ("stamina", &obs["num"]["stamina"]), ("block", &obs["num"]["block"]), ("playable", &obs["num"]["playable"]),
+        ("stance", &obs["stance"]), ("hand", &obs["hand"]), ("drinks", &obs["drinks"]),
+        ("status", &obs["status"]), ("legal", &obs["legal"]),
+    ] {
+        if row.get(name) != Some(value) { return Err(format!("different public field: {name}")); }
+    }
+    if row.get("select") != obs.get("select") { return Err("different public field: select".into()); }
+    let action = &row["action"];
+    if !obs["legal"].as_array().is_some_and(|menu| menu.contains(action)) {
+        return Err("recorded action is not legal on this screen".into());
+    }
+    Ok(action)
+}
+
+/// Rejudge one complete local `eval --trace` without a solver or network.
+/// The seed belongs to the explicit local case, never to a player or trace.
+pub fn check_local_trace(idx: &BenchMasterIndex, problem: &BenchProblem, c: &BenchCase, path: &Path) -> R<Value> {
+    if problem.id != c.id { return Err("problem and case differ".into()); }
+    let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut judge = LocalJudge::new(idx, problem, c.seed)?;
+    let (mut steps, mut selects) = (0usize, 0usize);
+    for row in serde_json::Deserializer::from_reader(BufReader::new(f)).into_iter::<Value>() {
+        let row = row.map_err(|e| format!("trace at step {steps}: {e}"))?;
+        if judge.is_finished() { return Err(format!("trace continues past terminal at step {steps}")); }
+        let obs = judge.public_obs();
+        let action = traced_action(c, &obs, &row).map_err(|e| format!("step {steps}: {e}"))?;
+        judge.step(action).map_err(|e| format!("step {steps}: {e}"))?;
+        selects += usize::from(action[0] == "select");
+        steps += 1;
+    }
+    if steps == 0 || !judge.is_finished() { return Err(format!("trace ends before terminal after {steps} steps")); }
+    Ok(serde_json::json!({"schema":"local-blind-trace.v1","id":c.id,"slot":c.slot,
+        "steps":steps,"selects":selects,"score":judge.score()}))
+}
+
 /// Run offline blind-play evaluation on `cases` (supports `--resume` from an existing JSONL file).
 /// A decision trace requires a new file and a fresh (non-resumed) run.
 /// Optional fixed NN opening turns produce counterfactual screen-policy evaluations from a shared prefix.
@@ -286,7 +330,7 @@ fn run_one_blind_episode(
         }
     };
     let loadout = judge.loadout.clone();
-    let mut tracked = ObsTracker::default();
+    let mut tracked = ObsTracker::for_episode(t0);
     let mut world_rng = crate::policy::PUBLIC_TAPE_START;
     let mut step_ms = Vec::new();
     let mut rollouts = 0u64;
@@ -633,6 +677,12 @@ mod tests {
         let select = record(&obs, json!(["select",[0,1]]), Value::Null);
         assert_eq!(select["optionIndex"], 2);
         assert_eq!(select["select"]["cards"], obs["select"]["cards"]);
+        let case = BenchCase { id:"case".into(), slot:3, seed:17, plan:String::new(), stage:String::new() };
+        assert_eq!(traced_action(&case, &obs, &select).unwrap(), &select["action"]);
+        // All candidate index arrays and all scalar totals still match. The same
+        // answer no longer chooses the same entities in the same order.
+        obs["select"]["cards"].as_array_mut().unwrap().swap(0, 1);
+        assert!(traced_action(&case, &obs, &select).is_err());
         assert_eq!(select["action"], obs["legal"][2]);
     }
 

@@ -228,28 +228,32 @@ impl LocalJudge {
         let mut costs = Vec::new();
         let mut pcount = Vec::new();
         for st in self.engine.statuses.iter() {
-            if st.search_id().is_empty() || !st.uses_truthy() { continue; }
-            let left = st.uses() - st.used();
-            if left <= 0 { continue; }
-            if st.is_kind("cardCostFix") && st.turns() >= 900 {
-                costs.push(serde_json::json!([st.search_id(), st.value(), left]));
-            } else if st.is_kind("effectPlayCountBuff") {
-                let duration = if st.turns() >= 900 { -1 } else { st.turns() };
-                pcount.push(serde_json::json!([st.search_id(), st.value(), left, duration]));
+            if !st.search_id().is_empty() && st.uses_truthy() {
+                let left = st.uses() - st.used();
+                if left > 0 {
+                    if st.is_kind("cardCostFix") && st.turns() >= 900 {
+                        costs.push(serde_json::json!([st.search_id(), st.value(), left]));
+                    } else if st.is_kind("effectPlayCountBuff") {
+                        let duration = if st.turns() >= 900 { -1 } else { st.turns() };
+                        pcount.push(serde_json::json!([st.search_id(), st.value(), left, duration]));
+                    }
+                }
             }
-        }
-        for st in arr(&snap["statuses"]) {
-            let kind = s(&st["kind"]);
-            let val = n(&st["value"]);
-            let turns = n(&st["turns"]);
-            if let Some((uobs_name, is_permil)) = engine_status_to_uobs(kind) {
-                let wire_val = if is_permil {
-                    Value::from(val as f64 / 1000.0)
-                } else {
-                    Value::from(val)
-                };
-                let wire_turns = if turns >= 999 { -1 } else { turns };
-                statuses.push(serde_json::json!([uobs_name, wire_val, wire_turns]));
+            if let Some((name, is_permil)) = engine_status_to_uobs(st.kind()) {
+                let turns = st.turns();
+                let wire_turns = if turns >= 999 || (name == "anti_debuff" && turns >= 900) { -1 } else { turns };
+                let wire_val = if name == "anti_debuff" {
+                    let stock = st.debuff_blocks();
+                    if stock == 0 { continue; }
+                    if let Some(row) = statuses.iter_mut().find(|r| r[0] == name && r[2] == wire_turns) {
+                        row[1] = (row[1].as_i64().unwrap() + stock).into();
+                        continue;
+                    }
+                    Value::from(stock)
+                } else if is_permil {
+                    Value::from(st.value() as f64 / 1000.0)
+                } else { Value::from(st.value()) };
+                statuses.push(serde_json::json!([name, wire_val, wire_turns]));
             }
         }
         if self.engine.gimmick_zeal > 0 {
@@ -341,6 +345,24 @@ impl LocalJudge {
         obs
     }
 
+    fn native_code(&self, op: &str, args: &[Value]) -> R<i32> {
+        match op {
+            "end" => Ok(-1),
+            "play" => Ok(args.get(1).and_then(Value::as_u64).ok_or("play missing index")? as i32),
+            "drink" => {
+                let ui = args.get(1).and_then(Value::as_u64).ok_or("drink missing slot")? as usize;
+                let mut copy = ui;
+                for (slot, d) in self.engine.drinks.iter().enumerate() {
+                    let uses = d.uses.max(0) as usize;
+                    if copy < uses { return Ok(-2 - slot as i32); }
+                    copy -= uses;
+                }
+                Err(format!("illegal drink slot {ui}"))
+            }
+            other => Err(format!("illegal action op `{other}`")),
+        }
+    }
+
     /// Apply a policy action (`["play", idx]`, `["drink", idx]`, `["end"]`, or `["select", [...]]`).
     pub fn step(&mut self, action: &Value) -> R<()> {
         let arr_a = action.as_array().ok_or("action must be an array")?;
@@ -378,30 +400,7 @@ impl LocalJudge {
             }
         }
 
-        let action_code = match op {
-            "end" => -1i32,
-            "play" => {
-                let idx = arr_a.get(1).and_then(Value::as_u64).ok_or("play missing index")? as i32;
-                idx
-            }
-            "drink" => {
-                let obs_slot = arr_a.get(1).and_then(Value::as_u64).ok_or("drink missing slot")? as usize;
-                // Map expanded per-copy drink slot to deduped Engine.drinks slot
-                let mut cur = 0usize;
-                let mut found = None;
-                for (di, d) in self.engine.drinks.iter().enumerate() {
-                    let u = d.uses.max(0) as usize;
-                    if obs_slot < cur + u {
-                        found = Some(di);
-                        break;
-                    }
-                    cur += u;
-                }
-                let dedup = found.ok_or_else(|| format!("illegal drink slot {obs_slot}"))?;
-                -2 - (dedup as i32)
-            }
-            other => return Err(format!("illegal action op `{other}`")),
-        };
+        let action_code = self.native_code(op, arr_a)?;
 
         let parent = self.engine.clone();
         let mut trial = self.engine.clone();
@@ -444,4 +443,50 @@ fn parse_select_required(
         max,
         candidates,
     })
+}
+
+#[cfg(test)]
+mod immunity_tests {
+    use super::*;
+    use crate::policy::{hydrate_with_shadow, ObsTracker};
+    use crate::seedlock::correct_public_gauges;
+    use engine_core::{data, master_pack::REQUIRED_TABLES, Master, Status};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn two_public_immunities_block_two_penalties_not_one_or_three() {
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES { tables[name] = data!([]); }
+        let idx = BenchMasterIndex::build(Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap()));
+        let mut e = engine_core::search::hydrate_obs_engine(Arc::clone(&idx.master), data!({})).unwrap();
+        e.statuses.push(Status::from_cell(&data!({"id":"first","kind":"antiDebuff","value":0,"turns":997})));
+        e.statuses.push(Status::from_cell(&data!({"id":"second","kind":"antiDebuff","value":0,"turns":999,"uses":1,"used":1})));
+        let mut judge = LocalJudge { engine:e, loadout:json!({}), step_index:0, pending:None,
+            meta:ProblemRuntimeMeta { produce_id:String::new(), idol_card_id:String::new(), plan_num:1,
+                obs_step:"mid1".into(), turn_types_int:vec![1], permils:[1000;3] } };
+        let mut obs = judge.public_obs();
+        assert_eq!(obs["status"], json!([["anti_debuff",2,-1]]));
+        for hosted in [false, true] {
+            if hosted { obs["v"] = json!("uiobs.v2"); }
+            let (mut public, _, _) = hydrate_with_shadow(&idx, &obs, &judge.loadout, &ObsTracker::default()).unwrap();
+            assert_eq!(public.status_value("antiDebuff"), 0);
+            let mut known = judge.engine.clone();
+            assert!(!correct_public_gauges(&mut known, &public, hosted));
+            assert_eq!(known.count_statuses("antiDebuff"), 2); // agreeing inventory keeps the two physical grants
+            let mut stale = known.clone();
+            stale.statuses.remove(0);
+            assert!(correct_public_gauges(&mut stale, &public, hosted));
+            assert_eq!(stale.statuses[0].to_cell()["id"].as_str(), Some("second"));
+            for b in [&mut known, &mut public, &mut stale] {
+                for stock in [1, 0] {
+                    b.apply_status_enchant("penalty", 1, 2, "staminaConsumptionAdd", &Cell::Null).unwrap();
+                    assert_eq!(b.debuff_blocks(), stock);
+                    assert!(!b.has("staminaConsumptionAdd"));
+                }
+                b.apply_status_enchant("penalty", 1, 2, "staminaConsumptionAdd", &Cell::Null).unwrap();
+                assert_eq!(b.status_turns("staminaConsumptionAdd"), 2);
+            }
+        }
+    }
 }

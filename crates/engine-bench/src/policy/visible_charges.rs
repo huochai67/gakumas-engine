@@ -29,7 +29,7 @@ fn repeat_clock(st: &Status, turn: i32, hosted: bool) -> Option<Clock> {
     let age = turn - grant;
     let skipped = i32::from(!first_ticks);
     let initial = st.turns().checked_add((age - skipped).max(0))?;
-    let wire = st.turns() + i32::from(hosted && age == 0 && !first_ticks);
+    let wire = if hosted { super::scalar_clock::boundaries(st, turn) } else { st.turns() };
     Some(Clock { grant, first_ticks, initial, wire })
 }
 

@@ -886,7 +886,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 prob_list.into_iter().map(|p| (p.id.clone(), p)).collect();
             if route_repair {
                 let rows = engine_bench::judge::open_route::run(&idx, &prob_map, &case_list, budget_ms,
-                    threads, level, inner, nn_model.as_deref(), &out)?;
+                    threads, level, inner, nn_model.as_deref(), None, &out)?;
                 print_comparison_report("local explicit-seed route repair", &rows, None, None);
                 return Ok(0);
             }

@@ -643,6 +643,7 @@ pub fn build_loadout_template_engine(
     idx: &BenchMasterIndex,
     loadout: &Value,
     obs: &Value,
+    online_hosted: bool,
 ) -> R<(Engine, Vec<Value>, [i32; 3], i32, i32)> {
     let ex = obs.get("exam").unwrap_or(&Value::Null);
     let prod_id = ex
@@ -749,17 +750,17 @@ pub fn build_loadout_template_engine(
         })
         .collect();
 
-    // Match live server enchant registration order: main_item_enchant_ids -> produce_item_ids -> lesson_start_enchant_ids -> memory
-    let mut items: Vec<Value> = Vec::new();
-    if let Some(eids) = loadout.get("main_item_enchant_ids").and_then(Value::as_array) {
+    // Hosted registers the main item first; LocalJudge registers it after the
+    // produce items. Order matters when one effect creates cards and another grows them.
+    let mut items = Vec::new();
+    let mut main_item = loadout.get("main_item_enchant_ids").and_then(Value::as_array).and_then(|eids| {
         let effs: Vec<Value> = eids
             .iter()
             .filter_map(|v| v.as_str().filter(|x| !x.is_empty()).map(|id| serde_json::json!({ "id": id })))
             .collect();
-        if !effs.is_empty() {
-            items.push(serde_json::json!({ "id": "__main_item__", "effects": effs }));
-        }
-    }
+        (!effs.is_empty()).then(|| serde_json::json!({ "id": "__main_item__", "effects": effs }))
+    });
+    if online_hosted { items.extend(main_item.take()); }
     if let Some(pids) = loadout.get("produce_item_ids").and_then(Value::as_array) {
         for pidv in pids {
             let Some(pid) = pidv.as_str() else { continue; };
@@ -780,6 +781,7 @@ pub fn build_loadout_template_engine(
             }
         }
     }
+    items.extend(main_item);
     if let Some(eids) = loadout.get("lesson_start_enchant_ids").and_then(Value::as_array) {
         let effs: Vec<Value> = eids
             .iter()
@@ -875,6 +877,8 @@ pub fn build_loadout_template_engine(
         "attributePermils": { "vocal": b_vo, "dance": b_da, "visual": b_vi },
         "turnGimmicks": turn_gimmicks,
         "startTurn": 1,
+        "hostedAudition": online_hosted,
+        "extendLastTurnTarget": online_hosted,
         "skipInitialTurnStart": false,
         "strict": true,
     });
