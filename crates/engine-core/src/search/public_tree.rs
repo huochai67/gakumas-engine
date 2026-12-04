@@ -146,10 +146,8 @@ fn trajectory(world: &Engine, root: i32, mut tape: u32, policy: &PolicyMap, unti
     let mut probe_rng = tape ^ 0x7684_7aa1;
     b.select_live = true;
     let select_seed = sample_u32(&mut tape);
-    LIVE_SELECT.with(|s| *s.borrow_mut() = Some(LiveSelectCtx {
-        // Synchronous engine steps only; the guard clears this before policy expires.
-        policy_ptr: policy, prng: select_prng.unwrap_or(select_seed), seq: Vec::new(), recorded: Vec::new(),
-    }));
+    // Synchronous engine steps only; the guard clears this before policy expires.
+    LIVE_SELECT.with_borrow_mut(|s| *s = Some(LiveSelectCtx::new(policy, select_prng.unwrap_or(select_seed), None)));
     let _guard = LiveSelectGuard;
     result.started = true;
     let mut action = root;
@@ -166,7 +164,6 @@ fn trajectory(world: &Engine, root: i32, mut tape: u32, policy: &PolicyMap, unti
             LIVE_SELECT.with(|s| {
                 if let Some(ctx) = s.borrow_mut().as_mut() {
                     ctx.recorded.clear();
-                    ctx.seq.clear();
                 }
             });
         }
@@ -294,7 +291,7 @@ enum Job {
 }
 enum Answer {
     Roll(usize, Trial),
-    Teach(Vec<SeqStep>, SearchStats),
+    Teach(PolicySequence, SearchStats),
     Price(usize, Option<(i32, bool)>, u64),
 }
 
@@ -568,9 +565,9 @@ pub fn choose(base: &Engine, legal: &[i32], seed: u32, budget_ms: u64, threads: 
                             }
                             Job::Teach { board, mut tape, until } => {
                                 let mut stats = SearchStats { rollouts: 0, steps: 0 };
-                                let mut seq = Vec::new();
+                                let mut seq = PolicySequence::default();
                                 if Instant::now() < until {
-                                    seq = nrpa_alpha(1, &PolicyMap::default(), &board, &mut tape, until,
+                                    seq = nrpa_alpha::<false>(1, &PolicyMap::default(), &board, &mut tape, until,
                                                      48, 1.0, Some(roots), &mut stats).seq;
                                 }
                                 Answer::Teach(seq, stats)

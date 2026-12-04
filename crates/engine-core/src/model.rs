@@ -410,6 +410,12 @@ impl Engine {
             return Ok(None);
         };
         let Some(choice) = choices.get(self.select_cursor) else {
+            if let Some(pick) = crate::search::implicit_hosted_pick(self, candidates, min, max, effect) {
+                return Ok(Some(pick));
+            }
+            if crate::search::endgame::capture(self, candidates, min, max, effect) {
+                return Err("tail select".to_owned());
+            }
             // Freshly generated candidates need not belong to a pool. Include their
             // identities, not just handles that only this unfinished branch understands.
             let options: Vec<_> = candidates.iter().map(|&c| self.card(c).to_cell()).collect();
@@ -561,6 +567,11 @@ impl Engine {
             if !self.pools.hand.is_empty() && !self.config.support_cards.is_empty() {
                 let dealt = self.pools.hand.clone();
                 self.check_support_card_upgrades(&dealt)?;
+            }
+            // Hosted pays ordinary StartPlay gates on the first dealt hand too.
+            // Like subsequent turn draws, resolve these before the timer batch.
+            if self.config.hosted_audition {
+                self.tick_triggers("ProduceExamPhaseType_StartPlay", &Cell::Null)?;
             }
             self.fire_phase_enchants(
                 &[

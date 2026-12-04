@@ -46,9 +46,7 @@ fn roll_in(base: &Engine, root: &[i32], g: &NnGuidance<'_>, item: usize, seed: u
     let mut skip = item != 0 && stream(seed, 3) & 3 == 0;
     let mut exploration = stream(seed, 4);
     b.select_live = true;
-    LIVE_SELECT.with(|slot| { slot.replace(Some(LiveSelectCtx {
-        policy_ptr: policy, prng: stream(seed, 5), seq: Vec::new(), recorded: Vec::new(),
-    })); });
+    LIVE_SELECT.with_borrow_mut(|s| *s = Some(LiveSelectCtx::new(policy, stream(seed, 5), None)));
     let _guard = LiveSelectGuard;
     for step in 0..160 {
         if b.is_finished() || Instant::now() >= until { break; }
@@ -79,7 +77,7 @@ fn roll_in(base: &Engine, root: &[i32], g: &NnGuidance<'_>, item: usize, seed: u
         if b.select_fired {
             b.select_fired = false;
             LIVE_SELECT.with(|slot| {
-                if let Some(c) = slot.borrow_mut().as_mut() { c.seq.clear(); c.recorded.clear(); }
+                if let Some(c) = slot.borrow_mut().as_mut() { c.recorded.clear(); }
             });
         }
     }

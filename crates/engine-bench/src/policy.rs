@@ -1085,7 +1085,7 @@ fn decide_select_pimc(
                 if cfg.worlds == 0 { cfg.threads.clamp(1, 8) } else { cfg.worlds.clamp(1, 16) }
             };
             let world_seeds = world_seeds(world_rng, w_count);
-            let (best_ci, rollouts, _steps, geos) = engine_core::search::eval_boards_across_worlds(
+            let (best, rollouts, _steps) = engine_core::search::eval_boards_across_worlds(
                 &cand_boards,
                 &world_seeds,
                 if cfg.mode == "public-tree" || tracked.public_guard.public_parent {
@@ -1095,13 +1095,14 @@ fn decide_select_pimc(
                 cfg.level,
                 cfg.inner_iter,
             );
+            let (best_ci, best_geo) = best.unwrap_or((0, 0.0));
             let chosen_li = cand_legal_idx[best_ci];
             return Decision {
                 action: legal[chosen_li].clone(),
                 meta: serde_json::json!({
                     "mode": "select-pimc",
                     "candidates": cand_boards.len(),
-                    "bestGeo": geos.get(best_ci).copied().unwrap_or(0.0).round() as i64,
+                    "bestGeo": best_geo.round() as i64,
                 }),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 rollouts,

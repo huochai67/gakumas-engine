@@ -19,9 +19,7 @@ fn collect(base: &Engine, root: &[i32], g: &NnGuidance<'_>, target: u16, deal: u
            policy: &PolicyMap, timing: &ResourceTiming, until: Instant, ws: &mut Scratch, work: &mut Batch) -> Option<Path> {
     let mut b = afterstate::public_probe(base, deal);
     b.select_live = true;
-    LIVE_SELECT.with(|slot| slot.replace(Some(LiveSelectCtx {
-        policy_ptr: policy, prng: sample_u32(&mut tape), seq: Vec::new(), recorded: Vec::new(),
-    })));
+    LIVE_SELECT.with_borrow_mut(|s| *s = Some(LiveSelectCtx::new(policy, sample_u32(&mut tape), None)));
     let _guard = LiveSelectGuard;
     let mut nodes: Vec<Node> = Vec::new();
     ws.actions.clear();
@@ -76,7 +74,7 @@ fn collect(base: &Engine, root: &[i32], g: &NnGuidance<'_>, target: u16, deal: u
         if b.select_fired {
             b.select_fired = false;
             LIVE_SELECT.with(|slot| {
-                if let Some(ctx) = slot.borrow_mut().as_mut() { ctx.seq.clear(); ctx.recorded.clear(); }
+                if let Some(ctx) = slot.borrow_mut().as_mut() { ctx.recorded.clear(); }
             });
         }
     }
@@ -128,12 +126,14 @@ mod tests {
     fn exercised_suffix_cannot_consume_wait_select_cursor_or_history() {
         let policy = PolicyMap::default();
         LIVE_SELECT.with(|slot| {
-            slot.replace(Some(LiveSelectCtx { policy_ptr: &policy, prng: 7, seq: Vec::new(), recorded: vec![vec![2]] }));
+            let mut outer = LiveSelectCtx::new(&policy, 7, None);
+            outer.recorded.push(vec![2]);
+            slot.replace(Some(outer));
             let _outer = LiveSelectGuard;
             {
                 let _restore = lookahead::RestoreSampler::suspend();
                 assert!(slot.borrow().is_none());
-                slot.replace(Some(LiveSelectCtx { policy_ptr: &policy, prng: 7, seq: Vec::new(), recorded: Vec::new() }));
+                slot.replace(Some(LiveSelectCtx::new(&policy, 7, None)));
                 let _inner = LiveSelectGuard;
                 sample_u32(&mut slot.borrow_mut().as_mut().unwrap().prng);
             }

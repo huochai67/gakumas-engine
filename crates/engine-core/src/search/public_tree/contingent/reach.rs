@@ -102,8 +102,7 @@ pub(super) fn collect(base: &Engine, roots: &[i32], g: &NnGuidance<'_>, seed: u3
             if Instant::now() >= until { break 'deals; }
             let mut b = if arm + 1 == roots.len() { world.take().unwrap() } else { world.as_ref().unwrap().clone() };
             b.select_live = true;
-            LIVE_SELECT.with(|slot| { slot.replace(Some(LiveSelectCtx { policy_ptr: &policy,
-                prng: stream(draw, 1), seq: Vec::new(), recorded: Vec::new() })); });
+            LIVE_SELECT.with_borrow_mut(|s| *s = Some(LiveSelectCtx::new(&policy, stream(draw, 1), None)));
             let _guard = LiveSelectGuard;
             let mut exploration = stream(draw, 2);
             let mut action = root;
@@ -120,7 +119,7 @@ pub(super) fn collect(base: &Engine, roots: &[i32], g: &NnGuidance<'_>, seed: u3
                 if b.select_fired {
                     b.select_fired = false;
                     LIVE_SELECT.with(|slot| {
-                        if let Some(c) = slot.borrow_mut().as_mut() { c.seq.clear(); c.recorded.clear(); }
+                        if let Some(c) = slot.borrow_mut().as_mut() { c.recorded.clear(); }
                     });
                 }
                 legal_actions_into(&mut b, &mut actions);
