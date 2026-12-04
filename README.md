@@ -42,7 +42,7 @@ gakumas-engine/
 | **2** | **NN-Hybrid PIMC** | `hybrid` | `screen` | **Neon** (`v1–v3`) | 独立随机世界采样 + GKNet-v2 与多线程 GNRPA 混合搜索 |
 | **3** | **Public-Tree（主力）** | **`public-tree`** | **`screen`** | **Neon & Astra** (`v6–v21`) | 分层抽牌 + 同未来多臂配对赛跑 + 下回合重决策前瞻 + 饮料计划 + 尾局条件分支图 + 跨屏承诺校验 |
 | **4** | **Seedlock-Exact** | `seedlock` | `seed` | **Neon** (`v4–v5.1`) | 公开观测恢复 32-bit PRNG 种子 + 每步全预算多线程明牌 GNRPA + `≤2T` 精确尾局 DFS |
-| **5** | **Seedlock-Fast** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+`) | 公开观测锁种 + 整局可执行路线缓存/局部修线 + 公开量校准 + 错锁自动退守 `public-tree` |
+| **5** | **Seedlock-Fast** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+ / v0.3.0`) | 公开观测锁种 + 正交双岛（无偏 vs 延迟饮料 L3/L4）+ L2 饮料日历 + 早期饮料局内复核 + 纯计算 ≤ 28s 预算管家 + 零分配并行尾局 DFS |
 
 > 另注：**v0** 初始基线由 **Astra** 编写；完整版本迭代与各阶段明细见 [docs/notes/algorithms.md](docs/notes/algorithms.md)。
 
@@ -58,7 +58,9 @@ gakumas-engine/
 | **4. `seedlock` (`-b 800`)** | `seed` | Neon | **`807,051`** | `550,739 / 668,349 / 1,202,066` | `2.403×` | `801.3 / 802.5 / 2336.7 ms` | `22.37 s` |
 | **5. `seedlock-fast` (`-b 800`)** | `seed` | Neon & Astra | **`756,062`** | `553,871 / 765,198 / 949,117` | `2.393×` | **`2.8`** `/ 1041.8 / 2401.3 ms` | **`6.43 s`** |
 
-> 说明：`public-tree` 在 Dev-60 上对 `hybrid` 为 **33W–27L** 且单局提速 **1.84×**；`seedlock-fast` 在同等 `800ms` 预算下达到 `seedlock` **99.6%** 的几何均比（`geo = 0.9956`，PLAN1/PLAN2 反超）而整局速度提升 **3.48×**（`p50 = 2.8 ms`）。
+> 说明：`public-tree` 在 Dev-60 上对 `hybrid` 为 **33W–27L** 且单局提速 **1.84×**；`seedlock-fast` 在 `v0.2.0` 同等 `800ms` 预算下达到 `seedlock` **99.6%** 的几何均比（`geo = 0.9956`，PLAN1/PLAN2 反超）而整局速度提升 **3.48×**（`p50 = 2.8 ms`）。
+>
+> **最新 `v0.3.0` 发布版（`seedlock-fast v10.0` / 线上 `gakumas-engine-seedlock-v9`，`-b 500 -j 24`，无 NN）**：本地 `Dev-60` 提升至 **`978,667`**（`PLAN1/2/3 = 767,018 / 841,980 / 1,327,004`，`60/60` 锁种，`0 Err/Illegal/Over`，`p50 = 1.2 ms`，均时 `24.73 s` / 最大 `28.00 s`）；线上 Hosted Core-120 × 2 达到 **`1,447,706`** 均分、**`Geo = 0.861`**（`0/0` Err/Ov，纯算法均时 `23.96 s` / 最大 `28.02 s`）。详见 [docs/notes/seedlock-fast-v10.md](docs/notes/seedlock-fast-v10.md)。
 
 ---
 
