@@ -202,11 +202,14 @@ def cmd_lb(args: argparse.Namespace, client: WikiClient) -> int:
                     "by": r.get("by") or "-",
                     "sees": classify_sees(r),
                     "n": int(r.get("episodes") or 0),
+                    "problems": None,
+                    "core_problems": None,
                     "mean": float(r.get("mean_score") or 0.0),
                     "step_seconds": r.get("seconds") or r.get("step_seconds"),
                     "p50_ms": None,
                     "max_ms": None,
                     "errors": None,
+                    "unfinished": None,
                     "over": None,
                     "geo": None,
                     "kind": r.get("kind") or "-",
@@ -230,12 +233,14 @@ def cmd_lb(args: argparse.Namespace, client: WikiClient) -> int:
                     "sees": classify_sees(r),
                     "n": int(r.get("n") or 0),
                     "problems": r.get("problems"),
+                    "core_problems": r.get("core_problems"),
                     "seeds": r.get("seeds_per_problem"),
                     "mean": float(r.get("mean") or 0.0),
                     "step_seconds": r.get("step_seconds"),
                     "p50_ms": r.get("p50_ms"),
                     "max_ms": r.get("max_ms"),
                     "errors": r.get("errors"),
+                    "unfinished": r.get("unfinished"),
                     "over": r.get("over"),
                     "geo": vs.get("geo"),
                     "kind": r.get("kind") or args.kind,
@@ -246,7 +251,18 @@ def cmd_lb(args: argparse.Namespace, client: WikiClient) -> int:
 
     # Apply filters
     out = []
+    skipped_partial = 0
     for r in norm:
+        core_p = r.get("core_problems")
+        prob = r.get("problems")
+        if (
+            not args.include_partial
+            and core_p is not None
+            and core_p > 0
+            and (prob is None or int(prob) < int(core_p))
+        ):
+            skipped_partial += 1
+            continue
         if args.sees != "all" and r["sees"] != args.sees:
             continue
         if r["n"] < args.min_n:
@@ -274,20 +290,28 @@ def cmd_lb(args: argparse.Namespace, client: WikiClient) -> int:
         return 0
 
     src = f"/api/runs?set={args.set}" if args.all_runs else f"/api/leaderboard?set={args.set}&kind={args.kind}"
-    print(f"=== gakumas.wiki 榜单 [{src}] (sees={args.sees}, min_n={args.min_n}, 匹配 {len(out)} 条，展示前 {min(len(out), args.top)}) ===")
+    partial_note = f", 已剔除未跑全 {skipped_partial} 条(可加 --include-partial)" if skipped_partial else ""
+    print(f"=== gakumas.wiki 榜单 [{src}] (sees={args.sees}, min_n={args.min_n}{partial_note}, 匹配 {len(out)} 条，展示前 {min(len(out), args.top)}) ===")
     header = (
-        f"{'#':>3}  {'Label':<32} {'By':<14} {'Sees':<6} {'N':>5} "
+        f"{'#':>3}  {'Label':<32} {'By':<14} {'Sees':<6} {'Prob':>7} {'N':>5} "
         f"{'Step':>4} {'Mean Score':>11} {'Geo':>6} {'p50ms':>6} {'Err/Ov':>6}  {'Run ID'}"
     )
     print(header)
     print("-" * len(header))
     for i, r in enumerate(out[: args.top], 1):
+        prob, core_p = r.get("problems"), r.get("core_problems")
+        if prob is not None and core_p:
+            prob_s = f"{prob}/{core_p}"
+        elif prob is not None:
+            prob_s = str(prob)
+        else:
+            prob_s = "-"
         step_s = f"{r['step_seconds']}s" if r.get("step_seconds") is not None else "-"
         geo_s = f"{r['geo']:.3f}" if r.get("geo") is not None else "-"
         eo_s = f"{r['errors']}/{r['over']}" if r.get("errors") is not None else "-"
         print(
             f"{i:>3}  {shorten(str(r['label']), 32):<32} {shorten(str(r['by']), 14):<14} "
-            f"{r['sees']:<6} {r['n']:>5} {step_s:>4} {fmt_num(r['mean'], 11)} "
+            f"{r['sees']:<6} {prob_s:>7} {r['n']:>5} {step_s:>4} {fmt_num(r['mean'], 11)} "
             f"{geo_s:>6} {fmt_ms(r.get('p50_ms')):>6} {eo_s:>6}  {r['run']}"
         )
     return 0
@@ -573,6 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--grep", default="", help="按 label/by/run 关键字过滤")
     p_lb.add_argument("--sort", default="mean", choices=["mean", "geo", "p50", "n"], help="排序字段 (默认 mean)")
     p_lb.add_argument("--top", type=int, default=25, help="显示前 N 条 (默认 25)")
+    p_lb.add_argument("--include-partial", action="store_true", help="包含未跑全核心题单 (problems < core_problems) 的提交")
     p_lb.add_argument("--all-runs", action="store_true", help="查询 /api/runs（包含 dev 与未上榜提交）")
     p_lb.add_argument("--json", action="store_true", help="输出 JSON")
 
