@@ -133,13 +133,15 @@ pub fn run_hosted_eval(
         );
     }
 
-    // Clamp local thinking budget for safe network RTT headroom.
-    let max_safe_ms = ((cfg.step_seconds * 1000.0) - 1400.0).max(200.0) as u64;
+    let step_seconds = if is_dev { 5.0 } else { cfg.step_seconds };
+    // Clamp local thinking budget for safe single-step network RTT headroom (leaves >=2.2s under step=10s).
+    let max_safe_ms = ((step_seconds * 1000.0) - 1800.0).max(200.0) as u64;
     let mut pimc = cfg.pimc.clone();
+    pimc.step_cap_ms = max_safe_ms.min(7800);
     if pimc.budget_ms > max_safe_ms {
         eprintln!(
             "Clamping local PIMC budget {}ms -> {}ms to leave RTT headroom under step_seconds={}",
-            pimc.budget_ms, max_safe_ms, cfg.step_seconds
+            pimc.budget_ms, max_safe_ms, step_seconds
         );
         pimc.budget_ms = max_safe_ms;
     }
@@ -154,13 +156,23 @@ pub fn run_hosted_eval(
     } else {
         cfg.family.clone()
     };
-    let step_seconds = if is_dev { 5.0 } else { cfg.step_seconds };
     let seeds = if is_dev { 1 } else { cfg.seeds.max(1) };
 
-    let agent = ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build();
+        .timeout(Duration::from_secs(60));
+    if let Ok(proxy_url) = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+    {
+        if !proxy_url.trim().is_empty() {
+            if let Ok(proxy) = ureq::Proxy::new(proxy_url.trim()) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+    let agent = builder.build();
 
     let (eval_id, slots): (String, Vec<Value>) = if let Some(ref eid) = cfg.resume_eval_id {
         let info = api_request(&agent, &cfg.base_url, &token, "GET", &format!("/api/evals/{eid}"), None)?;
@@ -354,7 +366,8 @@ pub fn run_hosted_eval(
             &format!("/api/evals/{eval_id}/episodes"),
             Some(&serde_json::json!({ "id": prob_id, "slot": slot_num })),
         )?;
-        let mut request_log = out_path.map(|p| (p, ep_t0.elapsed(), Vec::new()));
+        let open_elapsed = ep_t0.elapsed();
+        let mut request_log = out_path.map(|p| (p, open_elapsed, Vec::new()));
         let ep_id = open
             .get("episode")
             .and_then(Value::as_str)
@@ -363,6 +376,9 @@ pub fn run_hosted_eval(
         let mut obs = open.get("obs").cloned().unwrap_or(Value::Null);
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
         let mut tracked = ObsTracker::for_episode(ep_t0);
+        if pimc.mode == "seedlock-fast" {
+            tracked.note_open_round_trip(open_elapsed);
+        }
         tracked.seed_tracker.online_hosted = true;
         // Public comparisons must not depend on an evaluation's slot number,
         // even as a source of artificial randomness. Match LocalJudge's tape.

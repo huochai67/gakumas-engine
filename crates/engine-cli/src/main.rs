@@ -979,6 +979,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 nn_val_weight,
                 nn_pol_weight,
                 nn,
+                step_cap_ms: step_seconds.map_or(0, |s| ((s * 1000.0) - 500.0).clamp(500.0, 6400.0) as u64),
             };
             let rows = run_offline_eval(
                 &idx,
@@ -1242,6 +1243,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                     nn_val_weight,
                     nn_pol_weight,
                     nn,
+                    step_cap_ms: 0,
                 },
             };
             let rows = run_hosted_eval(&idx, &cfg, out.as_deref())?;

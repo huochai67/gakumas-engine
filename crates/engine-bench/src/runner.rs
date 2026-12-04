@@ -242,6 +242,7 @@ pub fn run_offline_eval(
         Some((nn_prefix_turns, PimcConfig {
             mode: "nn".into(), budget_ms: 10, worlds: 1, threads: 1, level: 1, inner_iter: 1,
             nn_val_weight: cfg.nn_val_weight, nn_pol_weight: cfg.nn_pol_weight, nn: cfg.nn.clone(),
+            step_cap_ms: 0,
         }))
     };
     let mut trace = trace_path.map(|p| open_trace(p, out_path)).transpose()?;

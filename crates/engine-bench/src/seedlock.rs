@@ -1301,6 +1301,7 @@ pub struct SeedTracker {
     locked_missing_prompt: Option<String>,
     last_filter_sig: String,
     plan: CachedPlan,
+    first_lock_spent: bool,
     pub scan_ms: f64,
 }
 
@@ -1354,6 +1355,10 @@ impl SeedTracker {
         } else {
             self.candidates.len()
         }
+    }
+
+    pub(crate) fn has_locked_plan(&self) -> bool {
+        self.locked_engine.is_some() && !self.plan.commands.is_empty()
     }
 
     /// Workload estimate only. A witness may suggest a long game, never authorize a move.
@@ -1754,32 +1759,58 @@ impl SeedTracker {
 
     // Action index and failure class only: the optional offline trace never emits
     // a candidate key or hidden queue, including when the whole bank disagrees.
-    fn replay_public_checked(&self, seed: u32, burn: u8, deadline: Option<Instant>) -> Result<Engine, (usize, ReplayIssue)> {
+    fn replay_public_checked_into(
+        &self,
+        tpl: &Engine,
+        board: &mut Engine,
+        seed: u32,
+        burn: u8,
+        jump: Option<&opening::Jump>,
+        deadline: Option<Instant>,
+    ) -> Result<(), (usize, ReplayIssue)> {
         use ReplayIssue::{Rejected, Unproven};
         let (opening, after) = self.replay_screens.split_first().ok_or((0, Rejected("missing opening")))?;
         if after.len() != self.history.len() { return Err((after.len(), Rejected("history alignment"))); }
-        let mut board = instantiate_seed_engine(self.template.as_ref().ok_or((0, Rejected("missing template")))?, seed, burn)
-            .ok_or((0, Rejected("opening engine")))?;
-        if !opening.matches(&board) { return Err((0, Rejected("opening screen"))); }
+        board.reset_from(tpl);
+        let mut rng = if let Some(j) = jump {
+            j.state(seed.max(1))
+        } else {
+            let mut r = seed.max(1);
+            for _ in 0..burn { advance(&mut r); }
+            r
+        };
+        let n = board.pools.deck.len();
+        for i in (1..n).rev() {
+            let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+            board.pools.deck.swap(i, j);
+        }
+        board.rng = rng;
+        board.fire_opening_audition_entry().map_err(|_| (0, Rejected("opening engine")))?;
+        if !opening.matches(board) { return Err((0, Rejected("opening screen"))); }
         let hosted = self.online_auto_deck_hold();
         for (i, (step, screen)) in self.history.iter().zip(after).enumerate() {
             if let Some(n) = hosted.filter(|_| step.possible_silent_hand_hold(&self.replay_screens[i])) {
-                // Only this footprint needs an untouched pre-command board. The
-                // ordinary forward rule still wins whenever it defines an answer.
                 let parent = board.clone();
-                if let Err(error) = engine_core::search::replay_hosted_command(&mut board, step.action, n, None) {
+                if let Err(error) = engine_core::search::replay_hosted_command(board, step.action, n, None) {
                     let cap = Instant::now() + CACHE_REPLAY_SLICE;
                     let until = deadline.map_or(cap, |d| d.min(cap));
-                    board = audit_one_select(&parent, step.action, &error, screen, 8, until)
+                    *board = audit_one_select(&parent, step.action, &error, screen, 8, until)
                         .map_err(|e| (i + 1, e))?.0;
-                    continue; // that branch just passed the full screen check
+                    continue;
                 }
                 if !board.unsupported.is_empty() { return Err((i + 1, Unproven)); }
-            } else if !replay_step_resilient(&mut board, step, hosted) {
+            } else if !replay_step_resilient(board, step, hosted) {
                 return Err((i + 1, Rejected("command/Select")));
             }
-            if !screen.matches(&board) { return Err((i + 1, Rejected("public screen"))); }
+            if !screen.matches(board) { return Err((i + 1, Rejected("public screen"))); }
         }
+        Ok(())
+    }
+
+    fn replay_public_checked(&self, seed: u32, burn: u8, deadline: Option<Instant>) -> Result<Engine, (usize, ReplayIssue)> {
+        let tpl = self.template.as_ref().ok_or((0, ReplayIssue::Rejected("missing template")))?;
+        let mut board = tpl.clone();
+        self.replay_public_checked_into(tpl, &mut board, seed, burn, None, deadline)?;
         Ok(board)
     }
 
@@ -1793,6 +1824,212 @@ impl SeedTracker {
         self.plan = CachedPlan::default();
         self.candidates.clear();
         self.replay_hits.clear();
+    }
+
+    /// Mathematically sound necessary-condition draw strips for large candidate banks.
+    ///
+    /// Proves that every seed surviving `replay_public_checked` must match each returned
+    /// contiguous `q[start..start+len]` card-ID slice before the first non-top deck access,
+    /// non-support-upgrade RNG call, select prompt, reshuffle, or post-draw hand inspection.
+    fn proven_queue_strips(&self) -> Vec<(usize, usize, [u16; 16])> {
+        use engine_core::{DECK_AUDIT_HAND_AFTER_DRAW, DECK_AUDIT_NONTOP, DECK_AUDIT_RNG};
+        let Some((opening, after_screens)) = self.replay_screens.split_first() else { return Vec::new(); };
+        if after_screens.len() != self.history.len() || self.history.is_empty() { return Vec::new(); }
+        let Some(tpl) = self.template.as_ref() else { return Vec::new(); };
+        if self.candidates.is_empty() { return Vec::new(); }
+
+        // Refuse if any deck card has a non-empty MoveToHand trigger (could depend on drawn card ID).
+        for &c in &tpl.pools.deck {
+            let card = tpl.card(c);
+            for up in [card.upgrade_count(), card.upgrade_count() + 1] {
+                let row = tpl.master.card(card.id(), up);
+                if engine_core::s(&row["moveEffectTriggerType"]) == "ProduceCardMoveEffectTriggerType_Hand"
+                    && !arr(&row["moveProduceExamEffectIds"]).is_empty()
+                {
+                    if opening_trace() { eprintln!("  [seedlock] prefilter skip: card {} has MoveToHand trigger", card.id()); }
+                    return Vec::new();
+                }
+            }
+        }
+
+        // Find one opening-matching witness seed (candidates[0] may miss a T1 support-upgrade roll
+        // or duplicate-ID customize match, whereas all surviving seeds must pass `opening.matches`).
+        let mut witness = None;
+        let stride = (self.candidates.len() / 64).max(1);
+        let probe_keys = self.price_seeds.iter().copied()
+            .chain(self.replay_hits.iter().copied().take(8))
+            .chain((0..self.candidates.len().min(64)).map(|k| self.candidates[(k * stride) % self.candidates.len()]));
+        for (sd, burn) in probe_keys {
+            if let Some(b) = instantiate_seed_engine(tpl, sd, burn) {
+                if opening.matches(&b) && b.unsupported.is_empty() {
+                    witness = Some((sd, burn, b));
+                    break;
+                }
+            }
+        }
+        let Some((s0, b0, mut board)) = witness else {
+            if opening_trace() { eprintln!("  [seedlock] prefilter skip: no opening-matching witness in probe"); }
+            return Vec::new();
+        };
+
+        // Verify the opening deck queue matches our fast generator element-for-element!
+        let mut rng0 = s0.max(1);
+        for _ in 0..b0 { advance(&mut rng0); }
+        let (q0, q0_len) = if let Some(topup) = &self.topup {
+            topup.remaining_queue(rng0)
+        } else {
+            let (q, n, _) = queue_after_burn(rng0, self.deck_len, &self.deck_id_idx, &self.is_init_flags, self.has_any_init, self.draw_cnt);
+            (q, n)
+        };
+        if board.pools.deck.len() != q0_len {
+            if opening_trace() { eprintln!("  [seedlock] prefilter skip: opening deck len {} != q0_len {}", board.pools.deck.len(), q0_len); }
+            return Vec::new();
+        }
+        let code_of = |id: &str| -> Option<u16> {
+            match &self.topup {
+                Some(topup) => topup.code(id),
+                None => self.id_map.get(id).copied(),
+            }
+        };
+        for (i, &c) in board.pools.deck.iter().enumerate() {
+            if code_of(board.card(c).id()) != Some(q0[i]) {
+                if opening_trace() { eprintln!("  [seedlock] prefilter skip: opening deck[{}] mismatch", i); }
+                return Vec::new();
+            }
+        }
+
+        let hosted = self.online_auto_deck_hold();
+        let allow_sup_up = board.has_support_upgrade_cards();
+        let mut offset = 0usize;
+        let mut strips = Vec::new();
+        for (i, (step, after)) in self.history.iter().zip(after_screens).enumerate() {
+            let before = &self.replay_screens[i];
+            if !step.selects.is_empty() || hosted.is_some() && step.possible_silent_hand_hold(before) {
+                if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: select/silent_hold"); }
+                break;
+            }
+            let pre_len = before.piles[0].len();
+            let post_len = after.piles[0].len();
+            if post_len > pre_len || board.pools.deck.len() != pre_len {
+                if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: deck grew or len mismatch"); }
+                break;
+            }
+            let take = pre_len - post_len;
+            let mut expected_popped = [0usize; 16];
+            let mut strip_ids = [0u16; 16];
+            if take > 0 {
+                if take > 16 || take > after.hand.len() { break; }
+                let drawn_faces = &after.hand[after.hand.len() - take..];
+                // Reorder `board.pools.deck` so its top `take` cards match the observed drawn faces.
+                let mut ok = true;
+                for (slot, face) in drawn_faces.iter().enumerate() {
+                    let Some(code) = code_of(face.id.as_ref()) else { ok = false; break; };
+                    strip_ids[slot] = code;
+                    let found = (slot..board.pools.deck.len())
+                        .find(|&pos| face.matches(board.card(board.pools.deck[pos])))
+                        .or_else(|| allow_sup_up.then(|| {
+                            (slot..board.pools.deck.len()).find(|&pos| {
+                                let card = board.card(board.pools.deck[pos]);
+                                card.id() == face.id.as_ref() && card.upgrade_count() <= face.up
+                            })
+                        }).flatten());
+                    let Some(pos) = found else { ok = false; break; };
+                    board.pools.deck.swap(slot, pos);
+                    expected_popped[slot] = board.pools.deck[slot];
+                }
+                if !ok {
+                    if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: drawn face not in deck"); }
+                    break;
+                }
+            }
+            let expected_tail: Vec<usize> = board.pools.deck[take..].to_vec();
+            board.clear_deck_audit();
+            if !replay_step_resilient(&mut board, step, hosted) {
+                if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: replay failed"); }
+                break;
+            }
+            if !board.unsupported.is_empty() {
+                if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: unsupported"); }
+                break;
+            }
+            let flags = board.deck_audit_flags();
+            if (flags & (DECK_AUDIT_NONTOP | DECK_AUDIT_RNG | DECK_AUDIT_HAND_AFTER_DRAW)) != 0 {
+                if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: audit flags={flags}"); }
+                break;
+            }
+            if board.pools.deck.len() != post_len || board.pools.deck != expected_tail {
+                if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: tail mismatch"); }
+                break;
+            }
+            if take > 0 {
+                if board.pools.hand.len() < take { break; }
+                let hand_tail = &board.pools.hand[board.pools.hand.len() - take..];
+                if hand_tail != &expected_popped[..take] {
+                    if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: hand tail mismatch"); }
+                    break;
+                }
+                strips.push((offset, take, strip_ids));
+                offset += take;
+            }
+            // Only continue to step `i + 1` if `board` matches `after` identically.
+            if !after.matches(&board) { break; }
+        }
+        strips
+    }
+
+    /// Soundly narrow a large candidate bank (`> LARGE_REPLAY_BANK`) in milliseconds using
+    /// proven top-draw queue strips before running exhaustive `replay_public_checked`.
+    fn prefilter_large_bank(&mut self) {
+        use rayon::prelude::*;
+        if self.candidates.len() <= LARGE_REPLAY_BANK || self.history.is_empty() {
+            return;
+        }
+        let strips = self.proven_queue_strips();
+        if strips.is_empty() { return; }
+        let t0 = Instant::now();
+        let before_n = self.candidates.len();
+        let mut jumps: Vec<(u8, opening::Jump)> = Vec::new();
+        for &(_, b) in &self.candidates {
+            if !jumps.iter().any(|(jb, _)| *jb == b) {
+                jumps.push((b, opening::Jump::new(b as usize)));
+            }
+        }
+        let topup = self.topup.as_ref();
+        let deck_len = self.deck_len;
+        let deck_id_idx = &self.deck_id_idx;
+        let is_init_flags = &self.is_init_flags;
+        let has_any_init = self.has_any_init;
+        let draw_cnt = self.draw_cnt;
+        let filtered: Vec<(u32, u8)> = self.candidates.par_iter().with_min_len(2048).copied().filter(|&(seed, burn)| {
+            let rng = if let Some((_, j)) = jumps.iter().find(|(jb, _)| *jb == burn) {
+                j.state(seed.max(1))
+            } else {
+                let mut r = seed.max(1);
+                for _ in 0..burn { advance(&mut r); }
+                r
+            };
+            let (q, n) = if let Some(tu) = topup {
+                tu.remaining_queue(rng)
+            } else {
+                let (q, n, _) = queue_after_burn(rng, deck_len, deck_id_idx, is_init_flags, has_any_init, draw_cnt);
+                (q, n)
+            };
+            strips.iter().all(|&(start, len, ref ids)| q[..n].get(start..start + len) == Some(&ids[..len]))
+        }).collect();
+        if filtered.len() < before_n {
+            if opening_trace() {
+                eprintln!(
+                    "  [seedlock] proven-strip prefilter: {} -> {} ({} strip(s), {:.1}ms)",
+                    before_n, filtered.len(), strips.len(), t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            self.candidates = filtered;
+            self.deal_index = None;
+            self.replay_hits.clear();
+            self.replay_fresh_start = 0;
+            self.replay_cursor = 0;
+            self.replay_pass_screens = 0;
+        }
     }
 
     /// A search into the middle of the deck looks just like a top draw in the
@@ -1812,18 +2049,24 @@ impl SeedTracker {
         }
         if self.scan_state.is_some() && (Instant::now() >= deadline || !self.advance_turn1_scan(deadline)) { return; }
         if self.candidates.is_empty() { self.retire_replay(); return; }
+        if self.candidates.len() > LARGE_REPLAY_BANK && !self.history.is_empty() && Instant::now() < deadline {
+            self.prefilter_large_bank();
+            if self.candidates.is_empty() { self.retire_replay(); return; }
+        }
         let generation = self.replay_screens.len();
         // Certifying tens of thousands of identical opening hands before a
         // second informative screen biases the price sample toward the start
         // of the seed interval and delays real evidence. No lock is at stake.
         let deadline = if self.candidates.len() > LARGE_REPLAY_BANK {
             if self.history.is_empty() { return; }
-            // Only a certified board can supply a zero-search route during a
-            // transport stall. For a long witnessed suffix, buy the audit before
-            // repricing each of its future roots; never extend the caller's slice.
+            // Once T2+ public hand evidence is available, grant a larger slice (up to 550ms)
+            // so thread-detached zero-alloc replay finishes certifying large non-top-draw banks
+            // (e.g. T1 DeckRandom inserts) on T2/T3 instead of dragging across 6 turns.
+            let cur_turn = self.replay_screens.last().map_or(1, |s| s.turn);
+            let cap_ms = if cur_turn >= 2 { 550 } else { 180 };
             let ms = self.witness_line.as_ref().filter(|(k, _)| self.price_seeds.as_slice() == [*k])
-                .map_or(180, |(_, line)| 45 + 4 * line.len().min(34) as u64);
-            deadline.min(Instant::now() + Duration::from_millis(ms.min(180)))
+                .map_or(cap_ms, |(_, line)| (45 + 4 * line.len().min(34) as u64).max(if cur_turn >= 2 { 400 } else { 0 }));
+            deadline.min(Instant::now() + Duration::from_millis(ms.min(cap_ms)))
         } else { deadline };
         self.replay_fresh_start = self.replay_hits.len();
         while Instant::now() < deadline && (self.replay_cursor != 0 || self.replay_pass_screens < generation) {
@@ -1855,14 +2098,26 @@ impl SeedTracker {
             }
             let start = self.replay_cursor;
             let end = self.candidates.len();
+            let Some(tpl) = self.template.as_ref() else { self.retire_replay(); return; };
+            let mut jumps: Vec<(u8, opening::Jump)> = Vec::new();
+            for &(_, b) in self.candidates[start..end].iter().step_by(((end - start) / 64).max(1)) {
+                if !jumps.iter().any(|(jb, _)| *jb == b) {
+                    jumps.push((b, opening::Jump::new(b as usize)));
+                }
+            }
+            let batch_sz = if end - start > 4096 { 64u64 } else { 4u64 };
             let cursor = AtomicU64::new(start as u64);
             let worker = || {
+                let local_tpl = if end - start >= 64 { Some(tpl.detach_for_thread()) } else { None };
+                let use_tpl = local_tpl.as_ref().unwrap_or(tpl);
+                let mut board = use_tpl.clone();
                 let mut hits = Vec::new();
                 while Instant::now() < deadline {
-                    let lo = cursor.fetch_add(4, Ordering::Relaxed) as usize;
+                    let lo = cursor.fetch_add(batch_sz, Ordering::Relaxed) as usize;
                     if lo >= end { break; }
-                    for &(seed, burn) in &self.candidates[lo..(lo + 4).min(end)] {
-                        if !matches!(self.replay_public_checked(seed, burn, Some(deadline)), Err((_, ReplayIssue::Rejected(_)))) {
+                    for &(seed, burn) in &self.candidates[lo..(lo + batch_sz as usize).min(end)] {
+                        let jump = jumps.iter().find(|(jb, _)| *jb == burn).map(|(_, j)| j);
+                        if !matches!(self.replay_public_checked_into(use_tpl, &mut board, seed, burn, jump, Some(deadline)), Err((_, ReplayIssue::Rejected(_)))) {
                             hits.push((seed, burn));
                         }
                     }
@@ -2886,10 +3141,18 @@ impl SeedTracker {
             .is_some();
 
         let same_turn = !promoted && cache_valid_pre && self.plan.searched_turn == Some(eng.turn);
-        let reconsider = self.plan.commands.front().is_some_and(|c| c.action < -1)
-            || (legal.len() >= 4 && self.plan.commands_at_search > self.plan.commands.len())
-            || (legal.len() >= 3 && self.plan.commands_at_search.saturating_sub(self.plan.commands.len()) >= 3);
-        let reuse = cache_valid_pre && (self.plan.proven_optimal || (fast && same_turn && !reconsider)
+        // Never blindly execute an irreversible early drink (`rem >= 4`) at 1ms from an older
+        // same-turn plan: run a crisp ~1.2s Dual-Island challenge where Island 1 bans the drink
+        // and searches deferred-drink lines, directly preventing Turn-2 drink-burn collapses!
+        let next_is_early_drink = fast && same_turn && !self.plan.proven_optimal
+            && self.plan.commands.front().is_some_and(|c| c.action < -1)
+            && (eng.limit_turn - eng.turn) >= 4
+            && legal.len() >= 2
+            && budget_ms >= 900;
+        // On a locked deterministic board, the cached route already planned every intra-turn
+        // card, drink, and Select! Reusing intra-turn steps at 0ms saves 3-6s per game so we
+        // can invest deep Level-3/Level-4 stabilized NRPA at First Lock and each new Turn Start.
+        let reuse = cache_valid_pre && (self.plan.proven_optimal || (fast && same_turn && !next_is_early_drink)
             || (cache_only && self.plan.searched_turn.is_some()));
         if cache_only && !reuse { return None; }
         let silent_suffix_prompts = if cache_valid_pre && !promoted { self.plan.silent_suffix_prompts } else { 0 };
@@ -2902,14 +3165,43 @@ impl SeedTracker {
             if fast {
                 let auto_hold = self.online_auto_deck_hold();
                 let incumbent = if cache_valid_pre { self.plan.commands.make_contiguous() } else { &mut [] };
-                // A new turn changes the value of the entire remaining plan. A wide
-                // intra-turn choice gets a cheaper challenge, not a second cold start.
-                let slice = if same_turn {
-                    budget_ms.min((cfg.budget_ms / 2).clamp(1, 320))
-                } else if cache_valid_pre {
-                    budget_ms.min(cfg.budget_ms.saturating_mul(3).saturating_div(2).min(1000))
+                let rem_turns = (eng.limit_turn - eng.turn).max(0) as u64;
+                // Dynamic episode-full budget allocator (strictly bounded by `budget_ms` from
+                // `fast_deadline`): unlocks 7.5s First Lock and up to 3.2s mid-game macro turns
+                // on 9-turn mid1 exams (and fast-RTT finals) while staying strictly < 30s Hosted!
+                let scale = cfg.budget_ms.clamp(100, 1000);
+                let first_lock_cap = if cfg.step_cap_ms > 0 {
+                    cfg.step_cap_ms.min(7500)
+                } else if self.online_hosted {
+                    3500
                 } else {
-                    budget_ms.min(cfg.budget_ms.saturating_mul(3).min(2200))
+                    7500
+                };
+                let slice = if (!cache_valid_pre || promoted) && !self.first_lock_spent {
+                    // First Lock (cold start or newly promoted witness): deep 7.5s Dual-Island
+                    // search with dynamic root-exclusion & deep L3/L4 (auto-clamped to 3.2s under step=5s)!
+                    self.first_lock_spent = true;
+                    budget_ms.min(scale.saturating_mul(15).clamp(1500, first_lock_cap))
+                } else if next_is_early_drink {
+                    // Crisp 1.2s Dual-Island challenge before committing an irreversible early drink
+                    budget_ms.min(scale.saturating_mul(24).saturating_div(10).clamp(900, 1300))
+                } else if !cache_valid_pre {
+                    // Mid-game replan after reanchor/cache miss: crisp 2.2s recovery slice so we
+                    // never burn a second First Lock and starve the rest of the exam.
+                    budget_ms.min(scale.saturating_mul(44).saturating_div(10).clamp(1000, 2200))
+                } else if rem_turns <= 2 {
+                    // Exact 3-turn tail DFS: prove optimality so all remaining steps cost 0ms!
+                    // Cap at 1800ms on rem==2 so rem==1 still retains >=500ms if not exhausted.
+                    let cap = if rem_turns == 2 { 1800 } else { 2000 };
+                    budget_ms.min(scale.saturating_mul(4).clamp(800, cap))
+                } else if rem_turns == 3 {
+                    // Pre-tail: 1100ms zero-alloc exact 4-turn DFS probe + deep Dual-Island polish
+                    budget_ms.min(scale.saturating_mul(48).saturating_div(10).clamp(800, 2400))
+                } else {
+                    // Let `fast_deadline` dynamically pace remaining episode compute room across
+                    // remaining pre-tail turns (up to 3.2s on T2-T5, 2.4s on T6+)!
+                    let cap = if eng.turn <= 5 { 3200 } else { 2400 };
+                    budget_ms.min(scale.saturating_mul(64).saturating_div(10).clamp(800, cap))
                 };
                 let route = engine_core::search::route::improve_route_with_auto_hold(
                     eng,

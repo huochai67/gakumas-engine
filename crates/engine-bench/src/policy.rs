@@ -63,6 +63,8 @@ pub struct PimcConfig {
     pub nn_pol_weight: f32,
     #[serde(skip)]
     pub nn: Option<Arc<NnBundle>>,
+    #[serde(skip)]
+    pub step_cap_ms: u64,
 }
 
 fn default_nn_val_weight() -> f32 {
@@ -84,6 +86,7 @@ impl Default for PimcConfig {
             nn_val_weight: default_nn_val_weight(),
             nn_pol_weight: default_nn_pol_weight(),
             nn: None,
+            step_cap_ms: 0,
         }
     }
 }
@@ -125,6 +128,8 @@ pub struct ObsTracker {
     // Used only in explicitly seed-classified competition modes.
     episode_start: Option<Instant>,
     wire_step_ms: f64,
+    wire_total_ms: f64,
+    compute_ms: f64,
     pub seed_tracker: crate::seedlock::SeedTracker,
     public_guard: public_guard::PublicGuard,
 }
@@ -154,31 +159,45 @@ impl ObsTracker {
         Self { episode_start: Some(start), ..Self::default() }
     }
 
-    pub(crate) fn note_round_trip(&mut self, elapsed: Duration) {
-        let ms = elapsed.as_secs_f64() * 1000.0;
-        self.wire_step_ms = if self.wire_step_ms == 0.0 { ms } else { 0.75 * self.wire_step_ms + 0.25 * ms };
+    pub(crate) fn note_open_round_trip(&mut self, elapsed: Duration) {
+        self.wire_total_ms += elapsed.as_secs_f64() * 1000.0;
     }
 
-    fn fast_deadline(&mut self, obs: &Value, now: Instant, nominal_ms: u64) -> Instant {
+    pub(crate) fn note_round_trip(&mut self, elapsed: Duration) {
+        let raw_ms = elapsed.as_secs_f64() * 1000.0;
+        self.wire_total_ms += raw_ms;
+        // Clamp transient multi-second TCP spikes for step-RTT diagnostics.
+        let ms = raw_ms.min(320.0);
+        self.wire_step_ms = if self.wire_step_ms == 0.0 { ms } else { 0.85 * self.wire_step_ms + 0.15 * ms };
+    }
+
+    fn fast_deadline(&mut self, obs: &Value, now: Instant, nominal_ms: u64, step_cap_ms: u64) -> Instant {
         let start = *self.episode_start.get_or_insert(now);
-        // Reserve transport on the remaining screens, not just one request. This
-        // is admission control, not a promise about the next server response.
-        let mut reserve = 6000;
-        let mut burst = nominal_ms.saturating_mul(3).clamp(1, 2400);
-        if self.wire_step_ms > 0.0 {
-            let turn = obs["exam"]["turn"].as_u64().unwrap_or(1).max(1);
-            let turns = obs["exam"]["limit"].as_u64().unwrap_or(turn).saturating_sub(turn) + 1;
-            let per_turn = if turn == 1 { 3.5 } else {
-                (obs["i"].as_u64().unwrap_or(0) as f64 / (turn as f64 - 0.5)).clamp(2.0, 6.0)
-            };
-            let screens = (per_turn * turns as f64).max(self.seed_tracker.forecast_commands_left() as f64);
-            reserve = (1000.0 + self.wire_step_ms * screens).clamp(6000.0, 30_000.0) as u64;
-            // Extensions and long intraturn chains add real round trips. Allow
-            // heavy roots twice their share without spending the entire clock early.
-            let room = (start + Duration::from_millis(30_000 - reserve)).saturating_duration_since(now);
-            burst = burst.min((2.0 * room.as_secs_f64() * 1000.0 / screens).ceil() as u64);
+        // Budget strictly on pure algorithm compute time (~26.5s max compute/game, strictly < 30s)
+        // by subtracting measured network transport wait (`wire_total_ms`). Locally and in unit
+        // tests (`wire_total_ms == 0.0`), this reduces to exact episode wall-clock budgeting.
+        let wall_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
+        let used_ms = (wall_ms - self.wire_total_ms).max(self.compute_ms);
+        let compute_budget_ms = 28_000.0;
+        let room_ms = (compute_budget_ms - used_ms).max(0.0);
+        let max_burst = if step_cap_ms > 0 { step_cap_ms.min(7800) } else { 7800 };
+        let mut burst = nominal_ms.saturating_mul(16).clamp(1, max_burst);
+        let turn = obs["exam"]["turn"].as_u64().unwrap_or(1).max(1);
+        let limit = obs["exam"]["limit"].as_u64().unwrap_or(turn).max(turn);
+        let turns_left = limit.saturating_sub(turn) + 1;
+        // On mid-game turns (after First Lock has produced a cached plan), dynamically distribute
+        // remaining compute room across remaining pre-tail turns (`turns_left - 3`, i.e. before
+        // `rem == 2` exact 3-turn DFS) while keeping a 2.3s reserve for the exact endgame tail!
+        if turn >= 2 && turns_left >= 4 && self.seed_tracker.has_locked_plan() {
+            let tail_reserve = 2300.0_f64.min(room_ms * 0.45);
+            let avail_ms = (room_ms - tail_reserve).max(0.0);
+            let pre_tail = (turns_left.saturating_sub(3) as f64).max(1.0);
+            let front_weight = if turn <= 5 { 1.25 } else { 1.08 };
+            let paced = (avail_ms * front_weight / pre_tail).ceil() as u64;
+            burst = burst.min(paced.max(150));
         }
-        (start + Duration::from_millis(30_000 - reserve)).min(now + Duration::from_millis(burst))
+        let cap_ms = (room_ms.floor() as u64).min(burst);
+        now + Duration::from_millis(cap_ms)
     }
 
     pub fn turn_score(&self) -> i32 {
@@ -1226,6 +1245,20 @@ pub fn decide_action(
     cfg: &PimcConfig,
 ) -> R<Decision> {
     let t0 = Instant::now();
+    let res = decide_action_inner(idx, obs, loadout, tracked, world_rng, cfg, t0);
+    tracked.compute_ms += t0.elapsed().as_secs_f64() * 1000.0;
+    res
+}
+
+fn decide_action_inner(
+    idx: &BenchMasterIndex,
+    obs: &Value,
+    loadout: &Value,
+    tracked: &mut ObsTracker,
+    world_rng: &mut u32,
+    cfg: &PimcConfig,
+    t0: Instant,
+) -> R<Decision> {
     let Some(legal) = obs.get("legal").and_then(Value::as_array) else {
         return Err("obs missing legal actions".into());
     };
@@ -1238,7 +1271,7 @@ pub fn decide_action(
     if !(cfg.mode == "public-tree" || fast && tracked.public_guard.retired()) || is_select || legal.len() == 1 {
         tracked.commitment.clear();
     }
-    let deadline = fast.then(|| tracked.fast_deadline(obs, t0, cfg.budget_ms));
+    let deadline = fast.then(|| tracked.fast_deadline(obs, t0, cfg.budget_ms, cfg.step_cap_ms));
     let available = || deadline.map_or(cfg.budget_ms, |d|
         d.saturating_duration_since(Instant::now()).as_millis() as u64);
     if is_select {
@@ -1466,7 +1499,7 @@ pub fn decide_action(
         return Ok(Decision { action, meta, rollouts, early_stop, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0 });
     }
     if fast && !tracked.seed_tracker.is_locked() && step_budget_ms >= 20 {
-        let count = if cfg.worlds == 0 { cfg.threads.clamp(2, 16) } else { cfg.worlds.clamp(1, 32) };
+        let count = if cfg.worlds == 0 { cfg.threads.clamp(4, 24) } else { cfg.worlds.clamp(1, 32) };
         let until = Instant::now() + Duration::from_millis((step_budget_ms / 5).min(100));
         let proposals = tracked.seed_tracker.public_worlds(&base, count, *world_rng, until);
         if let [board] = proposals.as_slice() {
@@ -1481,7 +1514,7 @@ pub fn decide_action(
             let codes = crate::seedlock::public_root_codes(&proposals[0], obs, legal);
             if !codes.is_empty() {
                 let seeds = world_seeds(world_rng, proposals.len());
-                let remaining = available().min(cfg.budget_ms.saturating_mul(3) / 2).min(800);
+                let remaining = available().min(cfg.budget_ms.saturating_mul(2)).min(1000);
                 let r = engine_core::search::choose_on_world_bank_with_auto_hold(
                     &proposals,
                     &seeds,
