@@ -77,6 +77,7 @@ fn grown_roots<'a>(
     ambiguous: bool,
     grow: &mut RootGrows,
 ) -> Vec<RootEffect<'a>> {
+    native_span!(GrownRoots);
     let intrinsic = if ambiguous { &[][..] } else { custom };
     let mut durations = Vec::new();
     for (mods, is_custom) in [(intrinsic, true), (added, false)] {
@@ -186,7 +187,7 @@ fn grown_roots<'a>(
 }
 
 impl Engine {
-    fn payment_error(&self, stats: &CardCosts, check_stamina: bool) -> Option<&'static str> {
+    fn payment_error(&self, stats: &CardCosts, manual_hp: Option<i32>) -> Option<&'static str> {
         if stats.review > self.status_value("review") {
             return Some("not enough review");
         }
@@ -199,7 +200,16 @@ impl Engine {
         if stats.excellent > self.status_turns("parameterBuffPerTurn") {
             return Some("not enough excellent condition");
         }
-        if check_stamina && stats.stamina - stats.blockable.min(self.block) > self.stamina {
+        // Hosted manual menus require the resolved price up front. The debit
+        // functions clamp for triggered/forced effects; that is not permission
+        // for a planner to choose an unaffordable card on a future turn.
+        if manual_hp.is_some() && self.config.hosted_audition {
+            if stats.full_power > self.full_power_point { return Some("not enough full power"); }
+            if stats.aggressive > 0 && stats.aggressive > self.status_value("enthusiastic") {
+                return Some("not enough aggressive");
+            }
+        }
+        if manual_hp.is_some_and(|required| required > self.stamina) {
             return Some("not enough stamina");
         }
         None
@@ -227,8 +237,8 @@ impl Engine {
             return Ok(false);
         }
         let custom = self.custom_operands(card)?;
-        let stats = self.card_stats_with(card, &custom)?;
-        if self.payment_error(&stats, true).is_some() {
+        let (stats, required) = self.card_stats_with(card, &custom)?;
+        if self.payment_error(&stats, Some(required)).is_some() {
             return Ok(false);
         }
         self.play_condition_with(card, &custom)
@@ -268,6 +278,17 @@ impl Engine {
         )
     }
 
+    pub(crate) fn arm_pooled_growth(&mut self) -> R {
+        // Arming does not move cards; preserve native subscription order without copying the pools.
+        for pool in POOLS {
+            for i in 0..self.pools.get(pool).len() {
+                let c = self.pools.get(pool)[i];
+                self.arm_card_growth(&[c])?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn play_card_inner(
         &mut self,
         index: usize,
@@ -275,6 +296,7 @@ impl Engine {
         forced: bool,
         recorded: bool,
     ) -> R {
+        native_span!(Play);
         if self.is_finished() {
             return Err("exam already finished".into());
         }
@@ -290,25 +312,19 @@ impl Engine {
         if self.audit {
             self.play_input();
         }
-        // Arming does not move cards. Index the arenas directly to avoid cloning five pools on every play.
-        for pool in POOLS {
-            for i in 0..self.pools.get(pool).len() {
-                let c = self.pools.get(pool)[i];
-                self.arm_card_growth(&[c])?;
-            }
-        }
+        self.arm_pooled_growth()?;
         if interactive && self.play_count >= self.playable_this_turn() {
             return Err("play limit reached this turn".into());
         }
         // A cost-fix search may consume RNG, but does not change the card's
         // customization. Re-resolve after payment, when enchants can run.
         let custom = self.custom_operands(card)?;
-        let mut stats = self.card_stats_with(card, &custom)?;
+        let (mut stats, mut required) = self.card_stats_with(card, &custom)?;
         if free {
-            stats = CardCosts::default();
+            (stats, required) = (CardCosts::default(), 0);
         }
         if !recorded {
-            if let Some(reason) = self.payment_error(&stats, !forced) {
+            if let Some(reason) = self.payment_error(&stats, (!forced).then_some(required)) {
                 return Err(format!("{}: {reason}", self.card(card).id()));
             }
         }
@@ -764,11 +780,12 @@ impl Engine {
         effect: &Cell,
     ) -> R {
         let master = self.master.clone();
-        let row = master.search(search);
+        let search_view = master.search_view(search);
+        let row = search_view.row;
         let position = s(&row["cardPositionType"]);
         let target = if position.contains("Target") || position.contains("Self") {
             match source {
-                Some(c) if self.search_matches(row, c)? => Some(c),
+                Some(c) if search_view.matches(&master, self.card(c))? => Some(c),
                 _ => None,
             }
         } else {
@@ -832,6 +849,7 @@ impl Engine {
     }
 
     pub(crate) fn end_turn_inner(&mut self, automatic: bool, explicit_manual: bool) -> R {
+        native_span!(Boundary);
         if self.is_finished() {
             return Ok(());
         }
@@ -1013,4 +1031,113 @@ impl Engine {
         self.check_score_limit()?;
         self.drain_pending_force_plays()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hosted_manual_wallet_admission_matches_payment_not_a_clamped_debit() {
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+    tables["ProduceCard"] = data!([
+        {"id":"power","upgradeCount":0,"costType":"ExamCostType_ExamFullPowerPoint","costValue":3},
+        {"id":"motivation","upgradeCount":0,"costType":"ExamCostType_ExamCardPlayAggressive","costValue":3}
+    ]);
+    let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+    for (id, reduction) in [("power", "CostFullPowerPointReduce"), ("motivation", "CostAggressiveReduce")] {
+        for discounted in [false, true] {
+            let mut card = data!({"id":id});
+            if discounted { card["addedGrows"] = data!([{"growType":reduction,"value":1}]); }
+            let mut e = Engine::new(Arc::clone(&master), data!({"hostedAudition":true,"skipInitialTurnStart":true,
+                "startTurn":1,"limitTurn":3,"stamina":20,"maxStamina":20,"initialHand":[card]})).unwrap();
+            e.full_power_point = 2;
+            e.set_status_value("enthusiastic", 2, None);
+            assert_eq!(e.can_play_card(0).unwrap(), discounted);
+            if !discounted {
+                let mut forced = e.clone();
+                forced.play_card(0, &data!({"forced":true})).unwrap();
+                assert!(e.play_card(0, &Cell::Null).is_err());
+                assert_eq!(e.pools.hand.len(), 1);
+                e.full_power_point = 3;
+                e.set_status_value("enthusiastic", 3, None);
+            }
+            assert!(e.can_play_card(0).unwrap());
+            e.play_card(0, &Cell::Null).unwrap();
+            assert_eq!(if id == "power" { e.full_power_point } else { e.status_value("enthusiastic") }, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hosted_manual_coupon_checks_the_listed_wallet_then_waives_the_debit() {
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+    tables["ProduceCard"] = data!([{"id":"shieldable","stamina":5},{"id":"direct","forceStamina":5}]);
+    tables["ProduceCardSearch"] = data!([{"id":"all"}]);
+    let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+    for (id, block, minimum) in [("shieldable", 3, 2), ("direct", 20, 5)] {
+        for hosted in [false, true] {
+            let mut b = Engine::new(Arc::clone(&master), data!({"hostedAudition":hosted,"skipInitialTurnStart":true,
+                "startTurn":1,"limitTurn":3,"stamina":10,"maxStamina":10,"initialHand":[{"id":id},{"id":id}]})).unwrap();
+            b.auto_end_turn = false;
+            b.block = block;
+            b.stamina = minimum - 1;
+            b.statuses.push(Status::from_cell(&data!({"kind":"cardCostFix","searchId":"all","turns":999,"uses":1,"value":0})));
+            assert_eq!(b.card_stats(b.pools.hand[0]).unwrap().stamina, 0);
+            assert_eq!(b.can_play_card(0).unwrap(), !hosted);
+            if hosted {
+                assert!(b.play_card(0, &Cell::Null).is_err());
+                assert_eq!(b.pools.hand.len(), 2);
+                b.stamina = minimum;
+            }
+            assert!(b.can_play_card(0).unwrap());
+            let hp = b.stamina;
+            b.play_card(0, &Cell::Null).unwrap();
+            assert_eq!((b.stamina, b.block), (hp, block));
+            assert_eq!(b.card_stats(b.pools.hand[0]).unwrap().stamina, 5);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hosted_manual_stance_surcharge_is_not_an_extra_admission_threshold() {
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+    tables["ProduceCard"] = data!([{"id":"move","stamina":2}]);
+    let m = Master::from_pack(data!({"version":2,"rules":{"examConcentrationStaminaMultiplePermil2":2000},"tables":tables})).unwrap();
+    let mut b = Engine::new(Arc::new(m), data!({"hostedAudition":true,"skipInitialTurnStart":true,
+        "startTurn":1,"limitTurn":3,"stamina":3,"maxStamina":10,"initialHand":[{"id":"move"}]})).unwrap();
+    b.auto_end_turn = false;
+    b.stance.ty = 1;
+    b.stance.step = 2;
+    assert_eq!(b.card_stats(b.pools.hand[0]).unwrap().stamina, 5);
+    assert!(!b.can_play_card(0).unwrap());
+    b.stamina = 4;
+    assert!(b.can_play_card(0).unwrap());
+    b.play_card(0, &Cell::Null).unwrap();
+    assert_eq!(b.stamina, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn unresolved_middle_effect_preserves_neighbor_trigger_and_strict_error() {
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+    tables["ProduceCard"] = data!([{"id":"combo","upgradeCount":0,"playEffects":[
+        {"produceExamEffectId":"three"},{"produceExamEffectId":"missing"},{"produceExamEffectId":"three","produceExamTriggerId":"empty-shield"}]},
+        {"id":"plain","upgradeCount":0,"playEffects":[{"produceExamEffectId":"three"},{"produceExamEffectId":"three"}]}]);
+    tables["ProduceExamEffect"] = data!([{"id":"three","effectType":"ExamAggressive","effectValue1":3,"effectCount":1}]);
+    tables["ProduceExamTrigger"] = data!([{"id":"empty-shield","fieldStatusTypes":["NoBlock"],"fieldStatusValues":[1]}]);
+    let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+    let run = |id: &str, block: i32, strict| {
+        let mut b = Engine::new(master.clone(), data!({"startTurn":1,"limitTurn":3,"skipInitialTurnStart":true,
+            "stamina":20,"maxStamina":20,"initialHand":[{"id":id,"upgradeCount":3}]})).unwrap();
+        b.auto_end_turn = false; b.block = block; b.strict = strict;
+        b.play_card(0, &Cell::Null).map(|()| b.score_of())
+    };
+    assert_eq!(run("combo", 0, false), Ok(6));
+    assert_eq!(run("combo", 5, false), Ok(3));
+    assert!(run("combo", 0, true).unwrap_err().contains("missing"));
+    assert_eq!(run("plain", 5, true), Ok(6));
 }

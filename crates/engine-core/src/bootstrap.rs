@@ -286,27 +286,49 @@ impl Engine {
     fn hydrate_passives(&mut self, items: &Cell, statuses: &Cell, skip: bool) -> R {
         let master = Arc::clone(&self.master);
         let config = Arc::clone(&self.config);
-        let mut triggers: HashSet<&str> = config.item_triggers.iter().map(AsRef::as_ref).collect();
-        let mut item_enchants = Vec::new();
+        let observed = (skip && statuses.is_array()) || arr(statuses).iter().any(|se| b(&se["triggerId"]));
+        let mut triggers: HashSet<&str> = HashSet::new();
+        if observed {
+            triggers.extend(config.item_triggers.iter().map(AsRef::as_ref));
+        }
         for item in arr(items) {
+            let owner = item_id(item);
+            let mut grant = |id: &str, uses: Option<i32>| -> R {
+                if id.is_empty() {
+                    return Ok(());
+                }
+                if observed {
+                    // The live snapshot, including an empty one, owns remaining uses.
+                    if let Some(tr) = master.enchant(id)["produceExamTriggerId"].as_str() {
+                        triggers.insert(tr);
+                    }
+                } else {
+                    let count = match uses {
+                        Some(count) => count,
+                        None => master.listed_item_enchant_uses(owner, id)?,
+                    };
+                    let opts = EnchantOptions {
+                        from_item: true,
+                        charges: (count != 0).then_some(count),
+                        ..Default::default()
+                    };
+                    if let Some(i) = self.register_subscription(id, opts)? {
+                        self.enchantments[i].pending = false;
+                    }
+                }
+                Ok(())
+            };
             if let Some(effects) = item["effects"].as_array() {
-                item_enchants.extend(effects.iter().filter_map(|e| e["id"].as_str()));
+                for effect in effects {
+                    grant(s(&effect["id"]), None)?;
+                }
             } else {
-                item_enchants.extend(
-                    master
-                        .item_effects(item_id(item))
-                        .iter()
-                        .filter(|e| s(&e["effectType"]).ends_with("ExamStatusEnchant"))
-                        .filter_map(|e| e["produceExamStatusEnchantId"].as_str()),
-                );
+                for (id, uses) in master.item_enchant_grants(owner) {
+                    grant(id, Some(uses))?;
+                }
             }
         }
-        for id in &item_enchants {
-            if let Some(tr) = master.enchant(id)["produceExamTriggerId"].as_str() {
-                triggers.insert(tr);
-            }
-        }
-        if (skip && statuses.is_array()) || arr(statuses).iter().any(|se| b(&se["triggerId"])) {
+        if observed {
             for se in arr(statuses) {
                 let from_item = se["fromItem"]
                     .as_bool()
@@ -337,21 +359,6 @@ impl Engine {
                     if count.as_u64().is_some() {
                         ench.count = n(count);
                     }
-                }
-            }
-        } else {
-            for id in item_enchants {
-                if id.is_empty() {
-                    continue;
-                }
-                let count = n(&master.item_effect_for_enchant(id)["effectCount"]);
-                let opts = EnchantOptions {
-                    from_item: true,
-                    charges: (count != 0).then_some(count),
-                    ..Default::default()
-                };
-                if let Some(i) = self.register_subscription(id, opts)? {
-                    self.enchantments[i].pending = false;
                 }
             }
         }
@@ -614,5 +621,62 @@ impl Engine {
             self.apply_status_enchant("", value, turn, kind, snap)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn aliases() -> Arc<Master> {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        tables["ProduceItem"] = data!([
+            {"id":"short","produceItemEffectIds":["two"]},
+            {"id":"long","produceItemEffectIds":["three"]}
+        ]);
+        tables["ProduceItemEffect"] = data!([
+            {"id":"two","effectType":"ExamStatusEnchant","produceExamStatusEnchantId":"shared","effectCount":2},
+            {"id":"three","effectType":"ExamStatusEnchant","produceExamStatusEnchantId":"shared","effectCount":3}
+        ]);
+        tables["ProduceExamStatusEnchant"] = data!([{"id":"shared","produceExamTriggerId":"end","produceExamEffectIds":["shield"]}]);
+        tables["ProduceExamTrigger"] = data!([{"id":"end","phaseTypes":["ProduceExamPhaseType_ExamEndTurn"]}]);
+        tables["ProduceExamEffect"] = data!([{"id":"shield","effectType":"ExamBlock","effectValue1":3}]);
+        Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap())
+    }
+
+    fn shields(mut board: Engine) -> [i32; 4] {
+        std::array::from_fn(|i| {
+            board.turn = i as i32 + 1;
+            board.tick_triggers("ProduceExamPhaseType_ExamEndTurn", &Cell::Null).unwrap();
+            board.block
+        })
+    }
+
+    #[test]
+    fn shared_enchant_exhausts_each_granting_items_own_uses() {
+        let master = aliases();
+        for (items, expected) in [
+            (data!([{"id":"short","effects":[{"id":"shared"}]}]), [3, 6, 6, 6]),
+            (data!(["long"]), [3, 6, 9, 9]),
+            (data!([{"id":"two","effects":[{"id":"shared"}]}, "long"]), [6, 12, 15, 15]),
+        ] {
+            let board = Engine::new(Arc::clone(&master), data!({"items":items})).unwrap();
+            assert_eq!(shields(board), expected);
+        }
+    }
+
+    #[test]
+    fn anonymous_alias_requires_evidence_and_does_not_rearm_a_snapshot() {
+        let master = aliases();
+        let items = data!([{"id":"anonymous","effects":[{"id":"shared"}]}]);
+        assert!(Engine::new(Arc::clone(&master), data!({"items":&items})).is_err());
+        for (statuses, expected) in [
+            (data!([{"triggerId":"end","effects":[{"id":"shield"}],"isCountLimited":true,"uses":1}]), [3; 4]),
+            (data!([]), [0; 4]),
+        ] {
+            let board = Engine::new(Arc::clone(&master), data!({"items":&items,"skipInitialTurnStart":true,"statusEffects":statuses})).unwrap();
+            assert_eq!(shields(board), expected);
+        }
     }
 }

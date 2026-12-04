@@ -288,13 +288,16 @@ impl Engine {
         }
         removed
     }
+    pub fn debuff_blocks(&self) -> i64 {
+        if self.count_statuses("antiDebuff") == 0 { return 0; }
+        self.statuses.iter().map(Status::debuff_blocks).sum()
+    }
     pub fn try_block_debuff(&mut self, _kind: &str, _id: &str) -> bool {
-        if let Some(i) = self
-            .statuses
-            .iter()
-            .position(|x| x.is_kind("antiDebuff") && x.uses_i64() != Some(0))
-        {
-            let uses = self.statuses[i].uses_i64().unwrap_or(1) - 1;
+        if let Some((i, stock)) = self.statuses.iter().enumerate().find_map(|(i, row)| {
+            let stock = row.debuff_blocks();
+            (stock != 0).then_some((i, stock))
+        }) {
+            let uses = stock - 1;
             if uses == 0 {
                 self.statuses.remove(i);
             } else {
@@ -843,7 +846,7 @@ impl Engine {
         }
         if cur == 4 && t == 3 {
             self.add_grow_effects(
-                "p_card_search-active_skill-deck_all",
+                if self.config.hosted_audition { "p_card_search-deck_all" } else { "p_card_search-active_skill-deck_all" },
                 &data!(["g_effect-lesson_add-10"]),
                 &Cell::Null,
                 false,
@@ -995,7 +998,11 @@ impl Engine {
         if t.is_empty() {
             None
         } else {
-            t[(self.turn - 1).max(0) as usize % t.len()].as_deref()
+            let i = self.turn.saturating_sub(1).max(0) as usize;
+            // Hosted keeps the last published attribute on extra turns, as it does
+            // the permil. This also controls which supports get to consume an RNG roll.
+            let i = if i < t.len() { i } else if self.config.extend_last_target { t.len() - 1 } else { i % t.len() };
+            t[i].as_deref()
         }
     }
     fn turn_scoring(&self) -> bool {
@@ -1041,11 +1048,11 @@ impl Engine {
         for x in &self.statuses {
             if x.is_kind("cardPlayLimit") {
                 let id = x.search_id();
-                let row = self.master.search(id);
-                if row.is_null() {
+                let search = self.master.search_view(id);
+                if search.row.is_null() {
                     return Err(format!("card restriction search {id} not in master data"));
                 }
-                if self.search_matches(row, c)? {
+                if search.matches(&self.master, self.card(c))? {
                     return Ok(true);
                 }
             }
@@ -1220,5 +1227,65 @@ impl Engine {
             }
         }
         self.check_score_limit()
+    }
+}
+
+#[cfg(test)]
+mod extra_turn_tests {
+    use super::*;
+
+    #[test]
+    fn extra_turns_keep_the_closing_attribute_under_hosted_rules() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        for hosted in [false, true] {
+            let mut b = Engine::empty(master.clone(), &mut data!({"turnTargets":["visual","vocal","dance"],
+                "turnPermils":[1000,2000,3000],"extendLastTurnTarget":hosted}));
+            b.limit_turn = 3;
+            b.add_extra_turn(2);
+            b.turn = 4;
+            b.add_score(10).unwrap();
+            b.turn = 5;
+            b.add_score(11).unwrap();
+            assert_eq!([b.score_by_attr.visual,b.score_by_attr.vocal,b.score_by_attr.dance],
+                if hosted { [0,0,21] } else { [10,11,0] });
+        }
+    }
+
+    #[test]
+    fn lesson_heal_spends_a_charge_only_on_an_admitted_subject_and_stamina() {
+        let mut t = data!({});
+        for &k in crate::master_pack::REQUIRED_TABLES { t[k] = data!([]); }
+        t["ProduceExamTrigger"] = data!([{"id":"low-lesson_dance","phaseTypes":["ProduceExamPhaseType_ExamStartTurn"],
+            "lessonType":"ProduceStepLessonType_LessonDance","fieldStatusTypes":["ProduceExamFieldStatusType_StaminaLessMultiple"],"fieldStatusValues":[500]}]);
+        t["ProduceExamStatusEnchant"] = data!([{"id":"restore","produceExamTriggerId":"low-lesson_dance","produceExamEffectIds":["heal"]}]);
+        t["ProduceExamEffect"] = data!([{"id":"heal","effectType":"ExamStaminaRecoverMultiple","effectValue1":150}]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":t})).unwrap());
+        for (targets, extend, turn, hp, heals) in [
+            (data!(["visual","dance"]), true, 3, 18, true),  // repeat the last, not the first
+            (data!(["dance","visual"]), true, 3, 9, false),
+            (data!(["visual","dance"]), true, 3, 19, false),
+            (data!(["dance","visual"]), false, 3, 9, false), // native scoring may wrap; this gate must not
+            (data!(["visual","dance"]), false, 2, 18, true),
+            (data!(["dance"]), true, 0, 9, false),
+            (data!(["dance",null]), true, 3, 9, false),
+            (data!([]), true, 1, 9, false),
+        ] {
+            let mut b = Engine::empty(Arc::clone(&master), &mut data!({"turnTargets":targets,"extendLastTurnTarget":extend}));
+            b.max_stamina = 37;
+            b.stamina = hp;
+            b.turn = turn;
+            let item = b.register_enchant("restore", &data!({"charges":1})).unwrap().unwrap();
+            b.fire_turn_start_enchants(&Cell::Null).unwrap();
+            assert_eq!(b.stamina, hp + if heals { 6 } else { 0 });
+            assert_eq!(b.enchantments[item].remaining_uses(), Some(i32::from(!heals)));
+            if heals {
+                b.turn += 1;
+                b.stamina = 2;
+                b.fire_turn_start_enchants(&Cell::Null).unwrap();
+                assert_eq!(b.stamina, 2);
+            }
+        }
     }
 }

@@ -1,5 +1,14 @@
 //! Deterministic, in-process Gakumas exam simulation core, native MasterPack (.gkmp)
 //! loader/compiler, and multi-threaded GNRPA/PIMC solver.
+#[cfg(feature = "native-profile")]
+mod native_profile;
+macro_rules! native_span {
+    ($phase:ident) => {
+        #[cfg(feature = "native-profile")]
+        let _native_scope = crate::native_profile::enter(crate::native_profile::Phase::$phase);
+    };
+}
+
 pub mod audit_setup;
 mod bootstrap;
 mod card;

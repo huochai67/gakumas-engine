@@ -421,6 +421,11 @@ impl Status {
     pub(crate) fn uses_i64(&self) -> Option<i64> {
         ((self.present & !self.irregular) & Slot::Uses.bit() != 0).then_some(self.uses)
     }
+    /// Unlike repeat/cost modifiers, immunity decrements `uses` itself. A
+    /// native immunity row with no explicit count blocks exactly once.
+    pub fn debuff_blocks(&self) -> i64 {
+        if self.is_kind("antiDebuff") { self.uses_i64().unwrap_or(1) } else { 0 }
+    }
     pub(crate) fn ticks_on_grant(&self) -> bool {
         self.truth & (Slot::TurnStartGrant.bit() | Slot::ItemGrant.bit()) != 0
     }
@@ -438,7 +443,7 @@ impl Status {
         self.turns = v;
         self.turns_non_null = true;
     }
-    pub(crate) fn set_uses(&mut self, v: i64) {
+    pub fn set_uses(&mut self, v: i64) {
         self.canonical(Slot::Uses);
         self.uses = v;
         self.set_flag(Slot::Uses, v != 0);
@@ -547,6 +552,7 @@ impl StatusList {
     fn totals(&self, key: &str) -> Option<&Totals> {
         let kind = Kind::parse(key)?;
         let index = self.0.index.get_or_init(|| {
+            native_span!(StatusRebuild);
             let mut index = [EMPTY; Kind::End as usize];
             for row in self.iter() {
                 let Name::Known(kind) = row.kind else {
@@ -666,6 +672,22 @@ mod tests {
         let absent = Status::from_cell(&data!({}));
         assert!(!absent.has_turns() && !absent.is_kind(""));
         assert_eq!(absent.to_cell(), data!({}));
+    }
+
+    #[test]
+    fn zero_and_expired_rows_still_exist_but_forked_replacements_do_not_leak() {
+        let mut list = StatusList::default();
+        list.push(Status::new("source", "review", 0, 0, None));
+        list.push(Status::new("custom", "", 17, 1, None));
+        assert!(list.has("review") && list.has(""));
+        assert_eq!((list.value("review"), list.turns("review"), list.count("review")), (0, 0, 1));
+        assert_eq!(list.multiple("zeal", true), 1.0);
+        let mut fork = list.clone();
+        fork[0] = Status::new("source", "zeal", 400, 0, None);
+        assert!(!fork.has("review") && fork.has("zeal") && !list.has("zeal"));
+        assert_eq!((fork.value("zeal"), fork.multiple("zeal", true), fork.value("")), (400, 1.0, 17));
+        fork.retain(|s| !s.is_kind(""));
+        assert!(list.has("") && !fork.has(""));
     }
 
     #[test]

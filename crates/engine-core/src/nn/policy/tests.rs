@@ -97,6 +97,36 @@ fn reference(net: &GkNet, vocab: &NnVocab, b: &mut Engine, legal: &[i32], val: f
 }
 
 #[test]
+fn reading_coupon_features_does_not_change_the_next_play() {
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+    tables["ProduceCard"] = data!([{"id":"pay","upgradeCount":0,"stamina":5}]);
+    tables["ProduceCardSearch"] = data!([{"id":"lot","cardPositionType":"DeckAll","orderType":"Random","limitCount":1}]);
+    let m = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+    let vocab = NnVocab::from_master(&m);
+    let net = net(&vocab, true, [7, 11, 19, 9]);
+    let mut root = Engine::new(m, data!({"skipInitialTurnStart":true,"startTurn":1,"limitTurn":3,
+        "stamina":20,"maxStamina":20,"initialHand":[{"id":"pay"},{"id":"pay"}]})).unwrap();
+    root.auto_end_turn = false;
+    root.rng = 67;
+    root.statuses.push(Status::from_cell(&data!({"kind":"cardCostFix","searchId":"lot","turns":999,"uses":1,"value":0})));
+    let mut expected = root.clone();
+    expected.step(0).unwrap();
+    assert_ne!(expected.rng, root.rng); // actual payment really did use the random search
+    for snapshot in [false, true] {
+        let mut observed = root.clone();
+        if snapshot {
+            vocab.extract_state(&mut observed, None);
+        } else {
+            net.action_scores(&vocab, &mut observed, &[0, 1, -1], 1., 0.1, &mut PolicyWorkspace::default());
+        }
+        observed.step(0).unwrap();
+        assert_eq!((observed.stamina, observed.block, observed.rng), (expected.stamina, expected.block, expected.rng));
+        assert_eq!(observed.pools.hand, expected.pools.hand);
+    }
+}
+
+#[test]
 fn action_scores_match_snapshot_both_formats_and_reused_workspace() {
     let (board, vocab) = fixture();
     let mut ws = PolicyWorkspace::default();
@@ -110,6 +140,8 @@ fn action_scores_match_snapshot_both_formats_and_reused_workspace() {
                 board.enchantments = Enchantments::default();
             }
             for legal in [&[-3, 2, 0, -2, -1, 0][..], &[1, -1], &[99, i32::MIN, 256], &[]] {
+                let value = net.forward_v2(&vocab.extract_state(&mut board, Some(legal))).2;
+                assert_eq!(net.public_log_value(&vocab, &mut board, legal, &mut ws), value);
                 for (val, pol) in [(0.0, 1.0), (1.0, 0.0), (14.0, -0.25)] {
                     let expected = reference(&net, &vocab, &mut board, legal, val, pol);
                     let actual = net.action_scores(&vocab, &mut board, legal, val, pol, &mut ws);
@@ -117,6 +149,74 @@ fn action_scores_match_snapshot_both_formats_and_reused_workspace() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn inventory_teacher_input_masks_only_hand_pools() {
+    let (mut board, vocab) = fixture();
+    let net = net(&vocab, true, [7, 11, 19, 9]);
+    let mut ws = PolicyWorkspace::default();
+    let globals = NnVocab::global_features(&board);
+    let masked = net.public_trunk_input(&vocab, &mut board, &[-1], &mut ws).to_vec();
+    let playable = net.public_trunk_input(&vocab, &mut board, &[-1, 0, 1, 2], &mut ws);
+    assert_eq!(playable.len(), GLOBAL_DIM + 5 * net.card_hid + 2 * net.emb_dim);
+    assert_eq!(&masked[..GLOBAL_DIM], &globals);
+    assert_eq!(&playable[..GLOBAL_DIM], &globals);
+    let max = GLOBAL_DIM + net.card_hid;
+    let deck = max + net.card_hid;
+    assert_ne!(&masked[GLOBAL_DIM..max], &playable[GLOBAL_DIM..max]);
+    assert_ne!(&masked[max..deck], &playable[max..deck]);
+    assert_eq!(&masked[deck..], &playable[deck..]);
+}
+
+#[test]
+fn four_policy_matches_every_ordinary_bid_on_distinct_public_menus() {
+    let (board, vocab) = fixture();
+    let mut boards: [Engine; 4] = std::array::from_fn(|i| {
+        let mut b = board.clone();
+        b.turn = [3, 4, 5, 6][i];
+        b.stamina = [9, 12, 15, 18][i];
+        b.pools.deck.truncate(2 * i);
+        b.pools.hand.rotate_left(i % 3);
+        b
+    });
+    let teacher = net(&vocab, true, [32, 64, 256, 64]);
+    let menus: [&[i32]; 4] = [&[-1, 0], &[1, -3, -1], &[-2, 2, 0, -1], &[-3, 0, -2, 1, -1]];
+    let mut ws: [PolicyWorkspace; 4] = Default::default();
+    assert!(!net(&vocab, true, [16, 64, 256, 64]).supports_four_policy());
+    assert!(!net(&vocab, false, [32, 64, 256, 64]).supports_four_policy());
+    if !packed_avx::four_available() {
+        assert!(teacher.action_scores_four(&vocab, boards.each_mut(), menus, 1., 0.1, &mut ws).is_none());
+        return;
+    }
+    assert!(teacher.supports_four_policy());
+    let mut ordinary: [PolicyWorkspace; 4] = Default::default();
+    for w in &mut ws {
+        w.size_trunk(320); // Previously used by a wider model.
+        w.used_teacher = true;
+        w.switch_conflict = true;
+        w.switch_used = true;
+        w.switch_choice = Some(-1);
+        w.switch_original_raw_choice = Some(0);
+    }
+    for shift in 0..4 {
+        boards.rotate_left(1);
+        let menus: [_; 4] = std::array::from_fn(|i| menus[(i + shift) % 4]);
+        let expect: [Vec<u32>; 4] = std::array::from_fn(|i| teacher.action_scores(
+            &vocab, &mut boards[i].clone(), menus[i], 1., 0.1, &mut ordinary[i],
+        ).iter().map(|s| s.to_bits()).collect());
+        let got = teacher.action_scores_four(&vocab, boards.each_mut(), menus, 1., 0.1, &mut ws).unwrap();
+        for (i, scores) in got.into_iter().enumerate() {
+            assert!(scores.iter().map(|s| s.to_bits()).eq(expect[i].iter().copied()), "lane {i}, pass {shift}");
+        }
+        assert!(ws.iter().all(|w| !w.used_teacher() && !w.switch_conflict() && !w.switch_used()
+            && w.switch_choice().is_none() && w.switch_original_raw_choice().is_none()));
+    }
+    for invalid in [&[][..], &[-1], &[0, 0], &[0, 256], &[-4, -1]] {
+        let mut bad = menus;
+        bad[2] = invalid;
+        assert!(teacher.action_scores_four(&vocab, boards.each_mut(), bad, 1., 0.1, &mut ws).is_none());
     }
 }
 
@@ -165,6 +265,36 @@ fn actor_baked_scores_match_ordinary_policy_and_reverse_conflicting_arms() {
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(head.score(row, &baked).to_bits(), changed[i].to_bits());
     }
+}
+
+#[test]
+fn probe_readout_matches_raw_teacher_and_can_select_a_stable_third_face() {
+    let (mut b, vocab) = fixture();
+    let mut net = net(&vocab, true, [7, 11, 256, actor::DIM]);
+    let mut ws = PolicyWorkspace::default();
+    let zero = [0.; actor::DIM];
+    assert!(net.probe_readout_step(&vocab).unwrap() > 0.);
+    for menu in [&[-2, 1, -1, 0][..], &[1, -3], &[-1]] {
+        let bids = net.action_scores(&vocab, &mut b, menu, 1., 0.1, &mut ws);
+        let first = (1..bids.len()).fold(0, |i, j| if bids[j] > bids[i] { j } else { i });
+        for delta in [None, Some(&zero)] {
+            assert_eq!(net.probe_readout_pick(&vocab, &mut b, menu, &mut ws, delta), Some((menu[first], 0)));
+        }
+    }
+    for menu in [&[][..], &[256], &[-4]] {
+        assert_eq!(net.probe_readout_pick(&vocab, &mut b, menu, &mut ws, None), None);
+    }
+
+    // Two separately legal copies of the same card tie, followed by a drink.
+    // Flatten the reference bid, then favor only the drink by its real feature difference.
+    b.pools.hand[1] = b.pools.hand[0];
+    let menu = [1, 0, -2];
+    net.pol_out.weight.fill(0.);
+    let mut rows = Vec::new();
+    net.actor_features(&vocab, &mut b, &menu, &mut ws, &mut rows);
+    let delta = std::array::from_fn(|i| rows[2].hidden[i] - rows[0].hidden[i]);
+    assert_eq!(net.probe_readout_pick(&vocab, &mut b, &menu, &mut ws, Some(&zero)), Some((1, 0)));
+    assert_eq!(net.probe_readout_pick(&vocab, &mut b, &menu, &mut ws, Some(&delta)), Some((-2, 2)));
 }
 
 #[test]
@@ -234,6 +364,49 @@ fn cross_oracle(net: &GkNet, vocab: &NnVocab, b: &mut Engine, legal: &[i32]) -> 
 
 #[test]
 #[cfg(target_arch = "x86_64")]
+fn rank_quant_requires_bound_native_menus_and_guards_only_the_winning_gap() {
+    if !std::is_x86_feature_detected!("avx2") { return; }
+    let (mut b, mut v) = fixture();
+    b.drinks.push(b.drinks[0].clone());
+    b.drinks.push(b.drinks[1].clone());
+    let mut net = net(&v, true, [32, 64, 256, actor::DIM]);
+    let mut ws = PolicyWorkspace::default();
+    let slate = [-3, 0, -2, -1, 1];
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &slate, &mut ws), None);
+    net.enable_quant_rollout().unwrap();
+    for menu in [&[][..], &[-1], &[0, 0], &[-2, -2], &[256, 0], &[3, 0], &[i32::MIN, -1]] {
+        assert_eq!(net.probe_rank_quant(&v, &mut b, menu, &mut ws), None);
+    }
+    v.vocab_hash ^= 1;
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &slate, &mut ws), None);
+    v.vocab_hash ^= 1;
+    v.n_drinks += 1;
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &slate, &mut ws), None);
+    v.n_drinks -= 1;
+
+    // A small but nonzero winning gap must return BOTH exact original bids' ranks.
+    for w in net.pol_out.weight.iter_mut().chain(&mut net.pol_out.bias) { *w /= 1024.; }
+    let bids = reference(&net, &v, &mut b, &slate, 0.20, 0.02);
+    let mut order = [0, 1, 2, 3, 4];
+    order.sort_by(|&l, &r| bids[r].partial_cmp(&bids[l]).unwrap());
+    assert!(bids[order[0]] > bids[order[1]]);
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &slate, &mut ws),
+               Some(([slate[order[0]], slate[order[1]]], true)));
+
+    // Enlarge the winning gap, then add a tied runner. A second-to-third
+    // guard would defer here; the frozen first-gap rule must stay fast.
+    for w in net.pol_out.weight.iter_mut().chain(&mut net.pol_out.bias) { *w *= 1024. * 65536.; }
+    let ([winner, runner], deferred) = net.probe_rank_quant(&v, &mut b, &[-2, -3], &mut ws).unwrap();
+    assert!(!deferred);
+    let twin = runner - 2;
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &[twin, winner, runner], &mut ws), Some(([winner, twin], false)));
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &[twin, runner], &mut ws), Some(([twin, runner], true)));
+    net.pol_out.bias[1] = f32::NAN;
+    assert_eq!(net.probe_rank_quant(&v, &mut b, &slate, &mut ws), None);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn guarded_raw_rollouts_resolve_duplicate_top_faces_and_return_the_requested_exact_heads() {
     if !std::is_x86_feature_detected!("avx2") { return; }
     let (mut b, v) = fixture();
@@ -256,6 +429,17 @@ fn guarded_raw_rollouts_resolve_duplicate_top_faces_and_return_the_requested_exa
         // between the two raw margins, not only all-fast/all-exact masks.
         let slate=[1,-3,2,-2,0,-1];
         let q=actor.quant_greedy(Heads::Both,&net,&v,&mut b,&slate,&mut ws,-1.).unwrap();
+        for menu in [&slate[..], &[-4, -2], &[-2, -4]] {
+            let guarded = actor.quant_greedy(Heads::Original, &net, &v, &mut b, menu, &mut ws, 0.002).unwrap();
+            let (pair, deferred) = net.probe_rank_quant(&v, &mut b, menu, &mut ws).unwrap();
+            assert_eq!((pair[0], deferred), (guarded.actions[0], guarded.deferred));
+            if deferred {
+                let (_, _, bids) = cross_oracle(&net, &v, &mut b, menu);
+                let mut order: Vec<_> = (0..menu.len()).collect();
+                order.sort_by(|&l, &r| bids[r].partial_cmp(&bids[l]).unwrap());
+                assert_eq!(pair, [menu[order[0]], menu[order[1]]]);
+            }
+        }
         let middle=(q.gaps[0]+q.gaps[1])*0.5;
         assert!(q.gaps[0].min(q.gaps[1])<middle && middle<q.gaps[0].max(q.gaps[1]));
         for guard in [-1.,0.,middle,f32::MAX] {
@@ -591,6 +775,51 @@ fn cascade_scores_use_exact_shared_heads_and_clear_route_each_decision() {
         assert_eq!(boundary.action_scores(&v, &mut b, &[-1], 0.2, 0.02, &mut ws), expected);
         assert!(ws.used_teacher());
         full.action_scores(&v, &mut b, &legal, 0.2, 0.02, &mut ws);
+        assert!(!ws.used_teacher());
+    });
+}
+
+#[test]
+fn probe_cascade_scores_force_calibrated_heads_and_reject_invalid_menus() {
+    let (mut b, mut v) = fixture();
+    let (base, narrow, artifact) = cascade_bytes(&v);
+    with_model_files(|teacher, compact| {
+        std::fs::write(teacher, &base).unwrap();
+        std::fs::write(compact, &artifact).unwrap();
+        let gate = GkNet::load_cascade(teacher, compact, v.vocab_hash, 0.2, 0.02).unwrap();
+        let full = GkNet::load(teacher, Some(v.vocab_hash)).unwrap();
+        let small = GkNet::from_reader(&narrow[..], teacher, Some(v.vocab_hash)).unwrap();
+        let mut ws = PolicyWorkspace::default();
+        // Separate physical positions with identical cards force a native fallback at threshold zero.
+        let duplicate = b.add_card(data!({"id":"a","upgradeCount":1,"lessonValueAdd":14}));
+        b.pools.hand.push(duplicate);
+        for legal in [&[-3, 2, -1, 0, -2][..], &[3, 0], &[-1]] {
+            let expert = reference(&full, &v, &mut b, legal, 0.2, 0.02);
+            let cheap = reference(&small, &v, &mut b, legal, 0.2, 0.02);
+            if legal == [3, 0] {
+                assert_ne!(cheap, expert);
+                assert_eq!(gate.action_scores(&v, &mut b, legal, 0.2, 0.02, &mut ws), expert);
+                assert!(ws.used_teacher());
+            }
+            for (force_full, expected) in [(false, cheap), (true, expert)] {
+                let got = gate.probe_cascade_scores(&v, &mut b, legal, force_full, &mut ws).unwrap();
+                assert!(got.iter().map(|s| s.to_bits()).eq(expected.iter().map(|s| s.to_bits())));
+                assert_eq!(ws.used_teacher(), force_full);
+            }
+            let route = reference(&full, &v, &mut b, legal, 1.0, 0.1);
+            assert_eq!(gate.action_scores(&v, &mut b, legal, 1.0, 0.1, &mut ws), route);
+            assert!(ws.used_teacher());
+        }
+        for invalid in [&[][..], &[0, 4], &[256], &[-4], &[i32::MIN]] {
+            assert!(gate.probe_cascade_scores(&v, &mut b, invalid, true, &mut ws).is_none());
+            assert!(!ws.used_teacher());
+        }
+        assert!(full.probe_cascade_scores(&v, &mut b, &[-1], true, &mut ws).is_none());
+        v.vocab_hash ^= 1;
+        assert!(gate.probe_cascade_scores(&v, &mut b, &[-1], false, &mut ws).is_none());
+        v.vocab_hash ^= 1;
+        v.n_cards += 1;
+        assert!(gate.probe_cascade_scores(&v, &mut b, &[-1], true, &mut ws).is_none());
         assert!(!ws.used_teacher());
     });
 }

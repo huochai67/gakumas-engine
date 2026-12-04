@@ -105,48 +105,108 @@ fn initial(master: &Master, id: &str, up: i32, physical: Option<&Card>) -> R<boo
     Ok(arr(&custom["modifiers"]).iter().any(is_initial))
 }
 
-/// ExamExtensions.IsSearchTarget. This board-independent predicate is also used by the
-/// evidence frontend to attribute a command to a card without replaying any game rules in JS.
-pub fn search_matches_row(master: &Master, row: &Cell, card: &Card) -> R<bool> {
-    matches_form(master, row, card.id(), card.upgrade_count(), Some(card))
+/// Compile which tests an immutable rule imposes, not its answer for a card:
+/// the requested upgrade, customization and growth can differ per physical copy.
+#[derive(Clone, Copy)]
+pub(crate) struct CardFilter(u16);
+
+impl CardFilter {
+    pub(crate) const ANY: Self = Self(0);
+    const TAG: u16 = 1 << 0;
+    const IDS: u16 = 1 << 1;
+    const UPGRADES: u16 = 1 << 2;
+    const PLAN: u16 = 1 << 3;
+    const CATEGORIES: u16 = 1 << 4;
+    const COST: u16 = 1 << 5;
+    const STATUS: u16 = 1 << 6;
+    const EFFECT: u16 = 1 << 7;
+    const GROUPS: u16 = 1 << 8;
+    const RARITIES: u16 = 1 << 9;
+    const CUSTOMIZED: u16 = 1 << 10;
+
+    pub(crate) fn compile(row: &Cell) -> Self {
+        let specified = |field: &Cell, unknown: &[u8]| {
+            let v = scalar(field);
+            !v.is_empty() && !norm(&v).eq(unknown.iter().copied())
+        };
+        let mut bits = 0;
+        for (bit, present) in [
+            (Self::TAG, !s(&row["cardSearchTag"]).trim().is_empty()),
+            (Self::IDS, !arr(&row["produceCardIds"]).is_empty()),
+            (Self::UPGRADES, !arr(&row["upgradeCounts"]).is_empty()),
+            (Self::PLAN, !unset(&row["planType"])),
+            (Self::CATEGORIES, !arr(&row["cardCategories"]).is_empty()),
+            (Self::COST, specified(&row["staminaMinMaxType"], b"CONDITIONMINMAXTYPEUNKNOWN")),
+            (Self::STATUS, specified(&row["cardStatusType"], b"PRODUCECARDSEARCHSTATUSTYPEUNKNOWN")),
+            (Self::EFFECT, !unset(&row["examEffectType"])),
+            (Self::GROUPS, !arr(&row["effectGroupIds"]).is_empty()),
+            (Self::RARITIES, !arr(&row["cardRarities"]).is_empty()),
+            (Self::CUSTOMIZED, b(&row["isCustomized"])),
+        ] {
+            if present { bits |= bit; }
+        }
+        Self(bits)
+    }
+    pub(crate) fn bind(self, row: &Cell) -> SearchView<'_> {
+        SearchView { row, filter: self }
+    }
+    fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct SearchView<'a> {
+    pub(crate) row: &'a Cell,
+    filter: CardFilter,
+}
+impl<'a> SearchView<'a> {
+    // A caller may edit a cloned Master row without changing its ID.
+    fn raw(row: &'a Cell) -> Self {
+        CardFilter::compile(row).bind(row)
+    }
+    pub(crate) fn matches(self, master: &Master, card: &Card) -> R<bool> {
+        matches_form(master, self, card.id(), card.upgrade_count(), Some(card))
+    }
+}
+
 // Lottery tickets have only a master id and level until materialization. Evaluating a
 // ticket must not allocate a physical card, consume a UID or detach the live arena.
 fn matches_form(
     master: &Master,
-    row: &Cell,
+    search: SearchView<'_>,
     id: &str,
     upgrade: i32,
     physical: Option<&Card>,
 ) -> R<bool> {
-    if row.is_null() {
+    native_span!(CardFilter);
+    let SearchView { row, filter } = search;
+    if filter.0 == 0 {
         return Ok(true);
     }
     let m = master.card(id, upgrade);
     if m.is_null() {
         return Ok(true);
     }
-    if !s(&row["cardSearchTag"]).trim().is_empty()
-        && !norm_eq(&row["cardSearchTag"], &m["searchTag"])
+    if filter.has(CardFilter::TAG) && !norm_eq(&row["cardSearchTag"], &m["searchTag"]) {
+        return Ok(false);
+    }
+    if filter.has(CardFilter::IDS) && !arr(&row["produceCardIds"]).contains(&m["id"])
+        || filter.has(CardFilter::UPGRADES)
+            && !arr(&row["upgradeCounts"]).iter().any(|v| v.as_i64() == Some(i64::from(upgrade)))
     {
         return Ok(false);
     }
-    let ids = arr(&row["produceCardIds"]);
-    let upgrades = arr(&row["upgradeCounts"]);
-    if (!ids.is_empty() && !ids.contains(&m["id"]))
-        || (!upgrades.is_empty() && !upgrades.iter().any(|v| v.as_i64() == Some(upgrade.into())))
+    if filter.has(CardFilter::PLAN) && !norm_eq(&row["planType"], &m["planType"]) {
+        return Ok(false);
+    }
+    if filter.has(CardFilter::CATEGORIES)
+        && !arr(&row["cardCategories"]).iter().any(|v| norm_eq(v, &m["category"]))
     {
         return Ok(false);
     }
-    if !unset(&row["planType"]) && !norm_eq(&row["planType"], &m["planType"]) {
-        return Ok(false);
-    }
-    let categories = arr(&row["cardCategories"]);
-    if !categories.is_empty() && !categories.iter().any(|v| norm_eq(v, &m["category"])) {
-        return Ok(false);
-    }
-    let mm = scalar(&row["staminaMinMaxType"]);
-    if !mm.is_empty() && !norm(&mm).eq(b"CONDITIONMINMAXTYPEUNKNOWN".iter().copied()) {
+    if filter.has(CardFilter::COST) {
+        let mm = scalar(&row["staminaMinMaxType"]);
         if !norm_eq(&row["costType"], &m["costType"]) {
             return Ok(false);
         }
@@ -165,10 +225,8 @@ fn matches_form(
             return Ok(false);
         }
     }
-    let status = scalar(&row["cardStatusType"]);
-    if !status.is_empty()
-        && !norm(&status).eq(b"PRODUCECARDSEARCHSTATUSTYPEUNKNOWN".iter().copied())
-    {
+    if filter.has(CardFilter::STATUS) {
+        let status = scalar(&row["cardStatusType"]);
         let pm = scalar(&m["playMovePositionType"]);
         let ok = if norm_ends(&status, b"LOSTPLAY") {
             norm_ends(&pm, b"LOST") || norm_ends(&pm, b"6")
@@ -183,10 +241,10 @@ fn matches_form(
             return Ok(false);
         }
     }
-    let groups = arr(&row["effectGroupIds"]);
-    let mut need_ty = !unset(&row["examEffectType"]);
-    let mut need_group = !groups.is_empty();
+    let mut need_ty = filter.has(CardFilter::EFFECT);
+    let mut need_group = filter.has(CardFilter::GROUPS);
     if need_ty || need_group {
+        let groups = arr(&row["effectGroupIds"]);
         let group_matches = |v: &Cell| {
             arr(&v["effectGroupIds"])
                 .iter()
@@ -230,11 +288,9 @@ fn matches_form(
             return Ok(false);
         }
     }
-    let rarities = arr(&row["cardRarities"]);
-    Ok(
-        (rarities.is_empty() || rarities.iter().any(|r| norm_eq(r, &m["rarity"])))
-            && (!b(&row["isCustomized"]) || physical.is_some_and(|c| c.customize_count() > 0)),
-    )
+    Ok((!filter.has(CardFilter::RARITIES)
+        || arr(&row["cardRarities"]).iter().any(|r| norm_eq(r, &m["rarity"])))
+        && (!filter.has(CardFilter::CUSTOMIZED) || physical.is_some_and(|c| c.customize_count() > 0)))
 }
 
 // Weighted entries refer to immutable master ratios until actually returned. In particular
@@ -260,8 +316,9 @@ impl Candidate<'_> {
 }
 
 impl Engine {
+    /// ExamExtensions.IsSearchTarget for an arbitrary caller-supplied search row.
     pub fn search_matches(&self, row: &Cell, c: C) -> R<bool> {
-        search_matches_row(&self.master, row, self.card(c))
+        SearchView::raw(row).matches(&self.master, self.card(c))
     }
     pub fn is_initial_card(&self, c: C) -> R<bool> {
         let card = self.card(c);
@@ -296,11 +353,13 @@ impl Engine {
     fn visit_candidates<'m>(
         &self,
         master: &'m Master,
-        row: &Cell,
+        search: SearchView<'_>,
         range: &str,
         upgrade_only: bool,
         mut visit: impl FnMut(Candidate<'m>, usize),
     ) -> R<bool> {
+        native_span!(Candidates);
+        let row = search.row;
         let position = row["cardPositionType"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -336,7 +395,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if matches_form(master, row, cid, up, None)?
+                if matches_form(master, search, cid, up, None)?
                     && (!upgrade_only || up == 0 && master.card_can_upgrade(cid, 0) == Some(true))
                 {
                     visit(Candidate::Fresh { id, up }, copies);
@@ -378,7 +437,7 @@ impl Engine {
                 .flat_map(|p| self.pools.get(p).iter().copied())
                 .chain(playing);
             for c in iter {
-                if self.search_matches(row, c)?
+                if search.matches(master, self.card(c))?
                     && (!upgrade_only || self.can_temporarily_upgrade(self.card(c)))
                 {
                     visit(Candidate::Live(c), 1);
@@ -390,18 +449,18 @@ impl Engine {
     fn gather<'m>(
         &mut self,
         master: &'m Master,
-        row: &Cell,
+        search: SearchView<'_>,
         skip_order: bool,
         range: &str,
         upgrade_only: bool,
     ) -> R<Vec<Candidate<'m>>> {
         let mut hits = Vec::new();
-        let fresh = self.visit_candidates(master, row, range, upgrade_only, |c, n| {
+        let fresh = self.visit_candidates(master, search, range, upgrade_only, |c, n| {
             hits.resize(hits.len() + n, c)
         })?;
         if !skip_order {
-            self.order_search(&mut hits, row);
-            let limit = n(&row["limitCount"]);
+            self.order_search(&mut hits, search.row);
+            let limit = n(&search.row["limitCount"]);
             if !fresh && limit > 0 {
                 hits.truncate(limit as usize);
             }
@@ -409,18 +468,22 @@ impl Engine {
         Ok(hits)
     }
     pub fn candidates_for(&mut self, row: &Cell) -> R<Vec<C>> {
+        self.candidates_in(SearchView::raw(row))
+    }
+    pub(crate) fn candidates_in(&mut self, search: SearchView<'_>) -> R<Vec<C>> {
         let master = self.master.clone();
         Ok(self
-            .gather(&master, row, false, "", false)?
+            .gather(&master, search, false, "", false)?
             .into_iter()
             .map(|h| h.materialize(self))
             .collect())
     }
     pub fn search_count(&mut self, id: &str) -> R<i32> {
         let master = self.master.clone();
-        let row = master.search(id);
+        let search = master.search_view(id);
+        let row = search.row;
         let mut size = 0;
-        let fresh = self.visit_candidates(&master, row, "", false, |_, n| size += n)?;
+        let fresh = self.visit_candidates(&master, search, "", false, |_, n| size += n)?;
         if ends(s(&row["orderType"]), "Random") {
             for _ in 0..size {
                 self.next_key();
@@ -438,7 +501,8 @@ impl Engine {
             return Ok(true);
         }
         let master = self.master.clone();
-        let row = master.search(id);
+        let search = master.search_view(id);
+        let row = search.row;
         if row.is_null() {
             let Some(group) = id.strip_prefix("p_card_search-target-") else {
                 return Ok(false);
@@ -455,12 +519,12 @@ impl Engine {
             .iter()
             .any(|v| has_text(pos, v))
         {
-            return self.search_matches(row, c);
+            return search.matches(&master, self.card(c));
         }
         if n(&row["limitCount"]) <= 0 {
             let mut found = false;
             let mut size = 0;
-            self.visit_candidates(&master, row, "", false, |h, n| {
+            self.visit_candidates(&master, search, "", false, |h, n| {
                 size += n;
                 found |= matches!(h,Candidate::Live(v) if v == c);
             })?;
@@ -472,7 +536,7 @@ impl Engine {
             return Ok(found);
         }
         Ok(self
-            .gather(&master, row, false, "", false)?
+            .gather(&master, search, false, "", false)?
             .iter()
             .any(|h| matches!(h,Candidate::Live(v) if *v == c)))
     }
@@ -505,7 +569,8 @@ impl Engine {
         upgrade_only: bool,
     ) -> R<Vec<C>> {
         let master = self.master.clone();
-        let row = master.search(id);
+        let search = master.search_view(id);
+        let row = search.row;
         if s(&effect["effectType"]).ends_with("ExamCardMove")
             && s(&effect["movePositionType"]).ends_with("MovePositionType_Hand")
             && self.pools.hand.len() as i32 >= self.config.settings.hand_limit
@@ -521,7 +586,7 @@ impl Engine {
             .any(|s| pos.ends_with(s));
             if includes_hand || range.ends_with("Select") {
                 let before = self.rng;
-                let result = self.pick_impl(&master, row, count, effect, upgrade_only);
+                let result = self.pick_impl(&master, search, count, effect, upgrade_only);
                 if includes_hand
                     && result
                         .as_ref()
@@ -534,23 +599,24 @@ impl Engine {
             }
             if s(&row["orderType"]).ends_with("Random") {
                 let mut len = 0;
-                self.visit_candidates(&master, row, range, upgrade_only, |_, n| len += n)?;
+                self.visit_candidates(&master, search, range, upgrade_only, |_, n| len += n)?;
                 for _ in 0..len {
                     self.next_key();
                 }
             }
             return Ok(Vec::new());
         }
-        self.pick_impl(&master, row, count, effect, upgrade_only)
+        self.pick_impl(&master, search, count, effect, upgrade_only)
     }
     fn pick_impl(
         &mut self,
         master: &Master,
-        row: &Cell,
+        search: SearchView<'_>,
         count: i32,
         effect: &Cell,
         upgrade_only: bool,
     ) -> R<Vec<C>> {
+        let row = search.row;
         let effect_range = s(&effect["pickRangeType"]);
         let select = has_text(effect_range, "Select");
         let hooked = select && self.has_selector();
@@ -562,7 +628,7 @@ impl Engine {
         if shortage.is_some_and(|(_, max)| max <= 0) && !hooked {
             if has_text(s(&row["orderType"]), "Random") {
                 let mut len = 0;
-                self.visit_candidates(master, row, effect_range, upgrade_only, |_, n| len += n)?;
+                self.visit_candidates(master, search, effect_range, upgrade_only, |_, n| len += n)?;
                 for _ in 0..len {
                     self.next_key();
                 }
@@ -571,7 +637,7 @@ impl Engine {
         }
         let order = s(&row["orderType"]);
         let random = has_text(order, "Random");
-        let mut hits = self.gather(master, row, random, effect_range, upgrade_only)?;
+        let mut hits = self.gather(master, search, random, effect_range, upgrade_only)?;
         let limit = n(&row["limitCount"]);
         let mut ordered = false;
         if hooked {
@@ -886,6 +952,7 @@ impl Engine {
         Ok(true)
     }
     pub fn draw(&mut self, count: i32, opts: &Cell) -> R {
+        native_span!(Deal);
         let requested = (count.max(0) as usize).min(self.hand_slots());
         if requested == 0 {
             return Ok(());
@@ -1057,8 +1124,8 @@ impl Engine {
                 {
                     continue;
                 }
-                let row = self.master.search(s(&sc["cardSearchId"]));
-                if row.is_null() || self.search_matches(row, c)? {
+                let search = self.master.search_view(s(&sc["cardSearchId"]));
+                if search.matches(&self.master, self.card(c))? {
                     eligible.push(sc);
                 }
             }
@@ -1155,6 +1222,7 @@ impl Engine {
         Ok(())
     }
     pub fn move_cards(&mut self, cards: &[C], position: &str, opts: &Cell) -> R {
+        native_span!(Move);
         if cards.is_empty() {
             return Ok(());
         }
@@ -1467,5 +1535,103 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn master(searches: Cell) -> Master {
+        let mut tables = data!({});
+        for &key in crate::master_pack::REQUIRED_TABLES { tables[key] = data!([]); }
+        tables["ProduceCardSearch"] = searches;
+        tables["ProduceCard"] = data!([{"id":"x","upgradeCount":0,"searchTag":"a-B","planType":"Free",
+            "category":"Act","costType":"HP","costValue":4,"rarity":2,"playMovePositionType":6}]);
+        tables["ProduceExamEffect"] = data!([{"id":"effect","effectType":"ExamBlock"}]);
+        tables["ProduceCardGrowEffect"] = data!([{"id":"grow","effectType":"InitialAdd",
+            "effectGroupIds":["new-group"],"playProduceExamEffectId":"effect"}]);
+        Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap()
+    }
+
+    #[test]
+    fn compound_pile_names_move_the_physical_card_in_order() {
+        let mut b = Engine::empty(Arc::new(master(data!([]))), &mut data!({}));
+        let a = b.add_physical_card(Card::fresh("x".into(), 0));
+        let other = b.add_physical_card(Card::fresh("x".into(), 0));
+        b.pools.deck.extend([other, a]);
+        b.move_card(a, "ProduceCardMovePositionType_custom_gRaVe_mode", None).unwrap();
+        assert_eq!(b.pools.grave.as_slice(), &[a]);
+        b.move_card(a, "Custom_deCKtOP_v2", None).unwrap();
+        assert!(b.pools.grave.is_empty());
+        assert_eq!(b.pools.deck.as_slice(), &[a, other]);
+    }
+
+    #[test]
+    fn deck_all_membership_uses_handles_and_preserves_other_card_errors() {
+        let m = master(data!([
+            {"id":"all","cardPositionType":"ProduceCardPositionType_DeckAll","produceCardIds":["x"]},
+            {"id":"last","cardPositionType":"DeckAll","orderType":"Last","limitCount":1},
+            {"id":"initial","cardPositionType":"DeckAll","cardStatusType":"Initial"}
+        ]));
+        let mut b = Engine::empty(Arc::new(m), &mut data!({}));
+        let hand = b.add_physical_card(Card::fresh("x".into(), 0));
+        let detached = b.add_physical_card(Card::fresh("x".into(), 0));
+        let lost = b.add_card(data!({"id":"x","customizeCount":1}));
+        b.pools.hand.push(hand);
+        b.pools.lost.push(lost);
+        assert!(!b.matches_search(detached, "all").unwrap());
+        assert!(b.matches_search(lost, "all").unwrap());
+        assert!(!b.matches_search(hand, "last").unwrap());
+        b.x.playing = Some(detached);
+        assert!(b.matches_search(detached, "all").unwrap());
+        assert!(b.matches_search(detached, "last").unwrap());
+        assert!(b.matches_search(hand, "initial").unwrap_err().contains("ambiguous"));
+    }
+
+    #[test]
+    fn edited_search_uses_its_own_fields_and_requested_upgrade() {
+        let m = master(data!([{"id":"allow"},{"id":"limit","produceCardIds":["x"],"upgradeCounts":[2],
+            "cardSearchTag":"A B","planType":"free","cardCategories":["ACT"],"staminaMinMaxType":"MinMax",
+            "costType":"hp","staminaMin":4,"staminaMax":4,"cardStatusType":"LostPlay","cardRarities":["2"]}]));
+        let card = Card::from_cell(data!({"id":"x","upgradeCount":2}));
+        assert_eq!(m.search_view("limit").matches(&m, &card), Ok(true));
+        assert_eq!(m.search_view("limit").matches(&m, &Card::fresh("x".into(), 0)), Ok(false));
+        assert_eq!(m.search_view("limit").matches(&m, &Card::fresh("missing".into(), 0)), Ok(true));
+        for (key, value) in [
+            ("cardSearchTag", data!("C")), ("produceCardIds", data!(["y"])), ("upgradeCounts", data!(["2"])),
+            ("planType", data!("sense")), ("cardCategories", data!(["other"])), ("cardStatusType", data!("GravePlay")),
+            ("cardRarities", data!([3])), ("isCustomized", data!(true)),
+        ] {
+            let mut edited = m.search("allow").clone();
+            edited[key] = value;
+            assert_eq!(SearchView::raw(&edited).matches(&m, &card), Ok(false), "{key}");
+        }
+        let mut costly = m.search("limit").clone();
+        costly["staminaMin"] = 5.into();
+        assert_eq!(SearchView::raw(&costly).matches(&m, &card), Ok(false));
+        costly["staminaMinMaxType"] = "ConditionMinMaxType_Unknown".into();
+        assert_eq!(SearchView::raw(&costly).matches(&m, &card), Ok(true));
+    }
+
+    #[test]
+    fn tickets_and_physical_copies_disagree_after_growth() {
+        let m = master(data!([{"id":"extra","effectGroupIds":["NEW GROUP"],"examEffectType":"ProduceExamEffectType_ExamBlock"},
+            {"id":"initial","cardStatusType":"Initial"},{"id":"excluded","produceCardIds":["y"],"cardStatusType":"Initial"}]));
+        for id in ["extra", "initial"] {
+            let view = m.search_view(id);
+            assert_eq!(matches_form(&m, view, "x", 0, None), Ok(false));
+            assert_eq!(view.matches(&m, &Card::fresh("x".into(), 0)), Ok(false));
+            for field in ["customizeGrowEffectIds", "dynamicGrowEffectIds"] {
+                let mut copy = data!({"id":"x","customizeCount":1});
+                copy[field] = data!(["grow"]);
+                let card = Card::from_cell(copy);
+                assert_eq!(view.matches(&m, &card), Ok(true));
+                assert_eq!(SearchView::raw(view.row).matches(&m, &card), Ok(true));
+            }
+        }
+        let unresolved = Card::from_cell(data!({"id":"x","customizeCount":1}));
+        assert!(m.search_view("initial").matches(&m, &unresolved).unwrap_err().contains("ambiguous"));
+        assert_eq!(m.search_view("excluded").matches(&m, &unresolved), Ok(false));
     }
 }

@@ -23,10 +23,56 @@ pub enum Cell {
     Object(Fields),
 }
 
-#[derive(Debug, Eq, PartialEq, Hash)]
-struct Layout(Box<[Arc<str>]>);
+#[derive(Debug, Eq)]
+struct Layout(Box<[Arc<str>]>, Box<[u8]>);
+
+// The index is derived. Object identity and hashes depend only on the ordered names.
+impl PartialEq for Layout {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl Hash for Layout {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.0.hash(state); }
+}
 
 impl Layout {
+    fn new(keys: Box<[Arc<str>]>) -> Self {
+        if !(8..=253).contains(&keys.len()) { return Self(keys, Box::default()); }
+        let longest = keys.iter().map(|k| k.len()).max().unwrap();
+        if longest > 63 || keys.len() + longest + 2 > 255 { return Self(keys, Box::default()); }
+
+        // One array per shared shape. First come absolute bucket boundaries, then
+        // lexical slot numbers; the first boundary is also the size of the header.
+        let header = longest + 2;
+        let mut index = vec![0u8; header + keys.len()].into_boxed_slice();
+        let mut next = [0u8; 64];
+        for k in &keys { next[k.len()] += 1; }
+        let mut at = header as u8;
+        for len in 0..=longest {
+            let count = next[len];
+            index[len] = at;
+            next[len] = at;
+            at += count;
+        }
+        index[longest + 1] = at;
+        for (slot, k) in keys.iter().enumerate() {
+            let cursor = &mut next[k.len()];
+            index[usize::from(*cursor)] = slot as u8;
+            *cursor += 1;
+        }
+        Self(keys, index)
+    }
+
+    #[inline]
+    fn read_slot(&self, key: &str) -> Option<usize> {
+        let Some(&header) = self.1.first() else { return self.find(key).ok(); };
+        let len = key.len();
+        if len >= usize::from(header) - 1 { return None; }
+        let start = usize::from(self.1[len]);
+        let end = usize::from(self.1[len + 1]);
+        if end - start > 4 { return self.find(key).ok(); }
+        self.1[start..end].iter().copied().map(usize::from).find(|&i| self.0[i].as_ref() == key)
+    }
+
     #[inline]
     fn find(&self, key: &str) -> Result<usize, usize> {
         self.0.binary_search_by(|k| k.as_ref().cmp(key))
@@ -75,7 +121,7 @@ fn intern<'a>(
         if pool.len() >= 256 {
             pool.clear();
         }
-        let shape = Arc::new(Layout(make_keys()));
+        let shape = Arc::new(Layout::new(make_keys()));
         // One candidate per fingerprint here is enough; the scoped decoder index
         // handles collisions fully. Even deliberately colliding inputs stay bounded.
         pool.insert(hash, Arc::downgrade(&shape));
@@ -132,7 +178,7 @@ pub struct Fields(Arc<Row>);
 
 static EMPTY_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     Fields(Arc::new(Row {
-        layout: Arc::new(Layout(Box::default())),
+        layout: Arc::new(Layout::new(Box::default())),
         slots: Vec::new(),
     }))
 });
@@ -175,13 +221,13 @@ impl Fields {
         self.0.slots.is_empty()
     }
     pub fn contains_key(&self, key: &str) -> bool {
-        self.0.layout.find(key).is_ok()
+        self.0.layout.read_slot(key).is_some()
     }
     pub fn get(&self, key: &str) -> Option<&Cell> {
-        self.0.layout.find(key).ok().map(|i| &self.0.slots[i])
+        self.0.layout.read_slot(key).map(|i| &self.0.slots[i])
     }
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Cell> {
-        let index = self.0.layout.find(key).ok()?;
+        let index = self.0.layout.read_slot(key)?;
         Some(&mut Arc::make_mut(&mut self.0).slots[index])
     }
     fn insert_at(&mut self, i: usize, key: &str, value: Cell) -> &mut Cell {
@@ -223,7 +269,7 @@ impl Fields {
         }
     }
     pub fn remove(&mut self, key: &str) -> Option<Cell> {
-        let i = self.0.layout.find(key).ok()?;
+        let i = self.0.layout.read_slot(key)?;
         let row = Arc::make_mut(&mut self.0);
         let (left, rest) = row.layout.0.split_at(i);
         row.layout = if left.is_empty() && rest.len() == 1 {
@@ -732,6 +778,24 @@ mod tests {
             .into_iter()
             .collect::<Fields>();
         assert!(same_shape(&ordered, &Cell::from(built)));
+    }
+
+    #[test]
+    fn same_length_unicode_and_missing_fields_remain_distinct_after_fork() {
+        let original = data!({"":null,"甲":11,"乙":12,"tag":13,"a1":1,"a2":2,"a3":3,"a4":4,"a5":5,"longer-field":9});
+        let mut fork = original.clone();
+        let f = fork.as_object_mut().unwrap();
+        assert_eq!(f.get(""), Some(&Cell::Null));
+        for missing in ["a0", "丙", "bad", "longer-fields"] { assert!(!f.contains_key(missing)); }
+        *f.get_mut("a4").unwrap() = data!(44);
+        assert_eq!(f.remove("乙"), Some(data!(12)));
+        f.insert("丙".into(), data!(14));
+        assert_eq!((&fork["甲"], &fork["丙"], &fork["a4"]), (&data!(11), &data!(14), &data!(44)));
+        assert!(fork.get("乙").is_none() && original.get("丙").is_none());
+        assert_eq!((&original["乙"], &original["a4"]), (&data!(12), &data!(4)));
+        let decoded: Cell = serde_json::from_str(&fork.to_string()).unwrap();
+        assert_eq!(decoded, fork);
+        assert_eq!(hash(&decoded), hash(&fork));
     }
 
     #[test]

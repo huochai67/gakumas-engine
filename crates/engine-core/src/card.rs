@@ -70,6 +70,9 @@ macro_rules! card_fields {
             exceptional: u32,
             object: bool,
             residual: Cell,
+            // Hosted names the grant on every selected copy, even if it has no matching operand.
+            // This is evidence, not part of the native card payload or the payout loop.
+            granted: List,
         }
         impl Card {
             pub fn from_cell(value: Cell) -> Self {
@@ -136,6 +139,10 @@ impl Card {
     }
     pub fn fixed_deck_order(&self) -> i32 {
         n(&self.residual["fixedDeckOrder"])
+    }
+    /// Public loadout customization pairs, retained verbatim on the physical copy.
+    pub fn bench_customizes(&self) -> &[Cell] {
+        crate::arr(&self.residual["_benchCustomizes"])
     }
     fn has(&self, key: Key) -> bool {
         self.present & key.bit() != 0
@@ -344,13 +351,27 @@ impl Card {
         self.mark(Key::Encore);
         self.encore = v;
     }
-    pub(crate) fn added_grows(&self) -> &[Cell] {
+    pub fn added_grows(&self) -> &[Cell] {
         self.added.as_deref().map_or(&[], Vec::as_slice)
+    }
+    pub fn visible_grow_ids(&self) -> impl Iterator<Item = &str> {
+        let granted = self.granted.as_deref();
+        let effective = if granted.is_none() { self.added_grows() } else { &[] };
+        self.dynamic_ids().iter().chain(granted.into_iter().flatten()).filter_map(Cell::as_str)
+            .chain(effective.iter().filter_map(|m| m["growEffectId"].as_str()).filter(|id| !id.is_empty()))
+    }
+    pub(crate) fn record_grow_grant(&mut self, id: &Cell) {
+        if self.granted.is_none() && !self.added_grows().is_empty() {
+            let prior = self.added_grows().iter().map(|m| &m["growEffectId"])
+                .filter(|id| id.as_str().is_some_and(|s| !s.is_empty())).cloned().collect();
+            self.granted = Some(Arc::new(prior));
+        }
+        push_list(&mut self.granted, id.clone());
     }
     pub(crate) fn captured_ids(&self) -> Option<&[Cell]> {
         self.captured.as_deref().map(Vec::as_slice)
     }
-    pub(crate) fn dynamic_ids(&self) -> &[Cell] {
+    pub fn dynamic_ids(&self) -> &[Cell] {
         self.dynamic.as_deref().map_or(&[], Vec::as_slice)
     }
     pub(crate) fn entry_ids(&self) -> &[Cell] {
@@ -365,6 +386,9 @@ impl Card {
             self.mark(Key::Entry);
             push_list(&mut self.entry, Cell::from(id));
         }
+    }
+    pub(crate) fn expected_growth_key(&self) -> i32 {
+        (self.upgrade_count() << 8) | self.captured_ids().map_or(0x7f, |a| a.len() as i32)
     }
     pub(crate) fn growth_key(&self) -> Option<i64> {
         self.exact_i64(Key::GrowthKey, self.growth_key)

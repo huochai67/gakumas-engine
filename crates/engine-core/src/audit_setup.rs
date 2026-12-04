@@ -84,9 +84,9 @@ pub fn audit_prepare(opts: &Cell) -> R<Cell> {
 }
 
 pub fn audit_matches(master: &Master, id: &str, card: Cell) -> R<bool> {
-    let row = master.search(id);
-    if row.is_null() {
+    let search = master.search_view(id);
+    if search.row.is_null() {
         return Err(format!("missing evidence search {id}"));
     }
-    crate::pools::search_matches_row(master, row, &Card::from_cell(card))
+    search.matches(master, &Card::from_cell(card))
 }

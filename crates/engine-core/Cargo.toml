@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Exclusive in-process timings for the offline step-profile probe; never enabled by default.
+native-profile = []
+# Records pack-local form lookup requests in those sampled commands; offline calibration only.
+form-profile = ["native-profile"]
+# Record installed shared champions and accepted local escapes in an offline team probe.
+route-ledger = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

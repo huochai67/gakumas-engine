@@ -378,7 +378,11 @@ fn handler(ty: &str) -> Option<Handler> {
         "ExamLessonFix" => |ctx, e, _| ctx.add_parameter(e.v1(), None, &FIXED_PARAMETER),
         "ExamLessonDependBlock" => |ctx, e, _| {
             let before = ctx.block;
-            ctx.effect_lessons(guarded_gain(before, e.v1()), e.count())?;
+            // Hosted pays no hit on empty block, even with concentration. The
+            // native executor still applies its parameter modifiers to base zero.
+            if before != 0 || !ctx.config.hosted_audition {
+                ctx.effect_lessons(guarded_gain(before, e.v1()), e.count())?;
+            }
             ctx.effect_set_block(retained(before, e.v2()))
         },
         "ExamLessonDependBlockAndSearchCount" => |ctx, e, _| {
@@ -853,4 +857,48 @@ fn handler(ty: &str) -> Option<Handler> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_block_conversion_differs_between_hosted_and_native() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        // The ++ card converts 1300 permil without consuming block.
+        let row = data!({"effectType":"ExamLessonDependBlock","effectValue1":1300,"effectCount":1});
+        for (hosted, block, expected) in [(true, 0, 0), (false, 0, 12), (true, 3, 16), (false, 3, 16)] {
+            let mut e = Engine::empty(master.clone(), &mut data!({"hostedAudition":hosted}));
+            e.set_status_value("concentration", 12, None);
+            e.block = block;
+            e.execute_view((&row).into(), None).unwrap();
+            assert_eq!((e.score_of(), e.block), (expected, block), "hosted={hosted}, block={block}");
+        }
+    }
+
+    #[test]
+    fn repeated_lesson_rounds_each_hit_and_clips_after_its_attribute_change() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        let lesson = data!({"effectType":"ExamLesson","effectValue1":2,"effectCount":3});
+        let mut split = Engine::empty(master.clone(), &mut data!({"turnPermils":[1500]}));
+        split.turn = 1;
+        split.execute_view((&lesson).into(), None).unwrap();
+        assert_eq!((split.parameter.vocal,split.parameter.dance,split.parameter.visual,split.turn_score), (3,3,3,9));
+
+        let weighted = data!({"effectType":"ExamLesson","effectValue1":3,"effectCount":3});
+        for (defer, raw, score) in [(false,6,12),(true,9,15)] {
+            let mut b = Engine::empty(master.clone(), &mut data!({"turnPermils":[1500],"turnTargets":["dance"],"judgeWeights":{"dance":2000}}));
+            b.turn = 1; b.limit_border = 12; b.x.defer_score_limit = defer;
+            let result = b.execute_view((&weighted).into(), None);
+            assert_eq!(result, if defer { Ok(()) } else { Err(SCORE_LIMIT.into()) });
+            assert_eq!((b.parameter.dance,b.judge_parameter,b.score_by_attr.dance,b.turn_score,b.score_of()), (raw,raw,6,6,score));
+        }
+    }
 }

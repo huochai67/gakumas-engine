@@ -1,10 +1,13 @@
 use crate::effects::{EffectProgram, EffectView};
 use crate::growth::BaseCosts;
+use crate::pools::{CardFilter, SearchView};
 use crate::*;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock, RwLock};
 
+#[cfg(feature = "form-profile")]
+pub(crate) mod form_profile;
 #[path = "rule_types.rs"]
 mod rule_types;
 use rule_types::{GrowCatalog, Profile};
@@ -19,6 +22,7 @@ struct Form {
     custom: usize,
     plays: Range<usize>,
     effects: OnceLock<Cell>,
+    direct_refund: OnceLock<bool>,
     // The ordered captured operands can include structured grow rows, not just IDs.
     // Use the borrowed slice on hits: no JSON key formatting or effect-tree clones.
     captured: RwLock<HashMap<i32, HashMap<Box<[Cell]>, Arc<Cell>>>>,
@@ -78,12 +82,28 @@ fn index_effect_lists(
         .collect()
 }
 
+fn item_enchant_grant(row: &Cell) -> Option<(&Arc<str>, i32)> {
+    if !s(&row["effectType"]).ends_with("ExamStatusEnchant") {
+        return None;
+    }
+    let id = match &row["produceExamStatusEnchantId"] {
+        Cell::String(id) if !id.is_empty() => id,
+        _ => match &row["ProduceExamStatusEnchant"]["__ref"] {
+            Cell::String(id) if !id.is_empty() => id,
+            _ => return None,
+        },
+    };
+    Some((id, n(&row["effectCount"])))
+}
+
 /// Immutable, versioned rule pack. Indices and derived forms are shared by all branches.
 pub struct Master {
     tables: HashMap<String, Table>,
     card_table: Table,
     effect_table: Table,
     programs: Box<[EffectProgram]>,
+    search_table: Table,
+    search_filters: Box<[CardFilter]>,
     item_table: Table,
     item_programs: Box<[EffectProgram]>,
     // Dense execution spans omit missing references. The source plays remain
@@ -95,7 +115,8 @@ pub struct Master {
     grows: GrowCatalog,
     item_effects: HashMap<String, EffectList>,
     drink_effects: HashMap<String, EffectList>,
-    item_by_enchant: HashMap<String, usize>,
+    // None means that the enchant ID alone does not identify a use limit.
+    item_uses_by_enchant: HashMap<Arc<str>, Option<i32>>,
     pub(crate) rules: Cell,
     empty_custom: Cell,
     pub(crate) selection: OnceLock<crate::selection::SelectionTables>,
@@ -242,6 +263,8 @@ impl Master {
         let card_table = tables.remove("ProduceCard").unwrap();
         let effect_table = tables.remove("ProduceExamEffect").unwrap();
         let item_table = tables.remove("ProduceItemEffect").unwrap();
+        let search_table = tables.remove("ProduceCardSearch").unwrap();
+        let search_filters = search_table.rows.iter().map(CardFilter::compile).collect();
         let (grows, path_by_id) = GrowCatalog::import(
             &tables["ProduceCardGrowEffect"].rows,
             &tables["ProduceCardCustomize"].rows,
@@ -297,6 +320,7 @@ impl Master {
                 plays: start..play_indices.len(),
                 custom,
                 effects: OnceLock::new(),
+                direct_refund: OnceLock::new(),
                 captured: RwLock::default(),
             });
             let family = cards.entry(id.to_owned()).or_insert_with(|| Forms {
@@ -312,28 +336,24 @@ impl Master {
                 family.source_profiles.push(custom);
             }
         }
-        let item_by_enchant = item_table
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                let id = r["produceExamStatusEnchantId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| r["ProduceExamStatusEnchant"]["__ref"].as_str())?;
-                Some((id.to_owned(), i))
-            })
-            .collect();
+        let mut item_uses_by_enchant = HashMap::new();
+        for (id, uses) in item_table.rows.iter().filter_map(item_enchant_grant) {
+            item_uses_by_enchant.entry(Arc::clone(id))
+                .and_modify(|common| { if *common != Some(uses) { *common = None; } })
+                .or_insert(Some(uses));
+        }
         Ok(Self {
             card_table,
             effect_table,
             programs,
+            search_table,
+            search_filters,
             play_indices: play_indices.into_boxed_slice(),
             forms: forms.into_boxed_slice(),
             cards,
             profiles,
             grows,
-            item_by_enchant,
+            item_uses_by_enchant,
             item_effects,
             drink_effects,
             item_table,
@@ -349,6 +369,7 @@ impl Master {
         match name {
             "ProduceCard" => Some(&self.card_table),
             "ProduceExamEffect" => Some(&self.effect_table),
+            "ProduceCardSearch" => Some(&self.search_table),
             "ProduceItemEffect" => Some(&self.item_table),
             _ => self.tables.get(name),
         }
@@ -389,7 +410,7 @@ impl Master {
                     matches!(k, "id" | "effectType" | "EffectType") || !mentions(v, &ids)
                 }))
             });
-            effects_safe && [&self.card_table, &self.item_table].into_iter().chain(self.tables.values())
+            effects_safe && [&self.card_table, &self.item_table, &self.search_table].into_iter().chain(self.tables.values())
                 .all(|table| table.rows.iter().all(|row| !mentions(row, &ids)))
         })
     }
@@ -428,12 +449,17 @@ impl Master {
         variants.insert(ids.into(), Arc::clone(&value));
         Ok(value)
     }
-    fn form(&self, id: &str, up: i32) -> Option<&Form> {
+    #[inline]
+    fn form_index(&self, id: &str, up: i32) -> Option<usize> {
         let forms = self.cards.get(id)?;
-        forms
-            .exact(up)
-            .or_else(|| forms.exact(forms.first))
-            .map(|i| &self.forms[i])
+        forms.exact(up).or_else(|| forms.exact(forms.first))
+    }
+    #[inline]
+    fn form(&self, id: &str, up: i32) -> Option<&Form> {
+        let index = self.form_index(id, up);
+        #[cfg(feature = "form-profile")]
+        crate::native_profile::form_request(index, up);
+        index.map(|i| &self.forms[i])
     }
     pub fn card(&self, id: &str, up: i32) -> &Cell {
         self.form(id, up)
@@ -445,6 +471,18 @@ impl Master {
             .and_then(|f| f.costs)
             .unwrap_or_else(|| BaseCosts::missing(card))
     }
+    /// Base form has an explicit unconditional, recurring extra-play effect. A
+    /// search hint only: the actual instance, costs and other effects still execute.
+    pub(crate) fn form_refunds_play(&self, card: &Card) -> bool {
+        let Some(form) = self.form(card.id(), card.upgrade_count()) else { return false; };
+        *form.direct_refund.get_or_init(|| arr(&self.card_table.rows[form.row]["playEffects"]).iter().any(|p| {
+            if b(&p["isOncePlayEffect"]) || !s(&p["produceExamTriggerId"]).is_empty() { return false; }
+            let e = self.effect(s(&p["produceExamEffectId"]));
+            tail(s(&e["effectType"])) == "ExamPlayableValueAdd" && n(&e["effectCount"]) > 0
+                && s(&e["produceExamTriggerId"]).is_empty()
+        }))
+    }
+
     pub fn card_can_upgrade(&self, id: &str, up: i32) -> Option<bool> {
         let forms = self.cards.get(id)?;
         forms.exact(up).map(|_| forms.exact(up + 1).is_some())
@@ -536,6 +574,11 @@ impl Master {
     pub fn search(&self, id: &str) -> &Cell {
         self.row("ProduceCardSearch", id)
     }
+    pub(crate) fn search_view(&self, id: &str) -> SearchView<'_> {
+        self.search_table.by_id.get(id).map_or(CardFilter::ANY.bind(&Cell::Null), |&i| {
+            self.search_filters[i].bind(&self.search_table.rows[i])
+        })
+    }
     pub fn grow(&self, id: &str) -> &Cell {
         self.grows.get(id)
     }
@@ -574,11 +617,31 @@ impl Master {
             .iter()
             .map(move |&i| programs[i].bind(&table.rows[i]))
     }
-    pub fn item_effect_for_enchant(&self, id: &str) -> &Cell {
-        self.item_by_enchant
-            .get(id)
-            .map(|i| &self.item_table.rows[*i])
-            .unwrap_or(&Cell::Null)
+    pub(crate) fn item_enchant_grants(&self, item: &str) -> impl Iterator<Item = (&str, i32)> {
+        let indices = self.item_effects.get(item).map(|list| list.indices.as_ref()).unwrap_or_default();
+        indices.iter().filter_map(|&i| {
+            item_enchant_grant(&self.item_table.rows[i]).map(|(id, uses)| (id.as_ref(), uses))
+        })
+    }
+
+    pub(crate) fn listed_item_enchant_uses(&self, item: &str, enchant: &str) -> R<i32> {
+        match self.item_uses_by_enchant.get(enchant) {
+            None => return Ok(0), // No item override; registration uses the enchant's own triggerCount.
+            Some(Some(uses)) => return Ok(*uses),
+            Some(None) => {}
+        }
+        let mut matches = self.item_enchant_grants(item)
+            .filter_map(|(id, uses)| (id == enchant).then_some(uses));
+        if let Some(first) = matches.next() {
+            if matches.all(|uses| uses == first) {
+                return Ok(first);
+            }
+        } else if let Some((id, uses)) = item_enchant_grant(self.row("ProduceItemEffect", item)) {
+            if id.as_ref() == enchant {
+                return Ok(uses);
+            }
+        }
+        Err(format!("ambiguous item use limit for {enchant} from {item}"))
     }
     pub(crate) fn rebind_grows<'a>(
         &'a self,

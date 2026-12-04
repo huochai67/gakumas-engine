@@ -185,7 +185,7 @@ impl NnVocab {
         (vocab_id, out)
     }
 
-    fn global_features(e: &Engine) -> [f32; GLOBAL_DIM] {
+    pub(crate) fn global_features(e: &Engine) -> [f32; GLOBAL_DIM] {
         let mut g = [0.0f32; GLOBAL_DIM];
         let limit = e.limit_turn.max(1);
         let turn = e.turn.clamp(1, limit);

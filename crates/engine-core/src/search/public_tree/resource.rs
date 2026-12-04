@@ -57,12 +57,13 @@ fn compile(master: &Master, drink: &crate::Drink) -> DrinkPlan {
             "ExamParameterBuff" => Boost(if turns == 0 { 3 } else { turns.max(1) }),
             "ExamParameterBuffMultiplePerTurn" => Excellent(if turns == 0 { 3 } else { turns.max(1) }),
             "ExamCardSearchEffectPlayCountBuff" if value > 0 && turns == 1 => {
-                let search = master.search(s(field(row, "produceCardSearchId", "ProduceCardSearchId")));
+                let search = master.search_view(s(field(row, "produceCardSearchId", "ProduceCardSearchId")));
+                let rule = search.row;
                 // A dynamic growth/initial/customization predicate cannot be cached by form.
-                if repeat.is_some() || search.is_null() || crate::b(&search["isCustomized"])
-                    || !arr(&search["effectGroupIds"]).is_empty()
-                    || !matches!(tail(s(&search["examEffectType"])), "" | "Unknown")
-                    || tail(s(&search["cardStatusType"])) == "Initial" { return plan; }
+                if repeat.is_some() || rule.is_null() || crate::b(&rule["isCustomized"])
+                    || !arr(&rule["effectGroupIds"]).is_empty()
+                    || !matches!(tail(s(&rule["examEffectType"])), "" | "Unknown")
+                    || tail(s(&rule["cardStatusType"])) == "Initial" { return plan; }
                 repeat = Some(search);
                 Repeat
             }
@@ -93,7 +94,7 @@ fn compile(master: &Master, drink: &crate::Drink) -> DrinkPlan {
             if let Cell::String(id) = &row["id"] {
                 let up = n(&row["upgradeCount"]);
                 let card = Card::fresh(Arc::clone(id), up);
-                if crate::pools::search_matches_row(master, search, &card) == Ok(true) {
+                if search.matches(master, &card) == Ok(true) {
                     plan.targets.push((Arc::clone(id), up));
                 }
             }

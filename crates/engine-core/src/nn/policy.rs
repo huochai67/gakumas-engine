@@ -3,6 +3,7 @@
 use super::*;
 use actor::{CrossActor, Heads};
 mod embeddings;
+mod four;
 
 /// Per-worker activation buffers and exact public-input card embeddings.
 #[derive(Default)]
@@ -192,6 +193,24 @@ impl GkNet {
         global
     }
 
+    /// Public teacher input before the trunk or any prediction head, borrowed
+    /// until the workspace is reused.
+    pub(crate) fn public_trunk_input<'a>(&self, vocab: &NnVocab, board: &mut Engine, legal: &[i32],
+                                         ws: &'a mut PolicyWorkspace) -> &'a [f32] {
+        self.prepare_public(vocab, board, legal, ws);
+        &ws.trunk_input
+    }
+
+    /// The full teacher's ln(final score) head, without evaluating an action head.
+    pub(crate) fn public_log_value(&self, vocab: &NnVocab, board: &mut Engine, legal: &[i32], ws: &mut PolicyWorkspace) -> f32 {
+        self.prepare_public(vocab, board, legal, ws);
+        ws.project_state(&self.trunk, &self.val_fc1);
+        silu_inplace(&mut ws.state_proj);
+        let mut value = [0.0];
+        self.val_fc2.forward(&ws.state_proj, &mut value);
+        value[0]
+    }
+
     /// Weighted raw logit + advantage in the supplied legal order. Only public
     /// information contributes: non-hand card pools are unordered mean reductions.
     pub fn action_scores<'a>(&self, vocab: &NnVocab, board: &mut Engine, legal: &[i32],
@@ -200,8 +219,6 @@ impl GkNet {
         ws.clear_route();
         if legal.is_empty() { return &ws.scores; }
         let global = self.prepare_public(vocab, board, legal, ws);
-        let nhand = board.pools.hand.len();
-        let save = |ws: &mut PolicyWorkspace, _: f32, raw: f32| ws.scores.push(raw);
         ws.scores.reserve(legal.len());
         if let Some(gate) = self.actor_switch.as_deref() {
             if val_weight == cascade::VAL_WEIGHT && pol_weight == cascade::POL_WEIGHT
@@ -234,30 +251,137 @@ impl GkNet {
         }
         if let Some(c) = self.cascade.as_deref() {
             if val_weight == cascade::VAL_WEIGHT && pol_weight == cascade::POL_WEIGHT
-                && legal.iter().all(|&a| match a {
-                    0.. => (a as usize) < nhand && a <= u8::MAX as i32,
-                    -1 => true,
-                    _ => ((-2_i64 - a as i64) as usize) < board.drinks.len(),
-                })
+                && valid_switch_menu(board, legal)
             {
-                ws.project_state(&c.trunk, &c.pol_state);
-                let n_proj = legal.len() * self.head_hid;
-                if ws.legal_proj.len() < n_proj { ws.legal_proj.resize(n_proj, 0.0); }
-                self.score_legal::<true>(vocab, board, legal, &global, val_weight, pol_weight, ws, save);
-                if c.accepts(&ws.scores) { return &ws.scores; }
-                ws.used_teacher = true;
-                ws.project_state(&self.trunk, &self.pol_state);
-                for (s, a) in ws.scores.iter_mut().zip(ws.legal_proj.chunks_exact(self.head_hid)) {
-                    let [logit, adv] = self.projected_outputs(&ws.state_proj, a, &mut ws.action_proj);
-                    *s = cascade::POL_WEIGHT * logit + cascade::VAL_WEIGHT * adv;
-                }
-                return &ws.scores;
+                return self.calibrated_cascade_scores(c, vocab, board, legal, &global, None, ws);
             }
             ws.used_teacher = true;
         }
         ws.project_state(&self.trunk, &self.pol_state);
-        self.score_legal::<false>(vocab, board, legal, &global, val_weight, pol_weight, ws, save);
+        self.score_legal::<false>(vocab, board, legal, &global, val_weight, pol_weight, ws,
+            |ws, _, raw| ws.scores.push(raw));
         &ws.scores
+    }
+
+    /// Offline original teacher. The calibrated guard covers first vs second,
+    /// not second vs third; the caller decides whether that covers its choice.
+    pub(crate) fn probe_rank_quant(&self, vocab: &NnVocab, board: &mut Engine, legal: &[i32],
+                                   ws: &mut PolicyWorkspace) -> Option<([i32; 2], bool)> {
+        ws.clear_route();
+        let quant = self.quant_trunk.as_deref()?;
+        if self.cascade.is_some() || self.actor_switch.is_some() || self.vocab_hash != vocab.vocab_hash
+            || (self.n_cards, self.n_drinks, self.n_enchs) != (vocab.n_cards, vocab.n_drinks, vocab.n_enchs)
+            || legal.len() < 2 || !valid_switch_menu(board, legal)
+            || legal.iter().enumerate().any(|(i, a)| legal[..i].contains(a))
+        { return None; }
+
+        fn rank(legal: &[i32], mut outputs: impl FnMut(usize, i32) -> [f32; 2]) -> Option<[(f32, i32); 2]> {
+            let mut top = [(f32::NEG_INFINITY, 0); 2];
+            for (i, &a) in legal.iter().enumerate() {
+                let [pol, adv] = outputs(i, a);
+                let bid = cascade::POL_WEIGHT * pol + cascade::VAL_WEIGHT * adv;
+                if !bid.is_finite() { return None; }
+                if bid > top[0].0 {
+                    top[1] = top[0];
+                    top[0] = (bid, a);
+                } else if bid > top[1].0 { top[1] = (bid, a); }
+            }
+            Some(top)
+        }
+
+        let global = self.prepare_public(vocab, board, legal, ws);
+        let width = self.trunk_hid;
+        ws.size_trunk(width);
+        let h = &mut ws.trunk[..width];
+        if !quant.forward(&self.trunk, &ws.trunk_input, h, &mut ws.residual[..width],
+                          &mut ws.residual_out[..width], &mut ws.quant_input) { return None; }
+        self.pol_state.forward(h, &mut ws.state_proj);
+        let n = legal.len().checked_mul(self.head_hid)?;
+        if ws.legal_proj.len() < n { ws.legal_proj.resize(n, 0.); }
+        let approx = rank(legal, |i, a| {
+            self.legal_hidden::<true>(vocab, board, a, i, &global, ws);
+            self.head_outputs(&ws.action_proj)
+        })?;
+        let gap = approx[0].0 - approx[1].0;
+        if gap.is_finite() && gap > 0.002f32 { return Some((approx.map(|(_, a)| a), false)); }
+
+        ws.project_state(&self.trunk, &self.pol_state);
+        let exact = rank(legal, |i, _| {
+            let proj = &ws.legal_proj[i * self.head_hid..(i + 1) * self.head_hid];
+            self.projected_outputs(&ws.state_proj, proj, &mut ws.action_proj)
+        })?;
+        Some((exact.map(|(_, a)| a), true))
+    }
+
+    /// Offline routing control: always pay for the compact pass, then optionally the full teacher.
+    pub(crate) fn probe_cascade_scores<'a>(&self, vocab: &NnVocab, board: &mut Engine, legal: &[i32],
+                                           force_full: bool, ws: &'a mut PolicyWorkspace) -> Option<&'a [f32]> {
+        ws.scores.clear();
+        ws.clear_route();
+        let c = self.cascade.as_deref()?;
+        if self.vocab_hash != vocab.vocab_hash
+            || (self.n_cards, self.n_drinks, self.n_enchs) != (vocab.n_cards, vocab.n_drinks, vocab.n_enchs)
+            || legal.is_empty() || !valid_switch_menu(board, legal)
+        { return None; }
+        let global = self.prepare_public(vocab, board, legal, ws);
+        ws.scores.reserve(legal.len());
+        Some(self.calibrated_cascade_scores(c, vocab, board, legal, &global, Some(force_full), ws))
+    }
+
+    fn calibrated_cascade_scores<'a>(&self, c: &cascade::Cascade, vocab: &NnVocab, board: &Engine,
+                                     legal: &[i32], global: &[f32; GLOBAL_DIM], force_full: Option<bool>,
+                                     ws: &'a mut PolicyWorkspace) -> &'a [f32] {
+        ws.project_state(&c.trunk, &c.pol_state);
+        let n_proj = legal.len() * self.head_hid;
+        if ws.legal_proj.len() < n_proj { ws.legal_proj.resize(n_proj, 0.0); }
+        self.score_legal::<true>(vocab, board, legal, global, cascade::VAL_WEIGHT, cascade::POL_WEIGHT, ws,
+            |ws, _, raw| ws.scores.push(raw));
+        if force_full.unwrap_or_else(|| !c.accepts(&ws.scores)) {
+            ws.used_teacher = true;
+            ws.project_state(&self.trunk, &self.pol_state);
+            for (s, a) in ws.scores.iter_mut().zip(ws.legal_proj.chunks_exact(self.head_hid)) {
+                let [logit, adv] = self.projected_outputs(&ws.state_proj, a, &mut ws.action_proj);
+                *s = cascade::POL_WEIGHT * logit + cascade::VAL_WEIGHT * adv;
+            }
+        }
+        &ws.scores
+    }
+
+    /// Offline root-local perturbations, expressed in raw teacher bid units.
+    pub(crate) fn probe_readout_step(&self, vocab: &NnVocab) -> Option<f32> {
+        if !self.supports_actor() || self.actor_switch.is_some() || self.vocab_hash != vocab.vocab_hash
+            || (self.n_cards, self.n_drinks, self.n_enchs) != (vocab.n_cards, vocab.n_drinks, vocab.n_enchs)
+        { return None; }
+        let (policy, advantage) = self.pol_out.weight.split_at(actor::DIM);
+        let norm2: f64 = policy.iter().zip(advantage).map(|(&p, &a)| (0.1 * f64::from(p) + f64::from(a)).powi(2)).sum();
+        let step = (0.5 * norm2.sqrt() / (actor::DIM as f64).sqrt()) as f32;
+        step.is_finite().then_some(step)
+    }
+
+    /// Action code and original stable rank bucket (0, 1, or 2 for third or lower).
+    /// The caller validates the teacher once with `probe_readout_step`.
+    pub(crate) fn probe_readout_pick(&self, vocab: &NnVocab, board: &mut Engine, legal: &[i32],
+            ws: &mut PolicyWorkspace, delta: Option<&[f32; actor::DIM]>) -> Option<(i32, usize)> {
+        if !valid_switch_menu(board, legal) { return None; }
+        let &first = legal.first()?;
+        if legal.len() == 1 { return Some((first, 0)); }
+        let global = self.prepare_public(vocab, board, legal, ws);
+        ws.project_state(&self.trunk, &self.pol_state);
+        let mut original = [(f32::NEG_INFINITY, 0); 2];
+        let mut best = (f32::NEG_INFINITY, 0);
+        for (i, &action) in legal.iter().enumerate() {
+            self.legal_hidden::<false>(vocab, board, action, i, &global, ws);
+            let [policy, advantage] = self.head_outputs(&ws.action_proj);
+            let raw = 0.1 * policy + advantage;
+            let bid = delta.map_or(raw, |d| raw + actor::dot(0., d, &ws.action_proj));
+            if !bid.is_finite() || !raw.is_finite() { return None; }
+            if raw > original[0].0 {
+                original[1] = original[0];
+                original[0] = (raw, i);
+            } else if raw > original[1].0 { original[1] = (raw, i); }
+            if bid > best.0 { best = (bid, i); }
+        }
+        Some((legal[best.1], original.iter().position(|&(_, i)| i == best.1).unwrap_or(2)))
     }
 
     /// Collect the teacher's final SiLU features for offline actor fitting. Call

@@ -376,6 +376,7 @@ impl Engine {
         rules: impl Iterator<Item = TriggerClause<&'a str>>,
         gate: Gate<'_>,
     ) -> R<Option<bool>> {
+        native_span!(Trigger);
         let master = Arc::clone(&self.master);
         let mut met = true;
         for TriggerClause {
@@ -387,11 +388,11 @@ impl Engine {
         {
             let need = f64::from(need);
             let have = if kind == "CardSearchCountUp" {
-                let search = master.search(search_id);
-                if search.is_null() {
+                let search = master.search_view(search_id);
+                if search.row.is_null() {
                     0.0
                 } else {
-                    self.candidates_for(search)?.len() as f64
+                    self.candidates_in(search)?.len() as f64
                 }
             } else if let Some(have) = self.field_status_with_gate(kind, gate) {
                 have
@@ -625,17 +626,15 @@ impl Engine {
         let e = &self.enchantments[i];
         let lesson = tail(e.rule().lesson.as_ref());
         let want = lesson.strip_prefix("Lesson").unwrap_or(lesson);
-        let target = self
-            .config
-            .turn_targets
-            .get((self.turn - 1) as usize)
-            .and_then(Option::as_deref)
-            .unwrap_or("");
-        if !want.is_empty()
-            && !want.eq_ignore_ascii_case("unknown")
-            && !want.eq_ignore_ascii_case(target)
-        {
-            return Ok(false);
+        if !want.is_empty() && !want.eq_ignore_ascii_case("unknown") {
+            // Native scoring can cycle past the schedule; a lesson trigger cannot,
+            // unless the exam explicitly keeps its closing subject for extra turns.
+            if self.turn <= 0
+                || (!self.config.extend_last_target && self.turn as usize > self.config.turn_targets.len())
+                || !self.current_target_parameter().is_some_and(|t| want.eq_ignore_ascii_case(t))
+            {
+                return Ok(false);
+            }
         }
         let master = Arc::clone(&self.master);
         if let Some(rule) = e
@@ -668,8 +667,8 @@ impl Engine {
             "NoBlock" => self.block == 0,
             "BlockUp" => self.block >= need,
             "CardSearchCountUp" => {
-                let sr = master.search(e.rule().field_status_search_id.as_ref());
-                !sr.is_null() && self.candidates_for(sr)?.len() as i32 >= need
+                let search = master.search_view(e.rule().field_status_search_id.as_ref());
+                !search.row.is_null() && self.candidates_in(search)?.len() as i32 >= need
             }
             "RemainingTurn" => {
                 self.field_status_value(kind, None).unwrap_or_default() <= f64::from(need)
@@ -777,6 +776,7 @@ impl Engine {
         self.fire_phase(phases, extra.into())
     }
     pub(crate) fn fire_phase(&mut self, phases: &[&str], event: PhaseEvent<'_>) -> R {
+        native_span!(Dispatch);
         // Capture the candidate list, then admit the whole batch before any payout.
         let mut candidates = self.enchantments.candidates(phases);
         if candidates.is_empty() {
@@ -943,6 +943,7 @@ impl Engine {
         self.tick_phase(phase_id, opts.into())
     }
     pub(crate) fn tick_phase(&mut self, phase_id: &str, event: PhaseEvent<'_>) -> R {
+        native_span!(Dispatch);
         let ph = phase_name(phase_id);
         if ph == "ExamAggressiveUpInterval"
             && (self.x.in_gimmick
@@ -1104,6 +1105,9 @@ impl Engine {
                 self.x.unsupported_grows.push(gid.into());
                 continue;
             }
+            if self.config.hosted_audition {
+                self.card_mut(card).record_grow_grant(&grow["id"]);
+            }
             let m = data!({"growType":grow["effectType"],"value":n(&grow["value"]),"effectId":""});
             if pending {
                 self.x.pending_grows.push((card, m));
@@ -1115,6 +1119,7 @@ impl Engine {
     }
 
     pub fn activate_enchant(&mut self, i: usize) -> R {
+        native_span!(Activate);
         let Some(e) = self.enchantments.get_mut(i).filter(|e| !e.is_null()) else {
             return Ok(());
         };
@@ -1182,6 +1187,7 @@ impl Engine {
         card: Option<C>,
         effect_states: Option<&mut Vec<Cell>>,
     ) -> R {
+        native_span!(Effect);
         let eff = eff.into();
         let id = eff.id();
         let ty = eff.ty();

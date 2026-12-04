@@ -163,6 +163,7 @@ impl Engine {
     // Most copies have no customization. Internal consumers need only operands,
     // not an allocated object describing an empty captured/uncaptured selection.
     pub(crate) fn custom_operands(&self, c: C) -> R<Operands> {
+        native_span!(Custom);
         let card = self.card(c);
         match card.captured_ids() {
             Some(ids) if ids.is_empty() => Ok(Operands::Empty),
@@ -257,11 +258,11 @@ impl Engine {
     pub fn arm_card_growth(&mut self, cards: &[C]) -> R {
         for &c in cards {
             let card = self.card(c);
-            let up = card.upgrade_count();
-            let check = (up << 8) | card.captured_ids().map_or(0x7f, |a| a.len() as i32);
+            let check = card.expected_growth_key();
             if card.growth_key() == Some(check as i64) {
                 continue;
             }
+            let up = card.upgrade_count();
             self.card_mut(c).set_growth_key(check);
             let custom = self.custom_operands(c)?;
             let card = &self.cards[c];
@@ -668,7 +669,7 @@ impl Engine {
     ) -> R {
         let master = self.master.clone();
         let pool = if effect_row.is_null() {
-            self.candidates_for(master.search(search))?
+            self.candidates_in(master.search_view(search))?
         } else {
             self.pick_cards(search, 0, effect_row)?
         };
@@ -681,7 +682,14 @@ impl Engine {
             }
             let ty = grow_type(g);
             let operand = data!({"growEffectId":id,"growType":g["growType"],"value":n(&g["value"]),"effectId":""});
+            // Lesson/count and cost grants label even cards with no applicable operand.
+            // Block grants rewrite an existing shield effect: without that target the
+            // server shows neither a label nor a payout.
+            let needs_block_target = matches!(ty, "BlockAdd" | "BlockReduce");
             for &c in &pool {
+                if self.config.hosted_audition && !needs_block_target {
+                    self.card_mut(c).record_grow_grant(gid);
+                }
                 let card = self.card(c);
                 let cid = card.id();
                 let up = card.upgrade_count();
@@ -733,6 +741,9 @@ impl Engine {
                     if !extra && !own {
                         continue;
                     }
+                }
+                if self.config.hosted_audition && needs_block_target {
+                    self.card_mut(c).record_grow_grant(gid);
                 }
                 if self.x.playing == Some(c) {
                     self.x.pending_grows.push((c, operand.clone()));
@@ -809,11 +820,20 @@ impl Engine {
                     }
             })
     }
+    /// Observe a cost without spending the random draws a real coupon lookup may require.
     pub fn card_stats(&mut self, c: C) -> R<CardCosts> {
         let custom = self.custom_operands(c)?;
-        self.card_stats_with(c, &custom)
+        let rng = self.rng;
+        let result = self.card_stats_with(c, &custom);
+        self.rng = rng;
+        result.map(|(debit, _)| debit)
     }
-    pub(crate) fn card_stats_with(&mut self, c: C, custom: &Cell) -> R<CardCosts> {
+    /// Debit and minimum HP needed to *choose* this card on the current board.
+    /// Hosted checks the listed price against HP/block before a payment coupon or stance surcharge.
+    /// Resolve matching coupons even for a menu probe: a random-order search can advance the
+    /// stream observed by the subsequent play condition. `can_play_card` restores it afterwards.
+    pub(crate) fn card_stats_with(&mut self, c: C, custom: &Cell) -> R<(CardCosts, i32)> {
+        native_span!(Cost);
         let card = self.card(c);
         let BaseCosts {
             mut cost,
@@ -848,33 +868,36 @@ impl Engine {
             }
             cost = cost.max(0);
         }
-        cost = self.stamina_cost_factor(cost as f32).ceil() as i32;
+        let listed = self.stamina_cost_factor(cost as f32).ceil() as i32;
         let surcharge = (self.stance.ty == 1 && self.stance.step >= 2) as i32;
         let mut fixed = None;
+        let hosted = self.config.hosted_audition;
         if is_stamina && self.has("cardCostFix") {
-            for i in 0..self.statuses.len() {
-                let st = &self.statuses[i];
+            for (i, st) in self.statuses.clone().iter().enumerate() {
                 if !st.is_kind("cardCostFix") || (st.uses_truthy() && st.used() >= st.uses()) {
                     continue;
                 }
-                let id = st.search_id().to_owned();
-                if self.matches_search(c, &id)? {
+                if self.matches_search(c, st.search_id())? {
                     fixed = Some(i);
-                    cost = self.statuses[i].value().max(0);
                     break;
                 }
             }
         }
-        cost = (cost + self.status_value("staminaConsumptionAddFix")
-            - self.status_value("staminaConsumptionDownFix"))
-        .max(0);
+        let add = self.status_value("staminaConsumptionAddFix");
+        let down = self.status_value("staminaConsumptionDownFix");
         let threshold = self.status_value("staminaReduceChange");
-        if threshold > 0 && cost <= threshold {
-            cost = self.config.settings.stamina_reduce_change;
-        }
+        let adjusted = |value: i32| {
+            let amount = (value + add - down).max(0);
+            if threshold > 0 && amount <= threshold { self.config.settings.stamina_reduce_change } else { amount }
+        };
+        let listed = adjusted(listed);
+        let cost = fixed.map_or(listed, |i| adjusted(self.statuses[i].value().max(0)));
+        let menu = if hosted { listed } else { cost };
+        let hp_to_play = if penetrate { menu } else { (menu - self.block).max(0) }
+            + if hosted { 0 } else { surcharge };
         let bf = self.buff_cost_factor();
         let scale = |v: i32| (v.max(0) as f32 * bf).ceil() as i32;
-        Ok(CardCosts {
+        Ok((CardCosts {
             stamina: cost + surcharge,
             blockable: if penetrate { 0 } else { cost },
             force: if penetrate { cost } else { surcharge },
@@ -885,7 +908,7 @@ impl Engine {
             good: scale(good),
             excellent: scale(excellent),
             fixed_by: fixed,
-        })
+        }, hp_to_play))
     }
 }
 fn pays_stamina(ty: &str) -> bool {
@@ -895,6 +918,54 @@ fn pays_stamina(ty: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_labels_keep_inert_grants_interleaved_without_paying_them() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        tables["ProduceCard"] = data!([{"id":"setup","upgradeCount":0}]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {"id":"lesson","effectType":"LessonAdd","value":9},
+            {"id":"shield","effectType":"BlockAdd","value":6},
+            {"id":"agg","effectType":"AggressiveAdd","value":4}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        for hosted in [false, true] {
+            let mut e = Engine::empty(master.clone(), &mut data!({"hostedAudition":hosted}));
+            let c = e.add_card(data!({"id":"setup","dynamicGrowEffectIds":["old"]}));
+            e.pools.deck.push(c);
+            let parent = e.clone();
+            e.add_grow_effects("", &data!(["lesson","agg","shield","lesson"]), &Cell::Null, false).unwrap();
+            let card = e.card(c);
+            assert_eq!(card.visible_grow_ids().collect::<Vec<_>>(), if hosted {
+                vec!["old","lesson","agg","lesson"]
+            } else { vec!["old","agg"] });
+            assert_eq!(card.added_grows().iter().map(|m| s(&m["growEffectId"])).collect::<Vec<_>>(), ["agg"]);
+            assert!(parent.card(c).visible_grow_ids().eq(["old"]));
+        }
+    }
+    #[test]
+    fn imported_and_late_price_grants_apply_after_the_intrinsic_clamp_only_on_their_copy() {
+        let mut t = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { t[name] = data!([]); }
+        t["ProduceCard"] = data!([{"id":"fee","upgradeCount":0,"stamina":4}]);
+        let m = Master::from_pack(data!({"version":2,"rules":{},"tables":t})).unwrap();
+        let mut parent = Engine::empty(Arc::new(m), &mut data!({}));
+        let mut added = vec![data!({"growType":"LessonAdd","value":9});31];
+        added[0] = data!({"growType":"ProduceCardGrowEffectType_CostAdd","value":2});
+        added[29] = data!({"growType":"CostReviewAdd","value":7});
+        let mut card = data!({"id":"fee"});
+        card["addedGrows"] = Cell::array(added);
+        let c = parent.add_card(card);
+        let mut child = parent.clone();
+        child.card_mut(c).push_added_grow(data!({"growType":"CostReduce","value":1}));
+        child.card_mut(c).push_added_grow(data!({"growType":"CostAdd","value":5}));
+        let custom = data!({"modifiers":[{"growType":"CostReduce","value":99}]});
+        let (a, ha) = parent.card_stats_with(c,&custom).unwrap();
+        let (b, hb) = child.card_stats_with(c,&custom).unwrap();
+        assert_eq!((a.stamina,a.review,ha),(2,7,2));
+        assert_eq!((b.stamina,b.review,hb),(6,7,6));
+    }
     #[test]
     fn duration_grows_clamp_each_step_and_rewrite_nonnumeric_turns() {
         let ty = "ProduceExamEffectType_ExamParameterBuff";
