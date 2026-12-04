@@ -110,9 +110,11 @@ fn convert(s: &mut Setup, donor: Option<&PolicyMap>, depth: u8, root: &Engine, l
     if Instant::now() >= deadline { return; }
     // Short nested batches; release the lane to the population before another level of
     // NRPA monopolizes its slice. Each iteration checks the same absolute deadline.
-    let end = deadline.min(Instant::now() + Duration::from_millis(if depth == 1 { 7 } else { 22 }));
+    let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+    let slice_ms = if depth == 1 { 10 } else if rem_ms >= 2200 { 64 } else { 36 };
+    let end = deadline.min(Instant::now() + Duration::from_millis(slice_ms));
     let line = nrpa_alpha::<false>(depth, donor.unwrap_or_else(|| s.converter()), &s.board, rng,
-                                   end, 4, 0.95, None, stats);
+                                   end, if depth == 1 { 4 } else { 6 }, 0.95, None, stats);
     if line.rank > s.rank && s.prefix.len() + line.commands.len() <= 120 {
         offer(root, legal, &s.prefix, &line.commands, line.rank, elite, deadline);
         s.rank = line.rank;

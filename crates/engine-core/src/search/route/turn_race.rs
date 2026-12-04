@@ -4,7 +4,7 @@
 use super::*;
 use std::sync::Mutex;
 
-const ROOTS: usize = 4;
+const ROOTS: usize = 6;
 const WIDTH: usize = 8;
 
 pub(super) fn lane(ti: usize, workers: usize) -> bool {

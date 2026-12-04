@@ -279,8 +279,7 @@ fn repair_with_stranding<const PROBE: bool>(g: &Guide, pivot: usize, window: usi
                          mut replace: impl FnMut(&mut Engine, i32, &mut Vec<i32>) -> Option<i32>,
                          mut stranded: impl FnMut(&Engine, &[i32], i32) -> i32) -> Option<LineRank> {
     let len = g.commands.len();
-    let mut b = g.before[pivot].clone();
-    b.select_live = true;
+    let mut b = PlayoutBoard::acquire(&g.before[pivot]);
     let mut cursor = pivot;
     suffix.clear();
     while !b.is_finished() && pivot + suffix.len() < 120 {
@@ -420,23 +419,65 @@ impl Discrepancies {
         Some((pivot, best_rank))
     }
 
-    // Change the whole continuation from a verified checkpoint. A short, deeper
-    // restart can find another resource calendar even when no single swap pays.
+    // Change the whole continuation from a verified checkpoint. Scale each restart slice
+    // proportionally to the overall budget: short slices (1-3.5s) run 48-115ms restarts
+    // (15-25 restarts), while long First Locks (5-7s) run 80-220ms deep suffix L2/L3 restarts!
     fn restart(&mut self, g: &Guide, legal: &[i32], rng: &mut u32, suffix: &mut Vec<RecordedCommand>,
-               deadline: Instant, level: u8, rollouts: &mut u64) -> Option<(usize, LineRank)> {
-        let pivot = index(rng, g.commands.len().div_ceil(2));
-        let root = &g.before[pivot];
+               deadline: Instant, budget_ms: u64, level: u8, drink_hold_bias: f32, rollouts: &mut u64) -> Option<(usize, LineRank)> {
+        let len = g.commands.len();
+        if len < 4 { return None; }
+        let mut pivot = match index(rng, 4) {
+            0 => index(rng, (len / 3).max(1)),
+            1 => (len / 3) + index(rng, (len / 3).max(1)),
+            2 => (len / 2) + index(rng, (len - len / 2).max(1)),
+            _ => index(rng, len.saturating_sub(2).max(1)),
+        }.min(len - 1);
+        if index(rng, 3) != 0 {
+            let turn = g.before[pivot].turn;
+            while pivot > 0 && g.before[pivot - 1].turn == turn { pivot -= 1; }
+        }
+        let root = g.before[pivot].detach_for_thread();
+        let root = &root;
         legal_actions_into(&mut root.clone(), &mut self.siblings);
         if pivot == 0 { self.siblings.retain(|a| legal.contains(a)); }
         if self.siblings.len() < 2 { return None; }
+        let mode = index(rng, 3); // 0: warm exact-turn, 1: cold exact-turn, 2: warm phase-GNRPA
         self.policy.clear();
-        for (b, c) in g.before[pivot..].iter().zip(&g.commands[pivot..]) {
-            self.policy.insert(move_key(b, c.action, move_context::<true>(b)), 1.4);
+        if mode == 0 {
+            for (b, c) in g.before[pivot..].iter().zip(&g.commands[pivot..]) {
+                self.policy.insert(move_key(b, c.action, move_context_mode::<1>(b)), 1.2);
+            }
+        } else if mode == 2 {
+            for (b, c) in g.before[pivot..].iter().zip(&g.commands[pivot..]) {
+                self.policy.insert(move_key(b, c.action, move_context::<true>(b)), 1.4);
+            }
         }
         if index(rng, 2) == 0 { self.siblings.retain(|&a| a != g.commands[pivot].action); }
-        let end = deadline.min(Instant::now() + Duration::from_millis(24));
-        let (line, st) = search_world_gnrpa_cfg::<true>(root, sample_u32(rng), end,
-            if level >= 2 { 3 } else { 1 }, 6, 0.8, Some(&self.siblings), Some(&self.policy));
+        let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if rem_ms < 16 { return None; }
+        let slice_ms = if budget_ms >= 5500 {
+            (rem_ms / 7).clamp(100, 260).min(rem_ms)
+        } else if budget_ms >= 2200 {
+            (rem_ms / 10).clamp(70, 165).min(rem_ms)
+        } else {
+            (rem_ms / 14).clamp(48, 115).min(rem_ms)
+        };
+        let end = deadline.min(Instant::now() + Duration::from_millis(slice_ms));
+        let (line, st) = if mode <= 1 {
+            let dummy = std::sync::atomic::AtomicI32::new(i32::MAX);
+            let short_suffix = len - pivot <= 26 && slice_ms >= 100;
+            let dh = if mode == 1 { drink_hold_bias } else { 0.0 };
+            let cfg = if short_suffix {
+                NrpaLaneCfg { level: 3, n_iter: if slice_ms >= 180 { 7 } else { 6 }, stab: 2, alpha: 0.95, ctx_mode: 1, bias_scale: if mode == 1 { 0.0 } else { 0.35 }, drink_hold_bias: dh }
+            } else {
+                NrpaLaneCfg { level: 2, n_iter: if slice_ms >= 110 { 15 } else if slice_ms >= 80 { 13 } else { 10 }, stab: 2, alpha: 0.90, ctx_mode: 1, bias_scale: if mode == 1 { 0.0 } else { 0.35 }, drink_hold_bias: dh }
+            };
+            let warm = (mode == 0).then_some(&self.policy);
+            search_nrpa_portfolio_lane(root, &self.siblings, end, sample_u32(rng), cfg, warm, &dummy, |_| {})
+        } else {
+            search_world_gnrpa_cfg::<true>(root, sample_u32(rng), end,
+                if level >= 2 { 3 } else { 1 }, 6, 0.85, Some(&self.siblings), Some(&self.policy))
+        };
         *rollouts += st.rollouts;
         if line.commands.is_empty() || pivot + line.commands.len() > 120 { return None; }
         *suffix = line.commands;
@@ -654,12 +695,28 @@ fn timed_discovery(root: &Engine, legal: &[i32], blank: drink_timing::Timing, rn
         let setup = shared.as_ref().filter(|_| pivot != 0).map_or(root, |g| &g.before[pivot]);
         if generation % 4 == 3 { policy.clear(); } else { policy.clone_from(&prior); }
         let mut best = BestLine::empty(-1);
-        for _ in 0..if joint { 6 } else { 16 } {
-            if Instant::now() >= deadline { break; }
-            let line = playout_with_bias::<false>(setup, &policy, rng, (pivot == 0).then_some(legal), 1.0, &mut stats,
-                |b, a| dates.bias(b, a));
-            if line.rank > best.rank && pivot + line.commands.len() <= 120 { best = line; }
-            adapt(&mut policy, &best.seq, 0.9);
+        // Real Level-2 stabilized NRPA under the proposed drink calendar (~50-98 playouts per calendar)
+        // so deferred-drink plans can actually compete with deep L3/L4 early-drink basins!
+        let (outer, inner_n) = if joint { (5usize, 5usize) } else { (7usize, 7usize) };
+        let mut inner_pol = PolicyMap::default();
+        for o in 0..outer {
+            if o > 0 && Instant::now() >= deadline { break; }
+            inner_pol.clone_from(&policy);
+            let mut l1_best = BestLine::empty(-1);
+            for ii in 0..inner_n {
+                if ii > 0 && Instant::now() >= deadline { break; }
+                let mut leaf_best = BestLine::empty(-1);
+                for k in 0..2 {
+                    if k > 0 && Instant::now() >= deadline { break; }
+                    let line = playout_with_bias::<false>(setup, &inner_pol, rng, (pivot == 0).then_some(legal), 1.0, &mut stats,
+                        |b, a| dates.bias(b, a));
+                    if line.rank > leaf_best.rank && pivot + line.commands.len() <= 120 { leaf_best = line; }
+                }
+                if leaf_best.rank > l1_best.rank { l1_best = leaf_best; }
+                if !l1_best.seq.is_empty() { adapt(&mut inner_pol, &l1_best.seq, 0.9); }
+            }
+            if l1_best.rank > best.rank { best = l1_best; }
+            if !best.seq.is_empty() { adapt(&mut policy, &best.seq, 0.95); }
         }
         if joint { dates.refine(setup, &mut best, &mut policy, rng, &mut stats, 120 - pivot, deadline); }
         if best.rank > seen && Instant::now() < deadline {
@@ -684,8 +741,13 @@ pub fn improve_route_with_auto_hold(
     base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
     level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
 ) -> Option<RouteResult> {
-    improve_lanes::<1>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold,
-        ColdLanes::Base, |_, _, _, _, _, _| {}, |_, _, _| {}, #[cfg(feature = "route-ledger")] None)
+    if threads >= 16 && budget_ms >= 200 {
+        improve_lanes::<2>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold,
+            ColdLanes::Base, |_, _, _, _, _, _| {}, |_, _, _| {}, #[cfg(feature = "route-ledger")] None)
+    } else {
+        improve_lanes::<1>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold,
+            ColdLanes::Base, |_, _, _, _, _, _| {}, |_, _, _| {}, #[cfg(feature = "route-ledger")] None)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -734,6 +796,41 @@ fn retire_elites<const GROUPS: usize>(
     Some(RouteResult { commands: best.commands, score: best.rank.score, rollouts: rollouts.iter().sum(), exhaustive: false })
 }
 
+fn v5_discovery_cfg(ti: usize, budget_ms: u64, rem: i32, drink_hold_bias: f32) -> NrpaLaneCfg {
+    let long_slice = budget_ms >= 1500 || rem <= 6;
+    match ti % 24 {
+        // Exact-turn stabilized L3 (properly sized to finish inside discovery slice!)
+        0 => if long_slice {
+            NrpaLaneCfg { level: 3, n_iter: 7, stab: 3, alpha: 0.95, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias }
+        } else {
+            NrpaLaneCfg { level: 3, n_iter: 6, stab: 2, alpha: 0.95, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias }
+        },
+        8 => if long_slice {
+            NrpaLaneCfg { level: 3, n_iter: 7, stab: 3, alpha: 0.90, ctx_mode: 1, bias_scale: 0.35, drink_hold_bias }
+        } else {
+            NrpaLaneCfg { level: 3, n_iter: 6, stab: 2, alpha: 0.90, ctx_mode: 1, bias_scale: 0.35, drink_hold_bias }
+        },
+        // Full-budget dedicated deep stabilized L3/L4 explorers on high-core CPUs
+        16 => if budget_ms >= 2000 {
+            NrpaLaneCfg { level: 4, n_iter: 5, stab: 3, alpha: 1.00, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias }
+        } else {
+            NrpaLaneCfg { level: 3, n_iter: 8, stab: 3, alpha: 1.00, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias }
+        },
+        21 => if budget_ms >= 2000 {
+            NrpaLaneCfg { level: 3, n_iter: 8, stab: 5, alpha: 0.95, ctx_mode: 1, bias_scale: 0.0, drink_hold_bias }
+        } else {
+            NrpaLaneCfg { level: 3, n_iter: 8, stab: 3, alpha: 0.95, ctx_mode: 1, bias_scale: 0.0, drink_hold_bias }
+        },
+        // Fast-converging exact-turn stabilized L2/L3 for discovery -> Discrepancy polish lanes
+        2 => NrpaLaneCfg { level: 2, n_iter: 16, stab: 3, alpha: 0.95, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias },
+        10 => NrpaLaneCfg { level: 3, n_iter: 6, stab: 2, alpha: 0.90, ctx_mode: 1, bias_scale: 0.35, drink_hold_bias },
+        18 => NrpaLaneCfg { level: 2, n_iter: 16, stab: 3, alpha: 1.00, ctx_mode: 2, bias_scale: 0.0, drink_hold_bias },
+        3 => NrpaLaneCfg { level: 2, n_iter: 18, stab: 2, alpha: 0.85, ctx_mode: 0, bias_scale: 0.35, drink_hold_bias },
+        11 => NrpaLaneCfg { level: 2, n_iter: 16, stab: 3, alpha: 1.05, ctx_mode: 1, bias_scale: 1.0, drink_hold_bias },
+        _ => NrpaLaneCfg { level: 2, n_iter: 16, stab: 2, alpha: 0.95, ctx_mode: 0, bias_scale: 0.5, drink_hold_bias },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn improve_lanes<const GROUPS: usize>(
     base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
@@ -748,10 +845,16 @@ fn improve_lanes<const GROUPS: usize>(
     let deadline = start + budget;
     let mut initial = Guide::replay(base, legal, incumbent.to_vec());
     let rem = base.limit_turn - base.turn;
+    let use_v5 = matches!(cold, ColdLanes::Base) && threads >= 4 && budget_ms >= 120;
     let short_hand = base.pools.hand.len() <= 4 && base.drinks.iter().all(|d| d.uses == 0);
-    if rem <= 2 || rem == 3 && short_hand {
-        let slice = if rem <= 1 { budget / 2 } else if rem == 2 { (budget / 5).min(Duration::from_millis(75)) }
-            else { (budget / 12).min(Duration::from_millis(24)) };
+    if rem <= 2 || (rem == 3 && (use_v5 || short_hand)) {
+        let slice = if use_v5 {
+            if rem <= 1 { (budget * 3 / 4).min(Duration::from_millis(1600)) }
+            else if rem == 2 { (budget * 2 / 3).min(Duration::from_millis(1600)) }
+            else { (budget / 2).min(Duration::from_millis(1100)) }
+        } else if rem <= 1 { budget / 2 }
+        else if rem == 2 { (budget / 5).min(Duration::from_millis(75)) }
+        else { (budget / 12).min(Duration::from_millis(24)) };
         let (tail, _, exhausted) = endgame::solve(base, deadline.min(start + slice), Some(legal), threads);
         if initial.as_ref().is_none_or(|g| tail.rank >= g.rank) {
             if let Some(g) = Guide::replay(base, legal, tail.commands) {
@@ -763,53 +866,239 @@ fn improve_lanes<const GROUPS: usize>(
             }
         }
     }
-    // Independent discovery lanes keep exploring. Other lanes can adopt a verified incumbent
-    // between trials. No board is mutated or replayed under the mutex.
+    // Independent discovery lanes keep exploring. With GROUPS == 2 on 16-24 threads,
+    // Island 0 polishes the incumbent while Island 1 runs a 100% independent cold escape
+    // search (or two independent cold islands at First Lock), eliminating early-basin collapse!
     let initial = initial.map(Arc::new);
-    let prior = initial.as_deref().map(Guide::prior);
     let workers = threads.clamp(1, 32);
     debug_assert!(GROUPS > 0 && GROUPS <= workers);
     let group = |lane: usize| if GROUPS == 1 { 0 } else { lane * GROUPS / workers };
-    let elites: [_; GROUPS] = std::array::from_fn(|_| std::sync::Mutex::new(initial.clone()));
+    let multi_island = use_v5 && GROUPS >= 2;
+    let island_seeds: [Option<Arc<Guide>>; GROUPS] = std::array::from_fn(|g| {
+        if multi_island && g >= 1 { None } else { initial.clone() }
+    });
+    let island_priors: [Option<PolicyMap>; GROUPS] = std::array::from_fn(|g| {
+        island_seeds[g].as_deref().map(Guide::prior)
+    });
+    let elites: [_; GROUPS] = std::array::from_fn(|g| {
+        std::sync::Mutex::new(island_seeds[g].clone())
+    });
+    let global_best_scores: [_; GROUPS] = std::array::from_fn(|g| {
+        let init_sc = island_seeds[g].as_ref().map_or(i32::MIN, |x| x.rank.score);
+        std::sync::atomic::AtomicI32::new(init_sc)
+    });
+    let island0_first_action = std::sync::atomic::AtomicI32::new(
+        island_seeds[0].as_ref().and_then(|g| g.commands.first()).map_or(i32::MIN, |c| c.action)
+    );
     let run = |ti: usize| {
         #[cfg(feature = "route-ledger")]
         let _recording = journal.map(|j| j.enter(start, ti));
-        let elite = &elites[group(ti)];
-        let publish = |g: &Arc<Guide>, source| install(elite, g.rank, source, || Arc::clone(g));
+        let grp = group(ti);
+        let elite = &elites[grp];
+        let best_score_ref = &global_best_scores[grp];
+        let publish = |g: &Arc<Guide>, source| {
+            let ok = install(elite, g.rank, source, || Arc::clone(g));
+            if ok {
+                best_score_ref.fetch_max(g.rank.score, std::sync::atomic::Ordering::Relaxed);
+                if grp == 0 {
+                    if let Some(first) = g.commands.first() {
+                        island0_first_action.store(first.action, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            ok
+        };
         let _adh = AutoDeckHoldGuard::set(online_auto_deck_hold);
+        let thread_base_owned = if workers >= 4 && budget_ms >= 80 { Some(base.detach_for_thread()) } else { None };
+        let base = thread_base_owned.as_ref().unwrap_or(base);
         let mut rng = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
         let mut rollouts = 0;
-        let mut local = initial.clone();
+        let mut local = island_seeds[grp].clone();
+        let island_has_init = local.is_some();
+        let island_cold = multi_island && grp >= 1 && !island_has_init;
+        let island_prior = island_priors[grp].as_ref();
+        let group_size = workers / GROUPS;
+        let local_ti = if multi_island { ti - grp * group_size } else { ti };
         PICKS.with_borrow_mut(|p| {
             p.rng = sample_u32(&mut rng);
             p.actual.clear();
             p.hint.clear();
         });
-        if rem >= 3 && legal.len() >= 3 && budget_ms >= 24 && turn_race::lane(ti, workers) {
-            if let Some(n) = turn_race::search(base, legal, prior.as_ref(), elite, &mut rng, deadline) {
+        let has_drinks = base.drinks.iter().any(|d| d.uses > 0);
+        // Orthogonal Dual-Island Drink Timing:
+        // - Island 0 (`grp == 0`, 12 threads) stays 100% unbiased (finds early-drink lines when optimal).
+        // - Island 1 (`grp == 1`, 12 threads) searches deferred-drink basins (`drink_hold_bias = -3.5 / -2.5`)
+        //   when `rem >= 5 && has_drinks`, preventing both islands from collapsing into Turn-2 drink-burn traps!
+        let island_deep_hold = if multi_island && grp >= 1 && rem >= 5 && has_drinks { -3.5 } else { 0.0 };
+        let island_disc_hold = if multi_island && grp >= 1 && rem >= 5 && has_drinks { -2.5 } else { 0.0 };
+        // Full-budget deep L3 (`local_ti == 0`) AND full-budget deep L4 (`local_ti == 8` on >=5s First Locks)
+        // on BOTH islands!
+        if multi_island && (local_ti == 0 || (local_ti == 8 && budget_ms >= 5000)) {
+            let cfg = if local_ti == 8 {
+                match grp {
+                    0 => NrpaLaneCfg { level: 4, n_iter: 5, stab: 3, alpha: 1.00, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias: 0.0 },
+                    _ => NrpaLaneCfg { level: 4, n_iter: 5, stab: 3, alpha: 0.95, ctx_mode: 1, bias_scale: 0.0, drink_hold_bias: island_deep_hold },
+                }
+            } else {
+                match grp {
+                    0 => if budget_ms >= 6500 {
+                        NrpaLaneCfg { level: 3, n_iter: 8, stab: 3, alpha: 1.00, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias: 0.0 }
+                    } else if budget_ms >= 2000 {
+                        NrpaLaneCfg { level: 3, n_iter: 7, stab: 3, alpha: 1.00, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias: 0.0 }
+                    } else {
+                        NrpaLaneCfg { level: 3, n_iter: 7, stab: 2, alpha: 1.00, ctx_mode: 0, bias_scale: 0.0, drink_hold_bias: 0.0 }
+                    },
+                    1 => if budget_ms >= 6500 {
+                        NrpaLaneCfg { level: 3, n_iter: 8, stab: 3, alpha: 0.95, ctx_mode: 1, bias_scale: 0.0, drink_hold_bias: island_deep_hold }
+                    } else if budget_ms >= 2000 {
+                        NrpaLaneCfg { level: 3, n_iter: 7, stab: 3, alpha: 0.95, ctx_mode: 1, bias_scale: 0.0, drink_hold_bias: island_deep_hold }
+                    } else {
+                        NrpaLaneCfg { level: 3, n_iter: 6, stab: 3, alpha: 0.95, ctx_mode: 1, bias_scale: 0.0, drink_hold_bias: island_deep_hold }
+                    },
+                    _ => NrpaLaneCfg { level: 3, n_iter: 6, stab: 2, alpha: 0.90, ctx_mode: 0, bias_scale: 0.35, drink_hold_bias: island_deep_hold },
+                }
+            };
+            let tape = sample_u32(&mut rng);
+            let (fresh, stats) = search_nrpa_portfolio_lane(
+                base, legal, deadline, tape, cfg, None, best_score_ref,
+                |cand| {
+                    if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
+                        .filter(|g| g.rank == cand.rank).map(Arc::new)
+                    {
+                        publish(&g, "nrpa-deep-live");
+                    }
+                },
+            );
+            if fresh.rank.score >= best_score_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(g) = Guide::replay(base, legal, fresh.commands).filter(|g| g.rank == fresh.rank).map(Arc::new) {
+                    publish(&g, "nrpa-deep-final");
+                }
+            }
+            return stats.rollouts;
+        }
+        // On the cold escape island (grp == 1), dedicate `local_ti == 2, 10` to forced-alternative
+        // root discovery:
+        // - On warm turns (`initial.is_some()`), immediately ban `incumbent[0]` for the full turn.
+        // - On deep First Locks (`initial.is_none() && budget_ms >= 4000 && legal.len() >= 3`),
+        //   run 1.0s of unconstrained discovery, then ban Island 0's current leading root action
+        //   so Island 1 provably searches an orthogonal root family (e.g. saving a T2 drink)!
+        let do_warm_alt = multi_island && island_cold && initial.is_some() && legal.len() >= 2 && matches!(local_ti, 2 | 10);
+        let do_firstlock_alt = multi_island && island_cold && initial.is_none() && budget_ms >= 4000 && legal.len() >= 3 && matches!(local_ti, 2 | 10);
+        if do_warm_alt || do_firstlock_alt {
+            if do_firstlock_alt {
+                let probe_end = deadline.min(Instant::now() + Duration::from_millis(1000));
+                let cfg = v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold);
+                let tape = sample_u32(&mut rng);
+                let (fresh, stats) = search_nrpa_portfolio_lane(
+                    base, legal, probe_end, tape, cfg, None, best_score_ref,
+                    |cand| {
+                        if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
+                            .filter(|g| g.rank == cand.rank).map(Arc::new)
+                        {
+                            publish(&g, "nrpa-fl-probe-live");
+                        }
+                    },
+                );
+                rollouts += stats.rollouts;
+                if let Some(g) = Guide::replay(base, legal, fresh.commands).filter(|g| g.rank == fresh.rank).map(Arc::new) {
+                    publish(&g, "nrpa-fl-probe");
+                }
+            }
+            let ban_action = if let Some(ref inc) = initial {
+                inc.commands[0].action
+            } else {
+                island0_first_action.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let alt_legal: Vec<i32> = if ban_action != i32::MIN {
+                legal.iter().copied().filter(|&a| a != ban_action).collect()
+            } else {
+                legal.to_vec()
+            };
+            if !alt_legal.is_empty() && Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let disc_end = Instant::now() + if do_firstlock_alt { remaining * 2 / 5 } else { remaining / 2 };
+                let cfg = if do_firstlock_alt && local_ti == 10 {
+                    NrpaLaneCfg { level: 3, n_iter: 7, stab: 2, alpha: 0.90, ctx_mode: 1, bias_scale: 0.35, drink_hold_bias: island_disc_hold }
+                } else {
+                    v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold)
+                };
+                let tape = sample_u32(&mut rng);
+                let (fresh, stats) = search_nrpa_portfolio_lane(
+                    base, &alt_legal, disc_end, tape, cfg, None, best_score_ref,
+                    |cand| {
+                        if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
+                            .filter(|g| g.rank == cand.rank).map(Arc::new)
+                        {
+                            publish(&g, "nrpa-alt-live");
+                        }
+                    },
+                );
+                rollouts += stats.rollouts;
+                let mut alt_local = Guide::replay(base, legal, fresh.commands)
+                    .filter(|g| g.rank == fresh.rank)
+                    .map(Arc::new);
+                if let Some(ref g) = alt_local {
+                    publish(g, "nrpa-alt");
+                }
+                let mut actions = Vec::with_capacity(12);
+                let mut suffix = Vec::with_capacity(40);
+                let mut discrepancies = Discrepancies::default();
+                let mut trials = 0u32;
+                while Instant::now() < deadline {
+                    let Some(g) = alt_local.as_deref() else { break; };
+                    trials += 1;
+                    let mutation = if trials % 3 == 0 && g.commands.len() >= 8 {
+                        discrepancies.restart(g, &alt_legal, &mut rng, &mut suffix, deadline, budget_ms, level, island_disc_hold, &mut rollouts)
+                    } else if trials % 3 == 1 {
+                        discrepancies.search(g, &alt_legal, &mut rng, &mut actions, &mut suffix, inner, deadline, &mut rollouts)
+                    } else {
+                        let len = g.commands.len();
+                        let pivot = if index(&mut rng, 4) == 0 { 0 } else { 1 + index(&mut rng, len.saturating_sub(1).max(1)) }.min(len - 1);
+                        let window = [1, 1, 2, 2, 3, 5][index(&mut rng, 6)];
+                        repair(g, pivot, window, None, &alt_legal, &mut rng, &mut actions, &mut suffix, deadline).map(|rank| {
+                            rollouts += 1;
+                            (pivot, rank)
+                        })
+                    };
+                    if let Some((pivot, rank)) = mutation {
+                        if rank > g.rank {
+                            if let Some(next) = g.splice(pivot, legal, &mut suffix, rank).map(Arc::new) {
+                                publish(&next, "alt-repair");
+                                alt_local = Some(next);
+                            }
+                        }
+                    }
+                }
+                return rollouts;
+            }
+        }
+        let lane_idx = if multi_island { local_ti } else { ti };
+        let lane_workers = if multi_island { group_size } else { workers };
+        if rem >= 3 && legal.len() >= 3 && budget_ms >= 24 && turn_race::lane(lane_idx, lane_workers) {
+            if let Some(n) = turn_race::search(base, legal, island_prior, elite, &mut rng, deadline) {
                 return n;
             }
         }
-        if rem >= 2 && budget_ms >= 24 && waypoints::lane(ti, workers) {
+        if rem >= 2 && budget_ms >= 24 && waypoints::lane(lane_idx, lane_workers) {
             return waypoints::search(base, legal, elite, &mut rng, ti, deadline);
         }
-        if ti % 8 == 4 && budget_ms >= 24 {
+        if lane_idx % 8 == 4 && budget_ms >= 24 {
             if let Some(dates) = drink_timing::Timing::new(base) {
                 return timed_discovery(base, legal, dates, &mut rng, elite, deadline);
             }
         }
         // These alternatives change only a cold start. A priced incumbent keeps the base schedule.
-        let cold_eligible = initial.is_none() && rem >= 3 && legal.len() >= 3 && threads >= 16 && budget_ms >= 48;
+        let cold_eligible = !island_has_init && rem >= 3 && legal.len() >= 3 && threads >= 16 && budget_ms >= 48;
         let extra = matches!(cold, ColdLanes::ExtraTeacher) && ti % 16 == 10 && cold_eligible;
-        let menu_teacher = nn.filter(|_| (ti % 16 == 9 || extra) && rem >= 3 && legal.len() >= 3 && budget_ms >= 48);
+        let menu_teacher = nn.filter(|_| (lane_idx % 16 == 9 || (GROUPS == 3 && grp == 0 && local_ti == 1) || extra) && rem >= 3 && legal.len() >= 3 && budget_ms >= 48);
         let restart_teacher = nn.filter(|_| matches!(cold, ColdLanes::TeacherRestarts) && ti == 10 && cold_eligible);
         let fortified = nn.filter(|_| matches!(cold, ColdLanes::Fortified) && ti == 10 && cold_eligible);
         let corpus = match cold {
             ColdLanes::Corpus(prior) if cold_eligible && matches!(ti % 16, 3 | 10) => Some(prior),
             _ => None,
         };
-        if menu_teacher.is_none() && (initial.is_none() || ti % 8 == 1) && ti % 4 == 1 {
-            if let Some(g) = nn.and_then(|nn| teacher(base, legal, nn, &mut rng, ti != 1, start + budget / 3)).map(Arc::new) {
+        if menu_teacher.is_none() && (!island_has_init || lane_idx % 8 == 1) && lane_idx % 4 == 1 {
+            if let Some(g) = nn.and_then(|nn| teacher(base, legal, nn, &mut rng, lane_idx != 1, start + budget / 3)).map(Arc::new) {
                 if local.as_ref().is_none_or(|l| g.rank > l.rank) {
                     publish(&g, "teacher");
                     local = Some(g);
@@ -822,9 +1111,9 @@ fn improve_lanes<const GROUPS: usize>(
             local = parent;
             rollouts += stats.rollouts;
             observe(ti, false, false, &stats, local.as_ref().map(|g| g.rank.score), None);
-        } else if (initial.is_none() || ti % 4 <= 1) && Instant::now() < deadline {
+        } else if (!island_has_init || lane_idx % 4 <= 1) && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let end = Instant::now() + remaining / if ti % 4 == 1 || initial.is_some() { 2 } else { 3 };
+            let end = Instant::now() + remaining / if lane_idx % 4 == 1 || island_has_init { 2 } else { 3 };
             let tape = sample_u32(&mut rng);
             let (fresh, stats) = if let Some(g) = menu_teacher {
                 teacher_policy::search(base, legal, end, tape, g, teacher_policy::Prior::Menu)
@@ -834,18 +1123,27 @@ fn improve_lanes<const GROUPS: usize>(
                 work_probe::fortified::narrow_seed(base, legal, g, tape, end)
             } else if let Some(prior) = corpus {
                 corpus_prior::search(base, legal, end, tape, level.clamp(1, 2), inner.clamp(4, 32), [0.8, 1.0, 1.2][ti % 3], prior)
+            } else if use_v5 && lane_idx % 4 != 1 {
+                let cfg = v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold);
+                search_nrpa_portfolio_lane(
+                    base, legal, end, tape, cfg, None, best_score_ref,
+                    |cand| {
+                        if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
+                            .filter(|g| g.rank == cand.rank).map(Arc::new)
+                        {
+                            publish(&g, "nrpa-disc-live");
+                        }
+                    },
+                )
             } else if ti % 8 == 0 && threads > 1 {
-                // Spend only this cold discovery slice on stabilized nesting. The
-                // sampler never sees the teacher, the incumbent, or the shared elite.
                 search_world_gnrpa_batched::<true, 3>(base, tape, end, 3, (inner / 2).clamp(3, 6),
                     0.8, Some(legal), None)
             } else if ti % 4 == 0 && threads > 1 {
-                // Cross-turn setup policy, independent of the exact-turn warm table.
                 search_world_gnrpa_cfg::<true>(base, tape, end, level.clamp(1, 2), (inner / 2).clamp(6, 16),
                     0.8, Some(legal), None)
             } else {
-                let teacher_prior = if ti % 4 == 1 && initial.is_none() { local.as_deref().map(Guide::prior) } else { None };
-                let warm = if ti % 4 == 1 { teacher_prior.as_ref().or(prior.as_ref()) } else { None };
+                let teacher_prior = if lane_idx % 4 == 1 && !island_has_init { local.as_deref().map(Guide::prior) } else { None };
+                let warm = if lane_idx % 4 == 1 { teacher_prior.as_ref().or(island_prior) } else { None };
                 search_world_gnrpa_cfg::<false>(base, tape, end, level.clamp(1, 2), inner.clamp(4, 32),
                     [0.8, 1.0, 1.2][ti % 3], Some(legal), warm)
             };
@@ -870,7 +1168,7 @@ fn improve_lanes<const GROUPS: usize>(
         #[cfg(feature = "route-ledger")]
         let mut excursions = journal.and_then(|j| j.excursions(start, ti));
         while Instant::now() < deadline {
-            if ti % 4 != 0 && trials % (if ti % 4 >= 2 { 4 } else { 64 }) == 0 {
+            if lane_idx % 4 != 0 && trials % (if lane_idx % 4 >= 2 { 4 } else { 64 }) == 0 {
                 let shared = elite.lock().unwrap();
                 if shared.as_ref().is_some_and(|g| local.as_ref().is_none_or(|l| g.rank > l.rank)) {
                     #[cfg(feature = "route-ledger")]
@@ -883,9 +1181,9 @@ fn improve_lanes<const GROUPS: usize>(
             trials += 1;
             stale += 1;
             let Some(g) = local.as_deref() else { break; };
-            let mutation = if ti % 8 == 3 && g.commands.len() >= 8 {
-                discrepancies.restart(g, legal, &mut rng, &mut suffix, deadline, level, &mut rollouts)
-            } else if ti % 4 == 2 || (threads < 3 && ti == 0 && trials % 12 == 1) {
+            let mutation = if lane_idx % 8 == 3 && g.commands.len() >= 8 {
+                discrepancies.restart(g, legal, &mut rng, &mut suffix, deadline, budget_ms, level, island_disc_hold, &mut rollouts)
+            } else if lane_idx % 4 == 2 || (threads < 3 && ti == 0 && trials % 12 == 1) {
                 discrepancies.search(g, legal, &mut rng, &mut actions, &mut suffix, inner, deadline, &mut rollouts)
             } else {
                 let len = g.commands.len();
@@ -901,7 +1199,7 @@ fn improve_lanes<const GROUPS: usize>(
             if let Some((pivot, rank)) = mutation {
                 // Half the lanes may leave a plateau by accepting a near-elite terminal
                 // route. Only strict improvements can replace the shared incumbent.
-                let kick = ti % 4 >= 2 && stale >= 32 && rank.score >= g.rank.score - g.rank.score / 12
+                let kick = lane_idx % 4 >= 2 && stale >= 32 && rank.score >= g.rank.score - g.rank.score / 12
                     && index(&mut rng, 12) == 0;
                 if rank > g.rank || kick {
                     if let Some(next) = g.splice(pivot, legal, &mut suffix, rank).map(Arc::new) {
@@ -926,6 +1224,7 @@ fn improve_lanes<const GROUPS: usize>(
         for (i, h) in handles.into_iter().enumerate() { total[group(i + 1)] += h.join().unwrap(); }
         total
     });
+    drop(island_seeds);
     drop(initial);
     retire_elites(elites, rollouts, retire)
 }

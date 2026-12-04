@@ -14,7 +14,9 @@ fn role(ty: &str) -> u8 {
     match tail(ty) {
         "ExamCardDraw" => DRAW,
         "ExamPlayableValueAdd" => PLAY,
-        "ExamCardSearchEffectPlayCountBuff" => REPEAT,
+        "ExamCardSearchEffectPlayCountBuff"
+        | "ExamLessonValueMultiple"
+        | "ExamParameterBuffMultiple" => REPEAT,
         "ExamLesson" | "ExamLessonFix" | "ExamLessonDependBlock" | "ExamLessonDependExamReview"
         | "ExamLessonDependExamCardPlayAggressive" | "ExamLessonDependParameterBuff"
         | "ExamLessonDependStamina" | "ExamMultipleLessonBuffLesson" | "ExamLessonAddMultipleParameterBuff"

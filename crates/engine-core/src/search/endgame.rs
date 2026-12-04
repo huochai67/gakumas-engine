@@ -33,7 +33,45 @@ struct Walk {
     path: Vec<RecordedCommand>,
     best: BestLine,
     menus: Vec<Vec<i32>>,
+    boards: Vec<Engine>,
 }
+/// Soundly prune duplicate legal actions at a single decision node:
+/// two hand cards with identical gameplay state (`Card::is_equivalent_for_play`)
+/// or two drinks with identical `(id, uses)` produce isomorphic subtrees.
+fn dedup_equivalent_actions(b: &Engine, actions: &mut Vec<i32>) {
+    if actions.len() <= 2 { return; }
+    let mut keep = 0usize;
+    for i in 0..actions.len() {
+        let a = actions[i];
+        let mut dup = false;
+        if a >= 0 {
+            let ca = b.card(b.pools.hand[a as usize]);
+            for &prev in &actions[..keep] {
+                if prev >= 0 && ca.is_equivalent_for_play(b.card(b.pools.hand[prev as usize])) {
+                    dup = true;
+                    break;
+                }
+            }
+        } else if a < -1 {
+            let da = &b.drinks[(-2 - a) as usize];
+            for &prev in &actions[..keep] {
+                if prev < -1 {
+                    let dp = &b.drinks[(-2 - prev) as usize];
+                    if da.id() == dp.id() && da.uses == dp.uses {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !dup {
+            actions[keep] = a;
+            keep += 1;
+        }
+    }
+    actions.truncate(keep);
+}
+
 impl Walk {
     fn branch(&mut self, parent: &Engine, action: i32, picks: &mut Vec<Vec<usize>>) {
         if self.stopped { return; }
@@ -42,13 +80,20 @@ impl Walk {
         }
         if picks.len() > 4 { self.complete = false; return; }
         self.steps += 1;
-        let mut child = parent.clone();
+        let mut child = self.boards.pop().map_or_else(
+            || parent.clone(),
+            |mut b| {
+                b.clone_from(parent);
+                b
+            },
+        );
         child.select_live = false;
         let result = child.step_with_selects(action, picks.clone());
         match (result, REQUEST.replace(Prompt::Armed)) {
             (Ok(()), Prompt::Armed) => {
                 if child.unsupported.len() != parent.unsupported.len() {
                     self.complete = false;
+                    self.boards.push(child);
                     return;
                 }
                 self.path.push(RecordedCommand { action, selects: std::mem::take(picks) });
@@ -62,11 +107,14 @@ impl Walk {
                 } else if self.path.len() == 48 { self.complete = false; }
                 else { self.visit(&mut child); }
                 *picks = self.path.pop().unwrap().selects;
+                self.boards.push(child);
             }
             (Err(_), Prompt::Fixed(pick)) => {
+                self.boards.push(child);
                 picks.push(pick); self.branch(parent, action, picks); picks.pop();
             }
             (Err(_), Prompt::Menu(n, lo, hi)) => {
+                self.boards.push(child);
                 let mut tried = 0;
                 // The engine filters its ordered candidate pool by membership;
                 // permutations of a selection are the same action.
@@ -83,14 +131,18 @@ impl Walk {
                     }
                 }
             }
-            _ => self.complete = false,
+            _ => {
+                self.boards.push(child);
+                self.complete = false;
+            }
         }
     }
     fn visit(&mut self, b: &mut Engine) {
         let depth = self.path.len() - 1;
-        if self.menus.len() == depth { self.menus.push(Vec::new()); }
+        if self.menus.len() <= depth { self.menus.resize_with(depth + 1, Vec::new); }
         let mut actions = std::mem::take(&mut self.menus[depth]);
         self.complete &= legal_menu(b, &mut actions).1;
+        dedup_equivalent_actions(b, &mut actions);
         let mut picks = Vec::new();
         for &a in &actions {
             self.branch(b, a, &mut picks);
@@ -101,12 +153,86 @@ impl Walk {
 }
 
 pub(super) fn solve(base: &Engine, deadline: Instant, root_filter: Option<&[i32]>, threads: usize) -> (BestLine, u64, bool) {
-    forest(base, Some(deadline), 300_000, root_filter, threads)
+    forest(base, Some(deadline), 8_000_000, root_filter, threads)
 }
 
 /// Deterministic single-worker DFS. An incomplete forest supplies only a feasible lower bound.
 pub(super) fn fixed(base: &Engine, cap: u64, root_filter: Option<&[i32]>) -> (BestLine, u64, bool) {
     forest(base, None, cap, root_filter, 1)
+}
+
+struct Task {
+    board: Engine,
+    prefix: Vec<RecordedCommand>,
+}
+
+fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &mut Vec<Vec<usize>>,
+              deadline: Option<Instant>, steps: &mut u64, cap: u64, complete: &mut bool,
+              tasks: &mut Vec<Task>, best: &mut BestLine) {
+    if *steps >= cap || deadline.is_some_and(|d| Instant::now() >= d) {
+        *complete = false;
+        return;
+    }
+    if picks.len() > 4 {
+        *complete = false;
+        return;
+    }
+    *steps += 1;
+    let mut child = parent.clone();
+    child.select_live = false;
+    let result = child.step_with_selects(action, picks.clone());
+    match (result, REQUEST.replace(Prompt::Armed)) {
+        (Ok(()), Prompt::Armed) => {
+            if child.unsupported.len() != parent.unsupported.len() {
+                *complete = false;
+                return;
+            }
+            let mut path = Vec::with_capacity(prefix.len() + 1);
+            path.extend_from_slice(prefix);
+            path.push(RecordedCommand { action, selects: picks.clone() });
+            if child.is_finished() {
+                let rank = LineRank::of(&child);
+                if rank > best.rank {
+                    best.rank = rank;
+                    best.first_action = path[0].action;
+                    best.commands = path;
+                }
+            } else if path.len() < 48 {
+                tasks.push(Task { board: child, prefix: path });
+            } else {
+                *complete = false;
+            }
+        }
+        (Err(_), Prompt::Fixed(pick)) => {
+            picks.push(pick);
+            expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best);
+            picks.pop();
+        }
+        (Err(_), Prompt::Menu(n, lo, hi)) => {
+            let mut tried = 0;
+            for k in (lo..=hi).rev() {
+                let mut pick: Vec<_> = (0..k).collect();
+                loop {
+                    if *steps >= cap || deadline.is_some_and(|d| Instant::now() >= d) {
+                        *complete = false;
+                        return;
+                    }
+                    if tried == 24 {
+                        *complete = false;
+                        return;
+                    }
+                    tried += 1;
+                    picks.push(pick);
+                    expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best);
+                    pick = picks.pop().unwrap();
+                    let Some(i) = (0..k).rfind(|&i| pick[i] < n - k + i) else { break; };
+                    pick[i] += 1;
+                    for j in i + 1..k { pick[j] = pick[j - 1] + 1; }
+                }
+            }
+        }
+        _ => *complete = false,
+    }
 }
 
 fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Option<&[i32]>, threads: usize)
@@ -117,34 +243,87 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
         checked &= public.iter().all(|a| roots.contains(a));
         roots.retain(|a| public.contains(a));
     }
+    dedup_equivalent_actions(base, &mut roots);
     if roots.is_empty() { return (BestLine::empty(-1), 0, false); }
     let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
-    let workers = threads.clamp(1, 32).min(roots.len());
+    if threads <= 1 {
+        let _hosted = AutoDeckHoldGuard::set(hosted);
+        let _scope = Scope::enter();
+        let mut w = Walk { deadline, cap, steps: 0, complete: true,
+            stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new() };
+        let mut picks = Vec::new();
+        for &action in &roots {
+            w.branch(base, action, &mut picks);
+            if w.stopped { break; }
+        }
+        let proven = checked && w.complete && !w.best.commands.is_empty();
+        return (w.best, w.steps, proven);
+    }
+
+    // Parallel work splitting: expand depth 1 (and depth 2 if still fewer than 2*threads tasks)
+    // so all 16-24 CPU cores stay busy even when the root only has 3-5 legal actions.
+    let mut prep_steps = 0u64;
+    let mut prep_complete = true;
+    let mut prep_best = BestLine::empty(-1);
+    let mut frontier = Vec::with_capacity(roots.len() * 6);
+    {
+        let _hosted = AutoDeckHoldGuard::set(hosted);
+        let _scope = Scope::enter();
+        let mut picks = Vec::new();
+        for &a in &roots {
+            expand_one(base, &[], a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut frontier, &mut prep_best);
+        }
+        let target_tasks = threads.clamp(2, 32) * 3;
+        for _ in 0..2 {
+            if !prep_complete || frontier.is_empty() || frontier.len() >= target_tasks { break; }
+            let mut next_layer = Vec::with_capacity(frontier.len() * 6);
+            let mut menu = Vec::with_capacity(12);
+            for mut task in frontier {
+                prep_complete &= legal_menu(&mut task.board, &mut menu).1;
+                dedup_equivalent_actions(&task.board, &mut menu);
+                for &a in &menu {
+                    picks.clear();
+                    expand_one(&task.board, &task.prefix, a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut next_layer, &mut prep_best);
+                }
+            }
+            frontier = next_layer;
+        }
+    }
+    if frontier.is_empty() {
+        let proven = checked && prep_complete && !prep_best.commands.is_empty();
+        return (prep_best, prep_steps, proven);
+    }
+
+    let workers = threads.clamp(1, 32).min(frontier.len());
+    let rem_cap = cap.saturating_sub(prep_steps);
     let next = AtomicUsize::new(0);
     let run = || {
         let _hosted = AutoDeckHoldGuard::set(hosted);
         let _scope = Scope::enter();
-        let mut w = Walk { deadline, cap: cap.div_ceil(workers as u64), steps: 0, complete: true,
-            stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new() };
-        let mut picks = Vec::new();
+        let mut w = Walk { deadline, cap: rem_cap.div_ceil(workers as u64).max(1), steps: 0, complete: true,
+            stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new() };
         while !w.stopped {
-            let Some(&action) = roots.get(next.fetch_add(1, Ordering::Relaxed)) else { break; };
-            w.branch(base, action, &mut picks);
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(task) = frontier.get(idx) else { break; };
+            w.path.clear();
+            w.path.extend_from_slice(&task.prefix);
+            let mut b = task.board.detach_for_thread();
+            w.visit(&mut b);
         }
         (w.best, w.steps, w.complete)
     };
-    let (best, steps, complete) = if workers == 1 { run() } else {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (1..workers).map(|_| s.spawn(&run)).collect();
-            let (mut best, mut steps, mut complete) = run();
-            for h in handles {
-                let (b, n, all) = h.join().unwrap();
-                if b.rank > best.rank { best = b; }
-                steps += n; complete &= all;
-            }
-            (best, steps, complete)
-        })
-    };
+    let (mut best, mut steps, mut complete) = (prep_best, prep_steps, prep_complete);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..workers).map(|_| s.spawn(&run)).collect();
+        let (b0, n0, all0) = run();
+        if b0.rank > best.rank { best = b0; }
+        steps += n0; complete &= all0;
+        for h in handles {
+            let (b, n, all) = h.join().unwrap();
+            if b.rank > best.rank { best = b; }
+            steps += n; complete &= all;
+        }
+    });
     let proven = checked && complete && !best.commands.is_empty();
     (best, steps, proven)
 }

@@ -33,10 +33,24 @@ impl Hasher for IdentityHasher {
     }
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i;
+        // Fibonacci mixing distributes turn/flag bits into top 7 bits for SwissTable SIMD H2 tags.
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 }
 type PolicyMap = HashMap<u64, f32, BuildHasherDefault<IdentityHasher>>;
+
+const fn fnv1a_const(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = seed;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    h
+}
+
+const END_ACTION_TAG: u64 = fnv1a_const(0xcbf29ce484222325 ^ 0x1111_2222_3333_4444, b"__END__");
 
 #[inline]
 fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
@@ -53,6 +67,22 @@ fn move_code(e: &Engine, action: i32) -> u64 {
     move_key(e, action, move_context::<false>(e))
 }
 
+#[inline]
+fn stance_code(e: &Engine) -> u64 {
+    // Distinguish all 8 meaningful stance states (incl. step 1 vs step 2 for Concentration
+    // and Preservation!) in the exact same 3 bits.
+    match (e.stance.ty, e.stance.step) {
+        (0, _) => 0,
+        (1, s) if s <= 1 => 1, // Concentration 1
+        (1, _) => 2,           // Concentration 2
+        (2, s) if s <= 1 => 3, // Preservation 1
+        (2, _) => 4,           // Preservation 2
+        (3, _) => 5,           // FullPower
+        (4, _) => 6,           // OverPreservation
+        _ => 7,
+    }
+}
+
 // Keep the learned weights separate: the fine policy can memorize a particular
 // turn; the phase policy transfers a setup/conversion preference to other draws.
 #[inline]
@@ -62,31 +92,31 @@ fn move_context<const PHASE: bool>(e: &Engine) -> u64 {
         let phase = if left <= 1 { 2 } else if e.turn <= e.limit_turn / 2 { 0 } else { 1 };
         (phase, e.remaining_plays().clamp(0, 2))
     } else { (e.turn.clamp(0, 63), e.play_count.clamp(0, 7)) };
-    ((time as u64) << 57) | ((e.stance.ty.clamp(0, 7) as u64) << 54)
+    ((time as u64) << 57) | (stance_code(e) << 54)
         | ((slot as u64) << 51) | ((e.has("effectPlayCountBuff") as u64) << 50)
+        | (((e.full_power_point >= 7) as u64) << 49)
 }
 
 #[inline]
 fn move_key(e: &Engine, action: i32, context: u64) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     let tag = if action == -1 {
-        fnv1a(FNV_OFFSET ^ 0x1111_2222_3333_4444, b"__END__")
+        END_ACTION_TAG
     } else if action >= 0 {
         let idx = action as usize;
         if let Some(&cid) = e.pools.hand.get(idx) {
             let card = e.card(cid);
-            let h = fnv1a(FNV_OFFSET, card.id().as_bytes());
-            h ^ ((card.upgrade_count().clamp(0, 15) as u64) << 44)
+            card.id_hash()
+                ^ ((card.upgrade_count().clamp(0, 15) as u64) << 44)
                 ^ ((card.customize_count().clamp(0, 15) as u64) << 40)
         } else {
             FNV_OFFSET ^ (action as u64)
         }
     } else {
         let slot = (-2_i64 - action as i64) as usize;
-        let id = e.drinks.get(slot).map(Drink::id).unwrap_or("");
-        fnv1a(FNV_OFFSET ^ 0x9999_aaaa_bbbb_cccc, id.as_bytes())
+        e.drinks.get(slot).map_or(FNV_OFFSET ^ 0x9999_aaaa_bbbb_cccc, Drink::id_hash)
     };
-    (tag & 0x0003_ffff_ffff_ffff) | context
+    (tag & 0x0001_ffff_ffff_ffff) | context
 }
 
 #[inline]
@@ -101,7 +131,7 @@ fn select_effect_tag(effect: &Cell) -> u64 {
 fn select_candidate_code(e: &Engine, effect_tag: u64, cid: C) -> u64 {
     let turn = (e.turn.clamp(0, 63) as u64) << 57;
     let card = e.card(cid);
-    let h = fnv1a(effect_tag, card.id().as_bytes())
+    let h = (effect_tag ^ card.id_hash().wrapping_mul(0x9e37_79b9_7f4a_7c15))
         ^ ((card.upgrade_count().clamp(0, 15) as u64) << 44)
         ^ ((card.customize_count().clamp(0, 15) as u64) << 40);
     // Bit 63 = 1 marks Select codes strictly disjoint from normal move_code.
@@ -124,7 +154,8 @@ fn move_bias(e: &Engine, action: i32, has_playable_card: bool) -> f32 {
             0.0
         }
     } else if action <= -2 {
-        if e.turn + 2 < e.limit_turn {
+        let rem = e.limit_turn - e.turn;
+        if rem > 2 {
             -0.5
         } else {
             0.15
@@ -133,18 +164,18 @@ fn move_bias(e: &Engine, action: i32, has_playable_card: bool) -> f32 {
         let Some(&cid) = e.pools.hand.get(action as usize) else {
             return 0.0;
         };
-        let id = e.card(cid).id();
-        if id.contains("-trb-") || id.contains("-acc-") {
+        let card = e.card(cid);
+        if card.is_trouble() {
             return -1.8;
         }
         if e.turn + 1 >= e.limit_turn {
-            if id.contains("-act-") {
+            if card.is_active() {
                 return 0.45;
             }
-            if id.contains("-men-") {
+            if card.is_mental() {
                 return -0.25;
             }
-        } else if e.turn * 2 <= e.limit_turn && id.contains("-men-") {
+        } else if e.turn * 2 <= e.limit_turn && card.is_mental() {
             return 0.25;
         }
         0.0
@@ -163,12 +194,14 @@ fn legal_menu(e: &mut Engine, out: &mut Vec<i32>) -> (bool, bool) {
     out.clear();
     let mut complete = true;
     let mut has_card = false;
-    let hand_len = e.pools.hand.len();
-    for i in 0..hand_len {
-        match e.can_play_card(i) {
-            Ok(true) => { out.push(i as i32); has_card = true; }
-            Ok(false) => (),
-            Err(_) => complete = false,
+    if !e.is_finished() && e.play_count < e.playable_this_turn() {
+        let hand_len = e.pools.hand.len();
+        for i in 0..hand_len {
+            match e.can_play_card(i) {
+                Ok(true) => { out.push(i as i32); has_card = true; }
+                Ok(false) => (),
+                Err(_) => complete = false,
+            }
         }
     }
     for (di, d) in e.drinks.iter().enumerate() {
@@ -314,18 +347,27 @@ struct LiveSelectCtx {
     recorded: Vec<Vec<usize>>,
 }
 
-impl LiveSelectCtx {
-    fn new(policy: &PolicyMap, prng: u32, seq: Option<PolicySequence>) -> Self {
-        Self { policy_ptr: policy, prng, seq, weights: Vec::new(), indexes: Vec::new(), recorded: Vec::new() }
-    }
-}
-
 thread_local! {
     static LIVE_SELECT: RefCell<Option<LiveSelectCtx>> = const { RefCell::new(None) };
+    static LIVE_SELECT_POOL: RefCell<(Vec<f32>, Vec<usize>, Vec<Vec<usize>>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static PLAYOUT_ACTIONS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static AUTO_DECK_HOLD_INIT_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     // Separate from route search: a recorded Select must never gain an answer
     // just because a solver happens to have its auto-hold guard installed.
     static SILENT_REPLAY: RefCell<Option<SilentReplay>> = const { RefCell::new(None) };
+}
+
+impl LiveSelectCtx {
+    fn new(policy: &PolicyMap, prng: u32, seq: Option<PolicySequence>) -> Self {
+        let (mut weights, mut indexes, mut recorded) = LIVE_SELECT_POOL.with_borrow_mut(|p| {
+            (std::mem::take(&mut p.0), std::mem::take(&mut p.1), std::mem::take(&mut p.2))
+        });
+        weights.clear();
+        indexes.clear();
+        recorded.clear();
+        Self { policy_ptr: policy, prng, seq, weights, indexes, recorded }
+    }
 }
 
 pub(super) struct AutoDeckHoldGuard(Option<usize>);
@@ -373,7 +415,7 @@ fn pick_online_auto_deck_hold(
     }
     let ranked = candidates.iter().enumerate().map(|(i, &cid)| {
         let card = e.card(cid);
-        let trouble = card.id().contains("-trb-") || card.id().contains("-acc-");
+        let trouble = card.is_trouble();
         ((trouble, std::cmp::Reverse(card.upgrade_count()), cid < init_len, cid), i)
     });
     // The usual effect asks for exactly one card. No ranking buffer or sort
@@ -461,9 +503,13 @@ pub(crate) fn implicit_hosted_pick(e: &Engine, candidates: &[C], min: i32, max: 
 struct LiveSelectGuard;
 impl Drop for LiveSelectGuard {
     fn drop(&mut self) {
-        LIVE_SELECT.with(|slot| {
-            slot.borrow_mut().take();
-        });
+        if let Some(ctx) = LIVE_SELECT.with(|slot| slot.borrow_mut().take()) {
+            LIVE_SELECT_POOL.with_borrow_mut(|p| {
+                if ctx.weights.capacity() > p.0.capacity() { p.0 = ctx.weights; }
+                if ctx.indexes.capacity() > p.1.capacity() { p.1 = ctx.indexes; }
+                if ctx.recorded.capacity() > p.2.capacity() { p.2 = ctx.recorded; }
+            });
+        }
     }
 }
 
@@ -530,9 +576,7 @@ pub(crate) fn sample_select_live(
             let limit_k = k.min(32);
             for (i, &cid) in candidates.iter().take(limit_k).enumerate() {
                 let card = e.card(cid);
-                let id = card.id();
-                let is_trouble = id.contains("-acc-") || id.contains("-trb-");
-                let quality = if is_trouble {
+                let quality = if card.is_trouble() {
                     -1.0
                 } else {
                     (card.upgrade_count().min(3) as f32) * 0.25
@@ -692,6 +736,56 @@ trait RolloutPath {
     fn terminal(&mut self, _line: &BestLine, _policy: &PolicyMap) {}
 }
 
+thread_local! {
+    static PLAYOUT_BOARD: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+struct PlayoutBoard(Option<Engine>);
+
+impl PlayoutBoard {
+    #[inline]
+    fn acquire(root: &Engine) -> Self {
+        let mut b = PLAYOUT_BOARD.with_borrow_mut(Option::take).map_or_else(
+            || root.clone(),
+            |mut recycled| {
+                recycled.reset_from(root);
+                recycled
+            },
+        );
+        b.select_live = true;
+        b.select_fired = false;
+        Self(Some(b))
+    }
+}
+
+impl std::ops::Deref for PlayoutBoard {
+    type Target = Engine;
+    #[inline]
+    fn deref(&self) -> &Engine {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for PlayoutBoard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Engine {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for PlayoutBoard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(b) = self.0.take() {
+            PLAYOUT_BOARD.with_borrow_mut(|slot| {
+                if slot.is_none() {
+                    *slot = Some(b);
+                }
+            });
+        }
+    }
+}
+
 struct DirectPath;
 impl RolloutPath for DirectPath {
     type Position = Engine;
@@ -723,8 +817,9 @@ fn playout_bounded<const PHASE: bool, const METERED: bool>(
     if METERED && max_depth == 0 && !root.is_finished() { return BestLine::empty(-1); }
     stats.rollouts += 1;
     let mut pos = path.start(root);
-    let mut actions = Vec::with_capacity(12);
-    let mut commands = Vec::with_capacity(32);
+    let mut actions = PLAYOUT_ACTIONS.with_borrow_mut(std::mem::take);
+    actions.clear();
+    let mut commands = Vec::with_capacity(40);
     let mut first_action = -1;
     let mut depth = 0usize;
 
@@ -732,7 +827,10 @@ fn playout_bounded<const PHASE: bool, const METERED: bool>(
     // its action menu before b.step synchronously appends any Select menus.
     let init_seed = sample_u32(prng);
     LIVE_SELECT.with(|slot| {
-        *slot.borrow_mut() = Some(LiveSelectCtx::new(policy, init_seed, Some(PolicySequence::default())));
+        *slot.borrow_mut() = Some(LiveSelectCtx::new(policy, init_seed, Some(PolicySequence {
+            options: Vec::with_capacity(192),
+            ends: Vec::with_capacity(48),
+        })));
     });
     let _guard = LiveSelectGuard;
 
@@ -746,10 +844,14 @@ fn playout_bounded<const PHASE: bool, const METERED: bool>(
             Ok(selects) => commands.push(RecordedCommand { action: act, selects }),
             // A failing command may have already mutated the board. Even if
             // that board now looks terminal, it is not a witness.
-            Err(_) => return BestLine::empty(-1),
+            Err(_) => {
+                PLAYOUT_ACTIONS.with_borrow_mut(|buf| if actions.capacity() > buf.capacity() { *buf = actions; });
+                return BestLine::empty(-1);
+            }
         }
         depth += 1;
     }
+    PLAYOUT_ACTIONS.with_borrow_mut(|buf| if actions.capacity() > buf.capacity() { *buf = actions; });
     let b = path.board(&pos);
     if !path.finished(&pos) || b.unsupported.len() != root.unsupported.len() {
         return BestLine::empty(-1);
@@ -774,19 +876,26 @@ fn adapt_menus<'a>(policy: &mut PolicyMap, menus: impl Iterator<Item = (&'a [(u6
 
 fn adapt_menus_with<'a>(policy: &mut PolicyMap, menus: impl Iterator<Item = (&'a [(u64, f32)], usize)>, alpha: f32,
                         mut share: impl FnMut(&mut PolicyMap, u64, f32)) {
-    let mut probs = Vec::with_capacity(12);
+    let mut stack_probs = [0.0f32; 32];
+    let mut heap_probs = Vec::new();
     for (options, chosen) in menus {
-        probs.clear();
+        let n = options.len();
+        let probs: &mut [f32] = if n <= 32 {
+            &mut stack_probs[..n]
+        } else {
+            heap_probs.resize(n, 0.0);
+            &mut heap_probs[..n]
+        };
         let mut max_w = f32::NEG_INFINITY;
-        for &(code, bias) in options {
+        for (slot, &(code, bias)) in probs.iter_mut().zip(options.iter()) {
             let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
             if w > max_w {
                 max_w = w;
             }
-            probs.push(w);
+            *slot = w;
         }
         let mut sum = 0.0f32;
-        for w in &mut probs {
+        for w in probs.iter_mut() {
             let e = (*w - max_w).clamp(-20.0, 0.0).exp();
             *w = e;
             sum += e;
@@ -795,7 +904,7 @@ fn adapt_menus_with<'a>(policy: &mut PolicyMap, menus: impl Iterator<Item = (&'a
             continue;
         }
         let inv = 1.0 / sum;
-        for (i, (&(code, _), &prob)) in options.iter().zip(&probs).enumerate() {
+        for (i, (&(code, _), &prob)) in options.iter().zip(probs.iter()).enumerate() {
             let p = prob * inv;
             let entry = policy.entry(code).or_insert(0.0);
             let old = *entry;
@@ -920,6 +1029,261 @@ fn nrpa_batches<const PHASE: bool, const BATCH: usize>(
         }
     }
     best
+}
+
+#[inline]
+fn move_context_mode<const CTX: u8>(e: &Engine) -> u64 {
+    match CTX {
+        0 => {
+            // Exact fine: (turn, stance8, play_count, has_encore, fpp>=7)
+            ((e.turn.clamp(0, 63) as u64) << 57)
+                | (stance_code(e) << 54)
+                | ((e.play_count.clamp(0, 7) as u64) << 51)
+                | ((e.has("effectPlayCountBuff") as u64) << 50)
+                | (((e.full_power_point >= 7) as u64) << 49)
+        }
+        1 => {
+            // Exact turn-generalized: (turn, stance8, remaining_plays.min(2), has_encore, fpp>=7)
+            ((e.turn.clamp(0, 63) as u64) << 57)
+                | (stance_code(e) << 54)
+                | ((e.remaining_plays().clamp(0, 2) as u64) << 51)
+                | ((e.has("effectPlayCountBuff") as u64) << 50)
+                | (((e.full_power_point >= 7) as u64) << 49)
+        }
+        2 => {
+            // Exact turn + stance8 only (fast intra-turn generalization)
+            ((e.turn.clamp(0, 63) as u64) << 57)
+                | (stance_code(e) << 54)
+        }
+        _ => move_context::<true>(e),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NrpaLaneCfg {
+    pub level: u8,
+    pub n_iter: usize,
+    pub stab: usize,
+    pub alpha: f32,
+    pub ctx_mode: u8,
+    pub bias_scale: f32,
+    pub drink_hold_bias: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn playout_portfolio<const CTX: u8>(
+    root: &Engine,
+    policy: &PolicyMap,
+    prng: &mut u32,
+    root_filter: Option<&[i32]>,
+    bias_scale: f32,
+    drink_hold_bias: f32,
+    stats: &mut SearchStats,
+) -> BestLine {
+    stats.rollouts += 1;
+    let mut b = PlayoutBoard::acquire(root);
+    let mut actions = PLAYOUT_ACTIONS.with_borrow_mut(std::mem::take);
+    actions.clear();
+    let mut commands = Vec::with_capacity(44);
+    let mut first_action = -1;
+    let mut depth = 0usize;
+
+    let init_seed = sample_u32(prng);
+    LIVE_SELECT.with(|slot| {
+        *slot.borrow_mut() = Some(LiveSelectCtx::new(
+            policy,
+            init_seed,
+            Some(PolicySequence {
+                options: Vec::with_capacity(192),
+                ends: Vec::with_capacity(48),
+            }),
+        ));
+    });
+    let _guard = LiveSelectGuard;
+
+    while !b.is_finished() && depth < 120 {
+        let filter = if depth == 0 { root_filter } else { None };
+        let has_card = action_menu(&mut b, &mut actions, filter);
+        let act = match actions.as_slice() {
+            [] => break,
+            [only] => {
+                sample_u32(prng);
+                *only
+            }
+            _ => LIVE_SELECT.with_borrow_mut(|slot| {
+                let ctx = slot.as_mut().unwrap();
+                let seq = ctx.seq.as_mut().unwrap();
+                let weights = &mut ctx.weights;
+                weights.clear();
+                let mut max_w = f32::NEG_INFINITY;
+                let mctx = move_context_mode::<CTX>(&b);
+                if bias_scale == 0.0 && drink_hold_bias == 0.0 {
+                    for &a in &actions {
+                        let code = move_key(&b, a, mctx);
+                        let w = policy.get(&code).copied().unwrap_or(0.0);
+                        if w > max_w { max_w = w; }
+                        seq.options.push((code, 0.0));
+                        weights.push(w);
+                    }
+                } else {
+                    let rem = b.limit_turn - b.turn;
+                    let d_bias = if drink_hold_bias != 0.0 {
+                        if rem > 4 { drink_hold_bias } else if rem <= 2 { 0.8 } else { 0.0 }
+                    } else { 0.0 };
+                    for &a in &actions {
+                        let code = move_key(&b, a, mctx);
+                        let mut bias = if bias_scale != 0.0 {
+                            move_bias(&b, a, has_card) * bias_scale
+                        } else { 0.0 };
+                        if a < -1 && d_bias != 0.0 {
+                            bias += d_bias;
+                        }
+                        let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
+                        if w > max_w { max_w = w; }
+                        seq.options.push((code, bias));
+                        weights.push(w);
+                    }
+                }
+                let chosen = sample_logits(weights, max_w, prng);
+                seq.finish_menu(chosen);
+                actions[chosen]
+            }),
+        };
+        if depth == 0 { first_action = act; }
+        stats.steps += 1;
+        if b.step(act).is_err() {
+            PLAYOUT_ACTIONS.with_borrow_mut(|buf| if actions.capacity() > buf.capacity() { *buf = actions; });
+            return BestLine::empty(-1);
+        }
+        let selects = recorded_selects(&mut b);
+        commands.push(RecordedCommand { action: act, selects });
+        depth += 1;
+    }
+    PLAYOUT_ACTIONS.with_borrow_mut(|buf| if actions.capacity() > buf.capacity() { *buf = actions; });
+    if !b.is_finished() || b.unsupported.len() != root.unsupported.len() {
+        return BestLine::empty(-1);
+    }
+    BestLine {
+        rank: LineRank::of(&b),
+        first_action,
+        commands,
+        seq: LIVE_SELECT.with_borrow_mut(|s| s.as_mut().unwrap().seq.take().unwrap()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nrpa_portfolio_rec<const CTX: u8>(
+    level: u8,
+    policy: &PolicyMap,
+    root: &Engine,
+    prng: &mut u32,
+    deadline: Instant,
+    n_iter: usize,
+    stab: usize,
+    alpha: f32,
+    bias_scale: f32,
+    drink_hold_bias: f32,
+    root_filter: Option<&[i32]>,
+    stats: &mut SearchStats,
+    global_best_score: &std::sync::atomic::AtomicI32,
+    on_best: &mut impl FnMut(&BestLine),
+) -> BestLine {
+    if level == 0 {
+        let mut best = BestLine::empty(-1);
+        let s = stab.max(1);
+        for k in 0..s {
+            if k > 0 && Instant::now() >= deadline {
+                break;
+            }
+            let line = playout_portfolio::<CTX>(root, policy, prng, root_filter, bias_scale, drink_hold_bias, stats);
+            if line.rank > best.rank {
+                if line.rank.score > global_best_score.load(std::sync::atomic::Ordering::Relaxed) {
+                    on_best(&line);
+                }
+                best = line;
+            }
+        }
+        return best;
+    }
+    let mut local_policy = policy.clone();
+    let mut best = BestLine::empty(-1);
+    let iters = n_iter.max(1);
+    for i in 0..iters {
+        if i > 0 && Instant::now() >= deadline {
+            break;
+        }
+        let cand = nrpa_portfolio_rec::<CTX>(
+            level - 1,
+            &local_policy,
+            root,
+            prng,
+            deadline,
+            n_iter,
+            stab,
+            alpha,
+            bias_scale,
+            drink_hold_bias,
+            root_filter,
+            stats,
+            global_best_score,
+            on_best,
+        );
+        if cand.rank > best.rank {
+            best = cand;
+        }
+        if i + 1 < iters && !best.seq.is_empty() && Instant::now() < deadline {
+            adapt(&mut local_policy, &best.seq, alpha);
+        }
+    }
+    best
+}
+
+fn search_nrpa_portfolio_lane(
+    root: &Engine,
+    legal: &[i32],
+    deadline: Instant,
+    prng_seed: u32,
+    cfg: NrpaLaneCfg,
+    warm_policy: Option<&PolicyMap>,
+    global_best_score: &std::sync::atomic::AtomicI32,
+    mut on_best: impl FnMut(&BestLine),
+) -> (BestLine, SearchStats) {
+    let mut prng = if prng_seed == 0 { 0x6d2b_79f5 } else { prng_seed };
+    let mut stats = SearchStats { rollouts: 0, steps: 0 };
+    let mut policy: PolicyMap = warm_policy
+        .cloned()
+        .unwrap_or_else(|| HashMap::with_hasher(BuildHasherDefault::default()));
+    let mut global_best = BestLine::empty(legal.first().copied().unwrap_or(-1));
+    let mut round = 0usize;
+    while Instant::now() < deadline || round == 0 {
+        let cand = match cfg.ctx_mode {
+            0 => nrpa_portfolio_rec::<0>(
+                cfg.level, &policy, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats, global_best_score, &mut on_best,
+            ),
+            1 => nrpa_portfolio_rec::<1>(
+                cfg.level, &policy, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats, global_best_score, &mut on_best,
+            ),
+            _ => nrpa_portfolio_rec::<2>(
+                cfg.level, &policy, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats, global_best_score, &mut on_best,
+            ),
+        };
+        if cand.rank > global_best.rank {
+            global_best = cand;
+        }
+        round += 1;
+        if round >= 128 || Instant::now() >= deadline {
+            break;
+        }
+        // Alternate fresh cold restarts and soft-warmed restarts from this lane's best
+        policy.clear();
+        if round % 2 == 1 && !global_best.seq.is_empty() {
+            adapt(&mut policy, &global_best.seq, cfg.alpha * 0.6);
+        }
+    }
+    (global_best, stats)
 }
 
 fn search_world_gnrpa_cfg<const PHASE: bool>(
@@ -1271,7 +1635,7 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
         .chain(e.pools.lost.iter())
         .copied()
         .collect();
-    let master_ref = Arc::clone(&e.master);
+    let master_ref = e.pin_master();
     for c in all_cards {
         let dyn_ids: Vec<Cell> = e.card(c).dynamic_ids().to_vec();
         if dyn_ids.is_empty() {
@@ -1787,6 +2151,97 @@ fn belief_option_adjust(root: &Engine, action: i32, has_card: bool, max_playable
         }
     }
     0.0
+}
+
+/// Pre-lock confirmation option-value multiplier: preserves finite-turn score multipliers,
+/// encore/burst drinks, and irreversible tactical drinks on Turn 1-2 until seed lock
+/// gives 100% perfect information, while leaving pure permanent setup drinks untouched.
+fn belief_confirm_mult(root: &Engine, action: i32, has_card: bool, max_playable_draw: usize) -> f64 {
+    if !has_card || root.turn > 2 || root.limit_turn - root.turn < 4 {
+        return 1.0;
+    }
+    if action < -1 {
+        let slot = (-2_i64 - i64::from(action)) as usize;
+        let Some(drink) = root.drinks.get(slot) else {
+            return 1.0;
+        };
+        let mut is_setup = true;
+        let mut is_burst_or_mult = false;
+        let mut adds_hand = false;
+        let mut moves_deck = false;
+        let mut seen = 0usize;
+        for e in root.master.consumable_effect_views(drink.id(), true) {
+            seen += 1;
+            let row = e.as_row();
+            let turns = n(&row["effectTurn"]);
+            let val = n(&row["effectValue1"]);
+            let ty = tail(e.ty());
+            match ty {
+                "ExamReview" | "ExamLessonBuff" | "ExamFullPowerPoint" if val > 0 => {}
+                "ExamStatusEnchant" if turns < 0 => {}
+                "ExamLessonValueMultiple"
+                | "ExamParameterBuff"
+                | "ExamParameterBuffMultiplePerTurn"
+                | "ExamLessonAddMultipleParameterBuff"
+                | "ExamCardSearchEffectPlayCountBuff"
+                | "ExamLesson"
+                | "ExamLessonFix"
+                | "ExamLessonDependBlock"
+                | "ExamLessonDependExamReview"
+                | "ExamLessonDependExamCardPlayAggressive"
+                | "ExamLessonDependParameterBuff"
+                | "ExamLessonDependStamina"
+                | "ExamMultipleLessonBuffLesson" => {
+                    is_setup = false;
+                    is_burst_or_mult = true;
+                }
+                "ExamCardCreateSearch" => {
+                    is_setup = false;
+                    is_burst_or_mult = true;
+                    if tail(s(&row["movePositionType"])) == "Hand" {
+                        adds_hand = true;
+                    }
+                }
+                "ExamCardDraw" => {
+                    is_setup = false;
+                    adds_hand = true;
+                }
+                "ExamCardMove" => {
+                    is_setup = false;
+                    let sid = s(&row["produceCardSearchId"]);
+                    let pos = s(&root.master.search(sid)["cardPositionType"]);
+                    if pos.contains("Deck") {
+                        moves_deck = true;
+                    }
+                }
+                _ => {
+                    is_setup = false;
+                }
+            }
+        }
+        if seen > 0 && is_setup {
+            return 1.0;
+        }
+        if is_burst_or_mult && root.limit_turn - root.turn >= 5 {
+            return 0.86;
+        }
+        let mut mult = 0.94;
+        if adds_hand {
+            let hand_limit = root.config.settings.hand_limit.max(1) as usize;
+            let room_after_drink = hand_limit.saturating_sub(root.pools.hand.len() + 1);
+            if room_after_drink == 0 || max_playable_draw > room_after_drink + 1 {
+                mult -= 0.03;
+            }
+        }
+        if moves_deck {
+            mult -= 0.03;
+        }
+        return mult;
+    }
+    if action >= 0 && root.pools.deck.len() >= 2 && card_draw_amount(root, action as usize) > 0 {
+        return 1.015;
+    }
+    1.0
 }
 
 fn card_draw_amount(root: &Engine, hand_idx: usize) -> usize {

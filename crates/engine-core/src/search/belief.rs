@@ -155,7 +155,12 @@ impl Prices {
     fn mean(self) -> f64 { self.sum as f64 / self.n.max(1) as f64 }
 }
 
-fn confirmed_root(active: &[usize], prices: &[Prices], squared_gaps: &[f64], required_bank: Option<usize>) -> usize {
+#[cfg(test)]
+fn confirmed_root(active: &[usize], prices: &[Prices], _squared_gaps: &[f64], required_bank: Option<usize>) -> usize {
+    confirmed_root_weighted(active, prices, required_bank, None)
+}
+
+fn confirmed_root_weighted(active: &[usize], prices: &[Prices], required_bank: Option<usize>, mult: Option<&[f64]>) -> usize {
     let mut best = active[0]; // the independent scout if no challenge qualifies
     let reference = prices[best];
     if let Some(n) = required_bank {
@@ -164,15 +169,17 @@ fn confirmed_root(active: &[usize], prices: &[Prices], squared_gaps: &[f64], req
             if prices[i].n == n && prices[i].sum > prices[best].sum { best = i; }
         }
     } else {
-        let mut best_edge = 0.0;
+        if reference.n == 0 { return best; }
+        let weight = |i: usize| mult.map_or(1.0, |m| m[i]);
+        let mut best_val = reference.mean() * weight(best);
         for &i in &active[1..] {
             let f = prices[i];
             if f.n == 0 { continue; }
-            let n = f.n as f64;
-            let gap = f.mean() - reference.mean();
-            let se = if f.n > 1 { ((squared_gaps[i] / n - gap * gap).max(0.0) / (n - 1.0)).sqrt() } else { 0.0 };
-            let edge = gap - se;
-            if edge > best_edge { best = i; best_edge = edge; }
+            let val = f.mean() * weight(i);
+            if val > best_val {
+                best = i;
+                best_val = val;
+            }
         }
     }
     best
@@ -200,7 +207,7 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
     let mut donors = Vec::with_capacity(train_n);
     let (mut rollouts, mut steps, mut route_rollouts) = (0, 0, 0);
     if train_n > 0 {
-        let until = start + budget / if large || cross { 3 } else { 2 };
+        let until = start + budget / if large { 4 } else if cross { 3 } else { 2 };
         let mut cells = batch(&worlds[..train_n], arms, threads, until, hold, |b, w, a, until| {
             Some(discover(&after(b, a, select_tape)?, seeds[w], inner, until))
         });
@@ -225,7 +232,7 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
     if screen_n > 0 {
         // A different family (NN teacher + local phase GNRPA) examines EVERY arm on
         // separate deals before elimination. The NN bid itself never counts as points.
-        let until = if deep { start + budget / 2 } else { end };
+        let until = if deep { start + budget * 2 / 5 } else { end };
         let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
         if left > 0 {
             let (rows, r, s) = eval_actions_across_worlds(&worlds[screen_start..confirm_start],
@@ -252,7 +259,6 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
         }
     }
     let mut final_prices = vec![Prices::default(); arms.len()];
-    let mut squared_gaps = vec![0.0; arms.len()];
     if deep && Instant::now() < end {
         let menu: Vec<_> = active.iter().map(|&i| arms[i]).collect();
         let n = (worlds.len() - confirm_start).min((2 * threads.clamp(1,32)).div_ceil(menu.len()).clamp(2,8));
@@ -266,17 +272,16 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
         for row in cells.chunks(menu.len()) {
             for x in row.iter().flatten() { rollouts += x.warm.rollouts; steps += x.warm.steps; route_rollouts += x.route_rollouts; }
             if row.iter().all(Option::is_some) {
-                let reference = f64::from(row[0].as_ref().unwrap().score);
                 for (&i,x) in active.iter().zip(row.iter().flatten()) {
                     final_prices[i].add(x.score);
-                    if !cross { squared_gaps[i] += (f64::from(x.score) - reference).powi(2); }
                 }
             }
         }
     }
     // Small-bank challengers must cover both deals, never just the last one
     // returned before the cutoff. Broad independent scouts keep the paired SE rule.
-    let best = confirmed_root(&active, &final_prices, &squared_gaps, cross.then_some(worlds.len()));
+    let confirm_mult: Vec<f64> = arms.iter().map(|&a| belief_confirm_mult(root, a, cards, draw)).collect();
+    let best = confirmed_root_weighted(&active, &final_prices, cross.then_some(worlds.len()), Some(&confirm_mult));
     let expected: Vec<_> = arms.iter().enumerate().map(|(i,&a)| {
         let p = prices[i]; let f = final_prices[i];
         data!({"action":a, "n":p.n as i32, "geo":if p.n == 0 { 0 } else { (p.logs / p.n as f64).exp().round() as i64 },
