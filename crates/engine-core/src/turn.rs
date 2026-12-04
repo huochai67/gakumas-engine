@@ -78,6 +78,9 @@ fn grown_roots<'a>(
     grow: &mut RootGrows,
 ) -> Vec<RootEffect<'a>> {
     native_span!(GrownRoots);
+    if custom.is_empty() && added.is_empty() {
+        return roots.map(RootEffect::Master).collect();
+    }
     let intrinsic = if ambiguous { &[][..] } else { custom };
     let mut durations = Vec::new();
     for (mods, is_custom) in [(intrinsic, true), (added, false)] {
@@ -88,71 +91,100 @@ fn grown_roots<'a>(
             }
         }
     }
+    let mut has_effect_change = false;
+    let mut has_effect_add = false;
+    let mut has_trigger_change = false;
+    for m in custom {
+        match grow_kind(m) {
+            "EffectChange" => has_effect_change = true,
+            "EffectAdd" => has_effect_add = true,
+            "PlayEffectTriggerChange" => has_trigger_change = true,
+            _ => {}
+        }
+    }
     let (min, max) = roots.size_hint();
     let mut list = Vec::with_capacity(max.unwrap_or(min));
     for view in roots {
         let e = view.as_row();
         let mut row = RootEffect::Master(view);
-        if let Some(m) = custom.iter().find(|m| {
-            grow_kind(m) == "EffectChange"
-                && b(&m["effectId"])
-                && includes(&m["targetEffectIds"], &e["id"])
-        }) {
-            if let Some(replacement) = master.effect_view(s(&m["effectId"])) {
-                row = RootEffect::Master(replacement);
-                let trigger = &e["_produceExamTriggerId"];
-                if b(trigger) && trigger != &row["_produceExamTriggerId"] {
-                    row.to_mut()["_produceExamTriggerId"] = trigger.clone();
+        if has_effect_change {
+            if let Some(m) = custom.iter().find(|m| {
+                grow_kind(m) == "EffectChange"
+                    && b(&m["effectId"])
+                    && includes(&m["targetEffectIds"], &e["id"])
+            }) {
+                if let Some(replacement) = master.effect_view(s(&m["effectId"])) {
+                    row = RootEffect::Master(replacement);
+                    let trigger = &e["_produceExamTriggerId"];
+                    if b(trigger) && trigger != &row["_produceExamTriggerId"] {
+                        row.to_mut()["_produceExamTriggerId"] = trigger.clone();
+                    }
                 }
             }
         }
         list.push(row);
     }
-    for m in custom
-        .iter()
-        .filter(|m| grow_kind(m) == "EffectAdd" && b(&m["effectId"]))
-    {
-        if let Some(view) = master.effect_view(s(&m["effectId"])) {
-            list.push(RootEffect::Master(view));
+    if has_effect_add {
+        for m in custom
+            .iter()
+            .filter(|m| grow_kind(m) == "EffectAdd" && b(&m["effectId"]))
+        {
+            if let Some(view) = master.effect_view(s(&m["effectId"])) {
+                list.push(RootEffect::Master(view));
+            }
         }
     }
     let (mut has_aggressive, mut has_concentration) = (false, false);
-    for row in &mut list {
-        if let Some(m) = custom.iter().find(|m| {
-            grow_kind(m) == "PlayEffectTriggerChange"
-                && b(&m["triggerId"])
-                && includes(&m["targetTriggerIds"], &row["_produceExamTriggerId"])
-        }) {
-            if m["triggerId"] != row["_produceExamTriggerId"] {
-                row.to_mut()["_produceExamTriggerId"] = m["triggerId"].clone();
+    let any_delta = grow.review_dep != 0
+        || grow.block_dep != 0
+        || grow.aggressive_dep != 0
+        || grow.block != 0
+        || grow.review != 0
+        || grow.aggressive != 0
+        || grow.concentration != 0
+        || grow.full_power != 0;
+    if has_trigger_change || any_delta {
+        for row in &mut list {
+            if has_trigger_change {
+                if let Some(m) = custom.iter().find(|m| {
+                    grow_kind(m) == "PlayEffectTriggerChange"
+                        && b(&m["triggerId"])
+                        && includes(&m["targetTriggerIds"], &row["_produceExamTriggerId"])
+                }) {
+                    if m["triggerId"] != row["_produceExamTriggerId"] {
+                        row.to_mut()["_produceExamTriggerId"] = m["triggerId"].clone();
+                    }
+                }
             }
-        }
-        let delta = match effect_kind(row) {
-            "ExamLessonDependExamReview" => {
-                grow.merged_review_dep = grow.review_dep != 0;
-                grow.review_dep
+            if any_delta {
+                let delta = match effect_kind(row) {
+                    "ExamLessonDependExamReview" => {
+                        grow.merged_review_dep = grow.review_dep != 0;
+                        grow.review_dep
+                    }
+                    "ExamLessonDependBlock" => {
+                        grow.merged_block_dep = grow.block_dep != 0;
+                        grow.block_dep
+                    }
+                    "ExamLessonDependExamCardPlayAggressive" => grow.aggressive_dep,
+                    "ExamBlock" => grow.block,
+                    "ExamReview" => grow.review,
+                    "ExamCardPlayAggressive" => {
+                        has_aggressive = true;
+                        grow.aggressive
+                    }
+                    "ExamLessonBuff" => {
+                        has_concentration = true;
+                        grow.concentration
+                    }
+                    "ExamFullPowerPoint" => grow.full_power,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    let value = n(&row["effectValue1"]) + delta;
+                    row.to_mut()["effectValue1"] = data!(value);
+                }
             }
-            "ExamLessonDependBlock" => {
-                grow.merged_block_dep = grow.block_dep != 0;
-                grow.block_dep
-            }
-            "ExamLessonDependExamCardPlayAggressive" => grow.aggressive_dep,
-            "ExamBlock" => grow.block,
-            "ExamReview" => grow.review,
-            "ExamCardPlayAggressive" => {
-                has_aggressive = true;
-                grow.aggressive
-            }
-            "ExamLessonBuff" => {
-                has_concentration = true;
-                grow.concentration
-            }
-            "ExamFullPowerPoint" => grow.full_power,
-            _ => 0,
-        };
-        if delta != 0 {
-            let value = n(&row["effectValue1"]) + delta;
-            row.to_mut()["effectValue1"] = data!(value);
         }
     }
     for (had, value, key, ty) in [
@@ -231,8 +263,8 @@ impl Engine {
             return Ok(false);
         };
         if self.is_finished()
-            || self.is_card_play_restricted(card)?
             || self.play_count >= self.playable_this_turn()
+            || self.is_card_play_restricted(card)?
         {
             return Ok(false);
         }
@@ -262,9 +294,10 @@ impl Engine {
     }
     fn release_search_card(&mut self, card: C, search_card: C) {
         if search_card != card {
-            static VACANT: std::sync::LazyLock<Arc<Card>> =
-                std::sync::LazyLock::new(|| Arc::new(Card::default()));
-            self.cards[search_card] = Arc::clone(&VACANT);
+            thread_local! {
+                static TLS_VACANT: Arc<Card> = Arc::new(Card::default());
+            }
+            self.cards[search_card] = TLS_VACANT.with(Arc::clone);
             self.x.spare_search_cards.push(search_card);
         }
     }
@@ -279,6 +312,9 @@ impl Engine {
     }
 
     pub(crate) fn arm_pooled_growth(&mut self) -> R {
+        if self.x.growth_armed {
+            return Ok(());
+        }
         // Arming does not move cards; preserve native subscription order without copying the pools.
         for pool in POOLS {
             for i in 0..self.pools.get(pool).len() {
@@ -286,6 +322,7 @@ impl Engine {
                 self.arm_card_growth(&[c])?;
             }
         }
+        self.x.growth_armed = true;
         Ok(())
     }
 
@@ -538,7 +575,7 @@ impl Engine {
             )?;
             consume_queue = std::mem::take(&mut self.x.phase_queue);
         }
-        let master = self.master.clone();
+        let master = self.pin_master();
         let id = self.card(card).id();
         let up = self.card(card).upgrade_count();
         let row = master.card(id, up);
@@ -717,7 +754,7 @@ impl Engine {
     where
         I: Iterator<Item = EffectView<'a>> + Clone,
     {
-        let master = self.master.clone();
+        let master = self.pin_master();
         for _ in 0..repeats {
             for root in roots.clone() {
                 let encore = effect_kind(root.as_row()) == "ExamStatusEnchantEncore";
@@ -728,9 +765,10 @@ impl Engine {
                     .as_str()
                     .filter(|v| !v.is_empty())
                 {
-                    let trigger = master.trigger(trigger_id);
-                    if !trigger.is_null() && !self.trigger_at(trigger, Gate::Live(gate))? {
-                        continue;
+                    if let Some(tidx) = master.trigger_index(trigger_id) {
+                        if !self.check_compiled_trigger(tidx, Gate::Live(gate))? {
+                            continue;
+                        }
                     }
                 }
                 self.apply_effect(root, Some(card), effect_states.as_deref_mut())?;
@@ -779,7 +817,7 @@ impl Engine {
         source: Option<C>,
         effect: &Cell,
     ) -> R {
-        let master = self.master.clone();
+        let master = self.pin_master();
         let search_view = master.search_view(search);
         let row = search_view.row;
         let position = s(&row["cardPositionType"]);

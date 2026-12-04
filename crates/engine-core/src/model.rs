@@ -169,7 +169,9 @@ impl Played {
 #[derive(Clone)]
 pub struct Drink {
     id: Option<Arc<str>>,
+    id_hash: u64,
     pub uses: i32,
+    pub(crate) timing_class: u8,
     extras: Fields,
 }
 impl Drink {
@@ -191,14 +193,35 @@ impl Drink {
             Cell::Null => (None, Fields::new()),
             _ => return Err("drink inventory entry must be an object or an ID".into()),
         };
+        let mut h: u64 = 0xcbf29ce484222325 ^ 0x9999_aaaa_bbbb_cccc;
+        for &b in id.as_deref().unwrap_or("").as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
         Ok(Self {
             id,
+            id_hash: h,
             extras,
             uses: 1,
+            timing_class: 0,
         })
     }
+    #[inline]
     pub fn id(&self) -> &str {
         self.id.as_deref().unwrap_or("")
+    }
+    #[inline]
+    pub(crate) fn id_hash(&self) -> u64 {
+        self.id_hash
+    }
+    pub(crate) fn detach_for_thread(&self) -> Self {
+        Self {
+            id: self.id.as_deref().map(Arc::from),
+            id_hash: self.id_hash,
+            uses: self.uses,
+            timing_class: self.timing_class,
+            extras: self.extras.clone(),
+        }
     }
     pub(crate) fn matches_id(&self, id: &str) -> bool {
         self.id.as_deref() == Some(id)
@@ -214,6 +237,11 @@ impl data::ToCell for Drink {
         row
     }
 }
+
+pub const DECK_AUDIT_NONTOP: u8 = 1;
+pub const DECK_AUDIT_RNG: u8 = 2;
+pub const DECK_AUDIT_DREW: u8 = 4;
+pub const DECK_AUDIT_HAND_AFTER_DRAW: u8 = 8;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -327,6 +355,128 @@ impl Engine {
             select_fired: false,
         }
     }
+    /// Return a thread-local non-atomic `Rc` handle pinning `self.master` without touching
+    /// the shared `Arc<Master>` atomic refcount across worker threads.
+    #[inline]
+    pub(crate) fn pin_master(&self) -> std::rc::Rc<Arc<Master>> {
+        thread_local! {
+            static TLS_MASTER: std::cell::RefCell<Option<std::rc::Rc<Arc<Master>>>> = const { std::cell::RefCell::new(None) };
+        }
+        TLS_MASTER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(ref cached) = *slot {
+                if Arc::ptr_eq(cached, &self.master) {
+                    return std::rc::Rc::clone(cached);
+                }
+            }
+            let fresh = std::rc::Rc::new(Arc::clone(&self.master));
+            *slot = Some(std::rc::Rc::clone(&fresh));
+            fresh
+        })
+    }
+    /// Return a thread-local non-atomic `Rc` handle pinning `self.config` without touching
+    /// the shared `Arc<config::Config>` atomic refcount across worker threads.
+    #[inline]
+    pub(crate) fn pin_config(&self) -> std::rc::Rc<Arc<config::Config>> {
+        thread_local! {
+            static TLS_CONFIG: std::cell::RefCell<Option<std::rc::Rc<Arc<config::Config>>>> = const { std::cell::RefCell::new(None) };
+        }
+        TLS_CONFIG.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(ref cached) = *slot {
+                if Arc::ptr_eq(cached, &self.config) {
+                    return std::rc::Rc::clone(cached);
+                }
+            }
+            let fresh = std::rc::Rc::new(Arc::clone(&self.config));
+            *slot = Some(std::rc::Rc::clone(&fresh));
+            fresh
+        })
+    }
+    /// Deep-clone shared `Arc` wrappers (cards, enchantments, statuses, config, drinks) once per
+    /// worker thread so 24-thread playout cloning never contends on shared atomic refcount cache lines.
+    pub fn detach_for_thread(&self) -> Self {
+        let mut copy = self.clone();
+        copy.config = Arc::new((*self.config).clone());
+        copy.cards = self.cards.iter().map(|c| Arc::new((**c).clone())).collect();
+        copy.statuses = self.statuses.detach_for_thread();
+        copy.enchantments = self.enchantments.detach_for_thread();
+        copy.drinks = self.drinks.iter().map(Drink::detach_for_thread).collect();
+        copy.x.native_created_cards = Arc::new((*self.x.native_created_cards).clone());
+        copy
+    }
+    /// Reuse existing heap buffers (`Vec` capacities + unchanged `Arc` pointers) instead of
+    /// allocating/freeing 20+ heap buffers per playout.
+    pub fn reset_from(&mut self, src: &Self) {
+        if !Arc::ptr_eq(&self.master, &src.master) {
+            self.master = Arc::clone(&src.master);
+        }
+        if !Arc::ptr_eq(&self.config, &src.config) {
+            self.config = Arc::clone(&src.config);
+        }
+        self.turn = src.turn;
+        self.limit_turn = src.limit_turn;
+        self.limit_border = src.limit_border;
+        self.play_count = src.play_count;
+        self.play_per_turn = src.play_per_turn;
+        self.draw_per_turn = src.draw_per_turn;
+        self.max_stamina = src.max_stamina;
+        self.stamina = src.stamina;
+        self.block = src.block;
+        self.judge_parameter = src.judge_parameter;
+        self.turn_score = src.turn_score;
+        self.full_power_point = src.full_power_point;
+        self.full_power_point_sum = src.full_power_point_sum;
+        self.total_consume_stamina = src.total_consume_stamina;
+        self.block_consumption_sum = src.block_consumption_sum;
+        self.review_consumption_sum = src.review_consumption_sum;
+        self.concentration_consumption_sum = src.concentration_consumption_sum;
+        self.gimmick_enthusiastic = src.gimmick_enthusiastic;
+        self.gimmick_zeal = src.gimmick_zeal;
+        self.base_plays_spent = src.base_plays_spent;
+        self.boundary_card_score = src.boundary_card_score;
+        self.strict = src.strict;
+        self.auto_end_turn = src.auto_end_turn;
+        self.rng = src.rng;
+        self.stance = src.stance;
+        self.stance_change_count.values = src.stance_change_count.values;
+        if !(self.stance_change_count.wire_extras.is_empty() && src.stance_change_count.wire_extras.is_empty()) {
+            self.stance_change_count.wire_extras.clone_from(&src.stance_change_count.wire_extras);
+        }
+        self.parameter = src.parameter;
+        self.score_by_attr = src.score_by_attr;
+        self.pools.hand.clone_from(&src.pools.hand);
+        self.pools.deck.clone_from(&src.pools.deck);
+        self.pools.grave.clone_from(&src.pools.grave);
+        self.pools.lost.clone_from(&src.pools.lost);
+        self.pools.hold.clone_from(&src.pools.hold);
+        self.future_deck.clone_from(&src.future_deck);
+        let common_cards = self.cards.len().min(src.cards.len());
+        for i in 0..common_cards {
+            if !Arc::ptr_eq(&self.cards[i], &src.cards[i]) {
+                self.cards[i] = Arc::clone(&src.cards[i]);
+            }
+        }
+        if src.cards.len() > common_cards {
+            self.cards.extend(src.cards[common_cards..].iter().cloned());
+        } else {
+            self.cards.truncate(common_cards);
+        }
+        self.statuses.clone_from(&src.statuses);
+        self.enchantments.clone_from(&src.enchantments);
+        self.scheduled.clone_from(&src.scheduled);
+        self.drinks.clone_from(&src.drinks);
+        self.played.clone_from(&src.played);
+        self.x.reset_from(&src.x);
+        self.unsupported.clone_from(&src.unsupported);
+        self.audit = src.audit;
+        self.probes.clone_from(&src.probes);
+        self.audit_log.clone_from(&src.audit_log);
+        self.selectors.clone_from(&src.selectors);
+        self.select_cursor = src.select_cursor;
+        self.select_live = src.select_live;
+        self.select_fired = src.select_fired;
+    }
     #[inline]
     pub fn setting(&self, key: &str) -> i32 {
         self.config.settings.get(key)
@@ -345,14 +495,33 @@ impl Engine {
     pub(crate) fn add_physical_card(&mut self, card: Card) -> C {
         let id = self.cards.len();
         self.cards.push(Arc::new(card));
+        self.x.growth_armed = false;
         id
     }
     #[inline]
+    pub fn clear_deck_audit(&mut self) {
+        self.x.deck_audit = 0;
+    }
+    #[inline]
+    pub fn deck_audit_flags(&self) -> u8 {
+        self.x.deck_audit
+    }
+    #[inline]
+    pub fn has_support_upgrade_cards(&self) -> bool {
+        !self.config.support_cards.is_empty()
+    }
+    #[inline]
     pub(crate) fn next_rand(&mut self, bound: u32) -> u32 {
+        if !self.x.in_support_upgrade_roll {
+            self.x.deck_audit |= DECK_AUDIT_RNG;
+        }
         next_rand(&mut self.rng, bound)
     }
     #[inline]
     pub(crate) fn next_key(&mut self) -> u32 {
+        if !self.x.in_support_upgrade_roll {
+            self.x.deck_audit |= DECK_AUDIT_RNG;
+        }
         let r = self.rng ^ 0x8000_0000;
         advance(&mut self.rng);
         r

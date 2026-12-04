@@ -506,7 +506,12 @@ impl Clone for StatusStore {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
-            index: OnceLock::new(),
+            index: self
+                .index
+                .get()
+                .copied()
+                .map(OnceLock::from)
+                .unwrap_or_default(),
         }
     }
 }
@@ -515,15 +520,112 @@ impl Clone for StatusStore {
 pub struct StatusList(Arc<StatusStore>);
 
 impl StatusList {
+    #[inline]
+    fn recompute_kind(rows: &[Status], index: &mut Index, kind: Kind) {
+        let mut t = EMPTY;
+        for row in rows {
+            if let Name::Known(k) = row.kind {
+                if k == kind {
+                    let value = row.value;
+                    let turns = row.turns;
+                    t.count += 1;
+                    let (v, vo) = t.value.overflowing_add(value);
+                    let (d, dt) = t.turns.overflowing_add(turns);
+                    t.value = v;
+                    t.turns = d;
+                    t.value_overflow |= vo;
+                    t.turns_overflow |= dt;
+                    let p = value as f32 / 1000.0;
+                    t.multiple += p;
+                    if turns > 0 {
+                        t.live_multiple += p;
+                    }
+                }
+            }
+        }
+        index[kind as usize] = t;
+    }
+    pub(crate) fn update_kind<R>(&mut self, key: &str, f: impl FnOnce(&mut Vec<Status>) -> R) -> R {
+        if let Some(kind) = Kind::parse(key) {
+            let store = Arc::make_mut(&mut self.0);
+            let out = f(&mut store.rows);
+            if let Some(index) = store.index.get_mut() {
+                Self::recompute_kind(&store.rows, index, kind);
+            }
+            out
+        } else {
+            f(self.deref_mut())
+        }
+    }
+    pub(crate) fn update_first_of_kind(
+        &mut self,
+        key: &str,
+        pred: impl FnMut(&Status) -> bool,
+        edit: impl FnOnce(&mut Status),
+    ) -> bool {
+        let Some(i) = self.0.rows.iter().position(pred) else {
+            return false;
+        };
+        self.update_kind(key, |rows| edit(&mut rows[i]));
+        true
+    }
+    pub(crate) fn update_last_of_kind(
+        &mut self,
+        key: &str,
+        pred: impl FnMut(&Status) -> bool,
+        edit: impl FnOnce(&mut Status),
+    ) -> bool {
+        let Some(i) = self.0.rows.iter().rposition(pred) else {
+            return false;
+        };
+        self.update_kind(key, |rows| edit(&mut rows[i]));
+        true
+    }
+    pub(crate) fn retain_kind(&mut self, key: &str, mut keep: impl FnMut(&Status) -> bool) {
+        let Some(first) = self.0.rows.iter().position(|s| !keep(s)) else {
+            return;
+        };
+        let mut i = 0;
+        self.update_kind(key, |rows| {
+            rows.retain(|s| {
+                let retain = i < first || (i > first && keep(s));
+                i += 1;
+                retain
+            });
+        });
+    }
+    pub(crate) fn detach_for_thread(&self) -> Self {
+        Self(Arc::new((*self.0).clone()))
+    }
+    pub fn push(&mut self, row: Status) {
+        let store = Arc::make_mut(&mut self.0);
+        if let Some(index) = store.index.get_mut() {
+            if let Name::Known(kind) = row.kind {
+                let t = &mut index[kind as usize];
+                let value = row.value;
+                let turns = row.turns;
+                t.count += 1;
+                let (v, vo) = t.value.overflowing_add(value);
+                let (d, dt) = t.turns.overflowing_add(turns);
+                t.value = v;
+                t.turns = d;
+                t.value_overflow |= vo;
+                t.turns_overflow |= dt;
+                let p = value as f32 / 1000.0;
+                t.multiple += p;
+                if turns > 0 {
+                    t.live_multiple += p;
+                }
+            }
+        }
+        store.rows.push(row);
+    }
     pub fn to_cell(&self) -> Cell {
         Cell::array(self.iter().map(Status::to_cell).collect())
     }
+    #[cfg(test)]
     pub(crate) fn find_mut(&mut self, f: impl FnMut(&Status) -> bool) -> Option<&mut Status> {
         let i = self.iter().position(f)?;
-        Some(&mut self[i])
-    }
-    pub(crate) fn rfind_mut(&mut self, f: impl FnMut(&Status) -> bool) -> Option<&mut Status> {
-        let i = self.iter().rposition(f)?;
         Some(&mut self[i])
     }
     pub(crate) fn from_first_mut(&mut self, f: impl FnMut(&Status) -> bool) -> &mut [Status] {

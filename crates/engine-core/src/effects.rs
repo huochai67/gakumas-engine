@@ -1,10 +1,11 @@
 //! Master effect executors. Each entry in `handler` is both the capability declaration
 //! and the implementation used by cards, items, drinks, timers, and enchants.
 use crate::enchants::EnchantOptions;
+use crate::gauges::ParamOpts;
 use crate::*;
 use std::sync::LazyLock;
 
-static FIXED_PARAMETER: LazyLock<Cell> = LazyLock::new(|| data!({"fixedParameter": true}));
+static ITEM_GRANT: LazyLock<Cell> = LazyLock::new(|| data!({"itemGrant": true}));
 static SKIP_MODIFIERS: LazyLock<Cell> = LazyLock::new(|| data!({"skipModifiers": true}));
 static ROLL_UPGRADES: LazyLock<Cell> = LazyLock::new(|| data!({"rollUpgrades": true}));
 
@@ -18,6 +19,7 @@ struct Operands {
     count: i32,
     lesson_count: i32,
     turns: i32,
+    non_lesson_source: bool,
 }
 
 fn field<'a>(row: &'a Cell, lower: &str, upper: &str) -> &'a Cell {
@@ -41,6 +43,20 @@ impl Operands {
         // lesson_hits reads only the lowercase operand, unlike generic effectCount.
         let lower_count = &row["effectCount"];
         let hits = n(lower_count);
+        let stripped = ty.strip_prefix("ProduceExamEffectType_").unwrap_or(ty);
+        let is_lesson_val = matches!(
+            stripped,
+            "ExamLesson"
+                | "ExamMultipleLessonBuffLesson"
+                | "ExamLessonAddBlock"
+                | "ExamLessonFullPowerPoint"
+                | "ExamLessonPerSearchCount"
+                | "ExamLessonAddMultipleParameterBuff"
+                | "ExamLessonDependPlayCardCountSum"
+                | "ExamMultipleEnthusiasticLesson"
+                | "ExamMultipleConcentrationLesson"
+                | "ExamMultipleFullPowerLesson"
+        );
         Self {
             run: handler(ty),
             value1: n(field(row, "effectValue1", "EffectValue1")),
@@ -52,6 +68,7 @@ impl Operands {
             },
             lesson_count: or(hits, 1),
             turns: n(field(row, "effectTurn", "EffectTurn")),
+            non_lesson_source: !ty.is_empty() && !is_lesson_val,
         }
     }
 }
@@ -60,6 +77,9 @@ pub(crate) struct EffectProgram {
     args: Operands,
     id: Option<Arc<str>>,
     ty: Option<Arc<str>>,
+    status: Option<Arc<str>>,
+    search: Option<Arc<str>>,
+    position: Option<Arc<str>>,
 }
 impl EffectProgram {
     pub(crate) fn compile(row: &Cell) -> Self {
@@ -75,6 +95,9 @@ impl EffectProgram {
             args: Operands::compile(row, s(ty)),
             id: atom(text_field(row, "id", "Id")),
             ty: atom(ty),
+            status: atom(text_field(row, "produceExamStatusEnchantId", "ProduceExamStatusEnchantId")),
+            search: atom(text_field(row, "produceCardSearchId", "ProduceCardSearchId")),
+            position: atom(text_field(row, "movePositionType", "MovePositionType")),
         }
     }
     // Bind only a matching row: original master operands (possibly with a
@@ -85,6 +108,9 @@ impl EffectProgram {
             args: self.args,
             id: self.id.as_deref().unwrap_or(""),
             ty: self.ty.as_deref().unwrap_or(""),
+            status: self.status.as_deref().unwrap_or(""),
+            search: self.search.as_deref().unwrap_or(""),
+            position: self.position.as_deref().unwrap_or(""),
         }
     }
 }
@@ -95,6 +121,9 @@ pub(crate) struct EffectView<'a> {
     args: Operands,
     id: &'a str,
     ty: &'a str,
+    status: &'a str,
+    search: &'a str,
+    position: &'a str,
 }
 
 impl<'a> From<&'a Cell> for EffectView<'a> {
@@ -105,6 +134,9 @@ impl<'a> From<&'a Cell> for EffectView<'a> {
             args: Operands::compile(row, ty),
             id: s(text_field(row, "id", "Id")),
             ty,
+            status: s(text_field(row, "produceExamStatusEnchantId", "ProduceExamStatusEnchantId")),
+            search: s(text_field(row, "produceCardSearchId", "ProduceCardSearchId")),
+            position: s(text_field(row, "movePositionType", "MovePositionType")),
         }
     }
 }
@@ -121,11 +153,11 @@ impl<'a> EffectView<'a> {
     pub(crate) fn supported(self) -> bool {
         self.args.run.is_some()
     }
+    pub(crate) fn non_lesson_source(self) -> bool {
+        self.args.non_lesson_source
+    }
     fn field(self, lower: &str, upper: &str) -> &'a Cell {
         field(self.row, lower, upper)
-    }
-    fn text(self, lower: &str, upper: &str) -> &'a str {
-        s(text_field(self.row, lower, upper))
     }
     fn v1(self) -> i32 {
         self.args.value1
@@ -143,13 +175,13 @@ impl<'a> EffectView<'a> {
         self.args.turns
     }
     fn status(self) -> &'a str {
-        self.text("produceExamStatusEnchantId", "ProduceExamStatusEnchantId")
+        self.status
     }
     fn search(self) -> &'a str {
-        self.text("produceCardSearchId", "ProduceCardSearchId")
+        self.search
     }
     fn position(self) -> &'a str {
-        self.text("movePositionType", "MovePositionType")
+        self.position
     }
     fn chain(self) -> &'a [Cell] {
         arr(self.field("chainProduceExamEffectIds", "ChainProduceExamEffectIds"))
@@ -251,14 +283,17 @@ impl Engine {
 
     // Row-driven grants have different grant-turn lifetimes from setup grants.
     fn effect_status(&mut self, id: &str, value: i32, turns: i32, kind: &str, mut opts: Cell) -> R {
-        if !self.x.using_drink
+        let is_item_grant = !self.x.using_drink
             && !self.x.in_turn_end
             && (self.x.scheduled_source.as_deref() == Some("item")
                 || (self.active_enchant().rule().from_item
                     && self.x.playing.is_none()
                     && !self.x.resolving_play_triggers
-                    && !self.x.in_play_card))
-        {
+                    && !self.x.in_play_card));
+        if is_item_grant {
+            if opts.is_null() {
+                return self.apply_status_enchant(id, value, turns, kind, &ITEM_GRANT);
+            }
             opts["itemGrant"] = Cell::Bool(true);
         }
         self.apply_status_enchant(id, value, turns, kind, &opts)
@@ -294,15 +329,15 @@ impl Engine {
 
     fn effect_lessons(&mut self, amount: i32, count: i32) -> R {
         for _ in 0..count {
-            self.add_parameter(amount, None, &Cell::Null)?;
+            self.add_parameter_opts(amount, None, ParamOpts::default())?;
         }
         Ok(())
     }
 
-    fn effect_lesson_hits(&mut self, e: EffectView<'_>, amount: i32, opts: &Cell) -> R {
+    fn effect_lesson_hits(&mut self, e: EffectView<'_>, amount: i32, opts: ParamOpts) -> R {
         let mut i = 0;
         while i < self.lesson_hits(e.args.lesson_count) {
-            self.add_parameter(amount, None, opts)?;
+            self.add_parameter_opts(amount, None, opts)?;
             i += 1;
         }
         Ok(())
@@ -360,22 +395,30 @@ fn handler(ty: &str) -> Option<Handler> {
     Some(match ty {
         // Parameter effects operate on individual hits: rounding and score limits apply to each one.
         "ExamAggressive" => |ctx, e, _| ctx.add_score(e.v1() * e.count()),
-        "ExamLesson" => |ctx, e, _| ctx.effect_lesson_hits(e, e.v1(), &Cell::Null),
+        "ExamLesson" => |ctx, e, _| ctx.effect_lesson_hits(e, e.v1(), ParamOpts::default()),
         "ExamLessonAddMultipleParameterBuff" => |ctx, e, _| {
             ctx.effect_lesson_hits(
                 e,
                 e.v1(),
-                &data!({"parameterBuffScale": 1.0 + permil(e.v2())}),
+                ParamOpts {
+                    parameter_buff_scale: Some(1.0 + permil(e.v2())),
+                    ..ParamOpts::default()
+                },
             )
         },
         "ExamMultipleEnthusiasticLesson" => |ctx, e, _| {
             ctx.effect_lesson_hits(
                 e,
                 e.v1(),
-                &data!({"enthusiasticScale": 1.0 + e.v2() as f64 / 1000.0}),
+                ParamOpts {
+                    enthusiastic_scale: Some((1.0 + e.v2() as f64 / 1000.0) as f32),
+                    ..ParamOpts::default()
+                },
             )
         },
-        "ExamLessonFix" => |ctx, e, _| ctx.add_parameter(e.v1(), None, &FIXED_PARAMETER),
+        "ExamLessonFix" => |ctx, e, _| {
+            ctx.add_parameter_opts(e.v1(), None, ParamOpts { fixed: true, ..ParamOpts::default() })
+        },
         "ExamLessonDependBlock" => |ctx, e, _| {
             let before = ctx.block;
             // Hosted pays no hit on empty block, even with concentration. The
@@ -421,11 +464,11 @@ fn handler(ty: &str) -> Option<Handler> {
         },
         "ExamLessonFullPowerPoint" => |ctx, e, _| {
             let extra = (ctx.full_power_point_sum as f32 * permil(e.v2())).floor() as i32;
-            ctx.effect_lesson_hits(e, e.v1() + extra, &Cell::Null)
+            ctx.effect_lesson_hits(e, e.v1() + extra, ParamOpts::default())
         },
         "ExamLessonPerSearchCount" => |ctx, e, _| {
             let matches = ctx.search_count(e.search())?;
-            ctx.add_parameter(e.v1() + gain(matches, e.v2()), None, &Cell::Null)
+            ctx.add_parameter_opts(e.v1() + gain(matches, e.v2()), None, ParamOpts::default())
         },
         "ExamLessonDependPlayCardCountSum" => {
             |ctx, e, _| ctx.effect_lessons(e.v1() + e.v2() * ctx.effect_prior_plays(), e.count())

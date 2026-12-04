@@ -98,6 +98,8 @@ pub(crate) struct Context {
     pub(crate) setup_dynamic_grows_from_initial: bool,
     pub(crate) spare_search_cards: Vec<C>,
     pub(crate) suppress_boundary_full_power_exit_phase: bool,
+    pub(crate) deck_audit: u8,
+    pub(crate) in_support_upgrade_roll: bool,
     pub(crate) trigger_phase: Option<&'static str>,
     pub(crate) turn_start_limit_turn: Option<i32>,
     pub(crate) turn_start_stance_transition: bool,
@@ -110,6 +112,7 @@ pub(crate) struct Context {
     pub(crate) gimmick_uses: Vec<Option<i32>>,
     pub(crate) last_played_card: Option<C>,
     pub(crate) native_created_applied: bool,
+    pub(crate) growth_armed: bool,
 
     pub(crate) choices_by_play: crate::replay::ChoicesByPlay,
     pub(crate) history_actions: crate::replay::History,
@@ -120,4 +123,87 @@ pub(crate) struct Context {
     pub(crate) unsupported_drinks: Vec<Cell>,
     pub(crate) unsupported_grows: Vec<Cell>,
     pub(crate) unsupported_items: Vec<Cell>,
+}
+
+impl Context {
+    pub(crate) fn reset_from(&mut self, src: &Self) {
+        self.effect_stance = src.effect_stance;
+        self.non_lesson_source = src.non_lesson_source;
+        self.active_enchant = src.active_enchant;
+        self.aggressive_pending = src.aggressive_pending;
+        self.auto_ended = src.auto_ended;
+        self.batch_aggressive = src.batch_aggressive;
+        self.batch_depth = src.batch_depth;
+        self.scheduled_source.clone_from(&src.scheduled_source);
+        self.defer_score_limit = src.defer_score_limit;
+        self.deferred_aggressive = src.deferred_aggressive;
+        self.deferred_play_after.clone_from(&src.deferred_play_after);
+        self.effect_gate_block = src.effect_gate_block;
+        self.effect_gate_concentration = src.effect_gate_concentration;
+        self.effect_gate_enthusiastic = src.effect_gate_enthusiastic;
+        self.effect_gate_full_power_point = src.effect_gate_full_power_point;
+        self.effect_gate_review = src.effect_gate_review;
+        self.effect_source_card = src.effect_source_card;
+        self.effect_stamina_reduced = src.effect_stamina_reduced;
+        self.full_power_payout_additive_paid = src.full_power_payout_additive_paid;
+        self.full_power_payout_additive_paid_turn = src.full_power_payout_additive_paid_turn;
+        self.gimmick_aggressive = src.gimmick_aggressive;
+        self.hold_release_targets.clone_from(&src.hold_release_targets);
+        self.move_targets.clone_from(&src.move_targets);
+        self.in_aggressive_dispatch = src.in_aggressive_dispatch;
+        self.in_gimmick = src.in_gimmick;
+        self.in_play_card = src.in_play_card;
+        self.in_scheduled = src.in_scheduled;
+        self.in_status_change = src.in_status_change;
+        self.in_turn_boundary = src.in_turn_boundary;
+        self.in_turn_end = src.in_turn_end;
+        self.in_turn_start = src.in_turn_start;
+        self.in_turn_start_sequence = src.in_turn_start_sequence;
+        if !Arc::ptr_eq(&self.native_created_cards, &src.native_created_cards) {
+            self.native_created_cards = Arc::clone(&src.native_created_cards);
+        }
+        self.native_created_cursor = src.native_created_cursor;
+        self.native_created_missing.clone_from(&src.native_created_missing);
+        self.native_created_used = src.native_created_used;
+        self.native_history_cursor = src.native_history_cursor;
+        self.native_history_ended = src.native_history_ended;
+        self.next_uid = src.next_uid;
+        self.passive_depth = src.passive_depth;
+        self.pending_concentration = src.pending_concentration;
+        self.pending_force_plays.clone_from(&src.pending_force_plays);
+        self.pending_grows.clone_from(&src.pending_grows);
+        self.pending_hand_arrivals.clone_from(&src.pending_hand_arrivals);
+        self.phase_queue.clone_from(&src.phase_queue);
+        self.playing = src.playing;
+        self.pre_payment_stamina = src.pre_payment_stamina;
+        self.require_native_created_identity = src.require_native_created_identity;
+        self.resolving_play_triggers = src.resolving_play_triggers;
+        self.setup_dynamic_grows_from_initial = src.setup_dynamic_grows_from_initial;
+        self.spare_search_cards.clone_from(&src.spare_search_cards);
+        self.suppress_boundary_full_power_exit_phase = src.suppress_boundary_full_power_exit_phase;
+        self.deck_audit = src.deck_audit;
+        self.in_support_upgrade_roll = src.in_support_upgrade_roll;
+        self.trigger_phase = src.trigger_phase;
+        self.turn_start_limit_turn = src.turn_start_limit_turn;
+        self.turn_start_stance_transition = src.turn_start_stance_transition;
+        self.turn_used_support_cards.clone_from(&src.turn_used_support_cards);
+        self.using_drink = src.using_drink;
+        self.condition_blocked = src.condition_blocked;
+        self.current_effect_id.clone_from(&src.current_effect_id);
+        self.gimmick_done.clone_from(&src.gimmick_done);
+        self.gimmick_turn_fired.clone_from(&src.gimmick_turn_fired);
+        self.gimmick_uses.clone_from(&src.gimmick_uses);
+        self.last_played_card = src.last_played_card;
+        self.native_created_applied = src.native_created_applied;
+        self.growth_armed = src.growth_armed;
+        self.choices_by_play.clone_from(&src.choices_by_play);
+        self.history_actions.clone_from(&src.history_actions);
+        if !(self.terminal_effect_state.is_null() && src.terminal_effect_state.is_null()) {
+            self.terminal_effect_state = src.terminal_effect_state.clone();
+        }
+        self.customization_warnings.clone_from(&src.customization_warnings);
+        self.unsupported_drinks.clone_from(&src.unsupported_drinks);
+        self.unsupported_grows.clone_from(&src.unsupported_grows);
+        self.unsupported_items.clone_from(&src.unsupported_items);
+    }
 }

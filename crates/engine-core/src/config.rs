@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 // supplying additional versioned rules, without retaining the opening document.
 macro_rules! settings {
     ($($name:ident => $wire:literal),+ $(,)?) => {
-        #[derive(Default)]
+        #[derive(Clone, Default)]
         pub(crate) struct Settings { $(pub(crate) $name: i32,)+ other: HashMap<Box<str>, i32> }
         impl Settings {
             fn apply(&mut self, rows: &Cell) {
@@ -77,6 +77,7 @@ settings! {
 }
 
 /// Immutable rules for one opening. Forks share these, never the input board or replay transcript.
+#[derive(Clone)]
 pub struct Config {
     pub(crate) settings: Settings,
     pub(crate) turn_end_recovery: i32,
@@ -106,6 +107,7 @@ pub struct Config {
     pub(crate) auto_select: bool,
     pub(crate) select_plan_three: bool,
     pub(crate) select_effect_type: Box<str>,
+    pub(crate) cache_id: u64,
 }
 impl Config {
     pub(crate) fn new(defaults: &Cell, opts: &mut Cell) -> Self {
@@ -138,8 +140,11 @@ impl Config {
                 .map(Box::from)
                 .collect::<HashSet<Box<str>>>()
         };
+        static NEXT_CONFIG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let cache_id = NEXT_CONFIG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             settings,
+            cache_id,
             auto_select: b(auto),
             select_plan_three: crate::selection::enum_name(&context["planType"]) == "Plan3",
             select_effect_type: crate::selection::enum_name(&context["mainEffectType"]).into(),

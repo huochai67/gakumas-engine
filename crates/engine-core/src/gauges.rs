@@ -129,6 +129,33 @@ pub fn status_kind_of(row: &Cell, hint: &str) -> String {
         format!("unknown:{raw}")
     }
 }
+#[derive(Copy, Clone, Default)]
+pub(crate) struct ParamOpts {
+    pub fixed: bool,
+    pub ignore_gimmick_zeal: bool,
+    pub parameter_buff_scale: Option<f32>,
+    pub enthusiastic_scale: Option<f32>,
+    pub concentration_scale: Option<f32>,
+    pub full_power_scale: Option<f32>,
+}
+
+impl ParamOpts {
+    #[inline]
+    pub(crate) fn from_cell(opts: &Cell) -> Self {
+        if opts.is_null() {
+            return Self::default();
+        }
+        Self {
+            fixed: b(&opts["fixedParameter"]),
+            ignore_gimmick_zeal: b(&opts["ignoreGimmickZeal"]),
+            parameter_buff_scale: opts["parameterBuffScale"].as_f64().map(|x| x as f32),
+            enthusiastic_scale: opts["enthusiasticScale"].as_f64().map(|x| x as f32),
+            concentration_scale: opts["concentrationScale"].as_f64().map(|x| x as f32),
+            full_power_scale: opts["fullPowerScale"].as_f64().map(|x| x as f32),
+        }
+    }
+}
+
 impl Engine {
     pub fn is_lesson_value_effect(&self, ty: &str) -> bool {
         matches!(
@@ -187,15 +214,17 @@ impl Engine {
     pub fn set_status_value(&mut self, k: &str, value: i32, turns: Option<i32>) {
         if k == "playableValueAdd" {
             if let Some(i) = self.statuses.iter().position(|x| x.is_kind(k)) {
-                if value <= 0 {
-                    self.statuses.remove(i);
-                } else {
-                    let x = &mut self.statuses[i];
-                    x.set_value(value);
-                    if let Some(t) = turns {
-                        x.set_turns(t);
+                self.statuses.update_kind(k, |rows| {
+                    if value <= 0 {
+                        rows.remove(i);
+                    } else {
+                        let x = &mut rows[i];
+                        x.set_value(value);
+                        if let Some(t) = turns {
+                            x.set_turns(t);
+                        }
                     }
-                }
+                });
             } else if value > 0 {
                 self.statuses.push(Status::new(
                     k,
@@ -208,58 +237,106 @@ impl Engine {
             return;
         }
         let early = self.start_grant();
-        let mut old = 0;
-        let mut grant = None;
-        for x in &mut self.statuses {
-            if x.is_kind(k) {
-                old = x.value();
-                x.set_value(0);
-                grant = x.granted_turn_i64();
-            }
+        let turn = self.turn;
+        let dur = turns.unwrap_or(999);
+        if self.has(k) {
+            self.statuses.update_kind(k, |rows| {
+                let mut old = 0;
+                let mut grant = None;
+                for x in rows.iter_mut() {
+                    if x.is_kind(k) {
+                        old = x.value();
+                        x.set_value(0);
+                        grant = x.granted_turn_i64();
+                    }
+                }
+                if value > 0 && old <= 0 {
+                    grant = Some((turn - i32::from(early)) as i64);
+                }
+                rows.push(Status::new(k, k, value, dur, grant));
+            });
+        } else {
+            let grant = (value > 0).then(|| (turn - i32::from(early)) as i64);
+            self.statuses.push(Status::new(k, k, value, dur, grant));
         }
-        if value > 0 && old <= 0 {
-            grant = Some((self.turn - i32::from(early)) as i64)
-        }
-        self.statuses
-            .push(Status::new(k, k, value, turns.unwrap_or(999), grant));
     }
     pub fn reduce_status_turns(&mut self, k: &str, turns: i32) {
         let mut left = turns.max(0);
-        for x in self
+        let other_expired = self
             .statuses
-            .through_last_mut(|x| left > 0 && x.is_kind(k) && x.turns_non_null())
-            .iter_mut()
-            .rev()
-        {
-            if left <= 0 {
-                break;
-            }
-            if x.is_kind(k) && x.turns_non_null() {
-                let take = left.min(x.turns());
-                x.set_turns(x.turns() + -take);
-                left -= take;
-            }
-        }
-        self.statuses
-            .retain(|x| !x.turns_non_null() || x.turns() > 0);
-    }
-    pub fn set_status_turns(&mut self, k: &str, t: i32) {
-        if t <= 0 {
-            self.statuses.retain(|x| !x.is_kind(k));
-        } else {
-            for x in self.statuses.from_first_mut(|x| x.is_kind(k)) {
-                if x.is_kind(k) {
-                    x.set_turns(t)
+            .iter()
+            .any(|x| !x.is_kind(k) && x.turns_non_null() && x.turns() <= 0);
+        if other_expired {
+            for x in self
+                .statuses
+                .through_last_mut(|x| left > 0 && x.is_kind(k) && x.turns_non_null())
+                .iter_mut()
+                .rev()
+            {
+                if left <= 0 {
+                    break;
+                }
+                if x.is_kind(k) && x.turns_non_null() {
+                    let take = left.min(x.turns());
+                    x.set_turns(x.turns() + -take);
+                    left -= take;
                 }
             }
+            self.statuses
+                .retain(|x| !x.turns_non_null() || x.turns() > 0);
+            return;
+        }
+        if left <= 0 || !self.has(k) {
+            return;
+        }
+        let has_match = self
+            .statuses
+            .iter()
+            .any(|x| x.is_kind(k) && x.turns_non_null());
+        if !has_match {
+            return;
+        }
+        self.statuses.update_kind(k, |rows| {
+            for x in rows.iter_mut().rev() {
+                if left <= 0 {
+                    break;
+                }
+                if x.is_kind(k) && x.turns_non_null() {
+                    let take = left.min(x.turns());
+                    x.set_turns(x.turns() + -take);
+                    left -= take;
+                }
+            }
+            rows.retain(|x| !x.turns_non_null() || x.turns() > 0);
+        });
+    }
+    pub fn set_status_turns(&mut self, k: &str, t: i32) {
+        if !self.has(k) {
+            return;
+        }
+        if t <= 0 {
+            self.statuses.retain_kind(k, |x| !x.is_kind(k));
+        } else {
+            self.statuses.update_kind(k, |rows| {
+                for x in rows.iter_mut() {
+                    if x.is_kind(k) {
+                        x.set_turns(t);
+                    }
+                }
+            });
         }
     }
     pub fn extend_status_enchant(&mut self, k: &str, t: i32) {
-        for x in self.statuses.from_first_mut(|x| x.is_kind(k)) {
-            if x.is_kind(k) {
-                x.set_turns(x.turns() + t)
-            }
+        if !self.has(k) {
+            return;
         }
+        self.statuses.update_kind(k, |rows| {
+            for x in rows.iter_mut() {
+                if x.is_kind(k) {
+                    x.set_turns(x.turns() + t);
+                }
+            }
+        });
     }
     pub fn tick_statuses(&mut self) {
         let turn = self.turn;
@@ -293,16 +370,21 @@ impl Engine {
         self.statuses.iter().map(Status::debuff_blocks).sum()
     }
     pub fn try_block_debuff(&mut self, _kind: &str, _id: &str) -> bool {
+        if self.count_statuses("antiDebuff") == 0 {
+            return false;
+        }
         if let Some((i, stock)) = self.statuses.iter().enumerate().find_map(|(i, row)| {
             let stock = row.debuff_blocks();
             (stock != 0).then_some((i, stock))
         }) {
             let uses = stock - 1;
-            if uses == 0 {
-                self.statuses.remove(i);
-            } else {
-                self.statuses[i].set_uses(uses);
-            }
+            self.statuses.update_kind("antiDebuff", |rows| {
+                if uses == 0 {
+                    rows.remove(i);
+                } else {
+                    rows[i].set_uses(uses);
+                }
+            });
             true
         } else {
             false
@@ -365,14 +447,20 @@ impl Engine {
             }
             if k == "cardCostFix" {
                 let search_id = &extra["searchId"];
-                if let Some(x) = self.statuses.rfind_mut(|x| {
-                    x.is_kind(k)
-                        && x.value() == amount
-                        && x.matches_search_id(search_id)
-                        && (!x.uses_truthy() || x.used() < x.uses())
-                        && (x.turns() == duration || (x.turns() >= 900 && duration >= 900))
-                }) {
-                    x.set_uses(i64::from(x.uses() + field(extra, "uses")));
+                let add_uses = field(extra, "uses");
+                if self.has(k)
+                    && self.statuses.update_last_of_kind(
+                        k,
+                        |x| {
+                            x.is_kind(k)
+                                && x.value() == amount
+                                && x.matches_search_id(search_id)
+                                && (!x.uses_truthy() || x.used() < x.uses())
+                                && (x.turns() == duration || (x.turns() >= 900 && duration >= 900))
+                        },
+                        |x| x.set_uses(i64::from(x.uses() + add_uses)),
+                    )
+                {
                     return Ok(());
                 }
             } else if matches!(
@@ -403,26 +491,33 @@ impl Engine {
                     return Ok(());
                 }
                 let search_id = &extra["searchId"];
-                if let Some(x) = self.statuses.find_mut(|x| {
-                    x.is_kind(k)
-                        && if k == "cardPlayLimit" {
-                            x.matches_search_id(search_id)
-                        } else {
-                            x.turns() > 0
-                        }
-                }) {
-                    x.set_turns(x.turns() + duration);
+                if self.has(k)
+                    && self.statuses.update_first_of_kind(
+                        k,
+                        |x| {
+                            x.is_kind(k)
+                                && if k == "cardPlayLimit" {
+                                    x.matches_search_id(search_id)
+                                } else {
+                                    x.turns() > 0
+                                }
+                        },
+                        |x| x.set_turns(x.turns() + duration),
+                    )
+                {
                     if k == "parameterBuff" && !b(&extra["itemGrant"]) {
                         self.fire_status_change_triggers("parameter_buff", duration)?;
                     }
                     return Ok(());
                 }
             } else if matches!(k, "enthusiasticAddFix" | "fullPowerPointAdditive") {
-                if let Some(x) = self
-                    .statuses
-                    .find_mut(|x| x.is_kind(k) && x.turns() == duration)
+                if self.has(k)
+                    && self.statuses.update_first_of_kind(
+                        k,
+                        |x| x.is_kind(k) && x.turns() == duration,
+                        |x| x.set_value(x.value() + amount),
+                    )
                 {
-                    x.set_value(x.value() + amount);
                     return Ok(());
                 }
             } else if matches!(
@@ -440,10 +535,16 @@ impl Engine {
                     | "concentrationLessonAdditive"
                     | "lessonParameterMultiple"
             ) {
-                if let Some(x) = self.statuses.rfind_mut(|x| {
-                    x.is_kind(k) && (x.turns() == duration || (x.turns() >= 900 && duration >= 900))
-                }) {
-                    x.set_value(x.value() + amount);
+                if self.has(k)
+                    && self.statuses.update_last_of_kind(
+                        k,
+                        |x| {
+                            x.is_kind(k)
+                                && (x.turns() == duration || (x.turns() >= 900 && duration >= 900))
+                        },
+                        |x| x.set_value(x.value() + amount),
+                    )
+                {
                     return Ok(());
                 }
             }
@@ -468,23 +569,21 @@ impl Engine {
     }
     pub fn spend_playable_value_add(&mut self, amount: i32) -> bool {
         let mut left = amount.max(0);
-        for x in self
-            .statuses
-            .through_last_mut(|x| left > 0 && x.is_kind("playableValueAdd"))
-            .iter_mut()
-            .rev()
-        {
-            if left <= 0 {
-                break;
-            }
-            if x.is_kind("playableValueAdd") {
-                let take = left.min(x.value());
-                x.set_value(x.value() + -take);
-                left -= take;
-            }
+        if left > 0 && self.has("playableValueAdd") {
+            self.statuses.update_kind("playableValueAdd", |rows| {
+                for x in rows.iter_mut().rev() {
+                    if left <= 0 {
+                        break;
+                    }
+                    if x.is_kind("playableValueAdd") {
+                        let take = left.min(x.value());
+                        x.set_value(x.value() + -take);
+                        left -= take;
+                    }
+                }
+                rows.retain(|x| !x.is_kind("playableValueAdd") || x.value() > 0);
+            });
         }
-        self.statuses
-            .retain(|x| !x.is_kind("playableValueAdd") || x.value() > 0);
         left <= 0
     }
     pub fn playable_value_add_add(&mut self, mut add: i32, opts: &Cell) {
@@ -517,11 +616,13 @@ impl Engine {
         if add == 0 {
             return;
         }
-        if let Some(x) = self
-            .statuses
-            .find_mut(|x| x.is_kind("playableValueAdd") && x.value() > 0)
+        if self.has("playableValueAdd")
+            && self.statuses.update_first_of_kind(
+                "playableValueAdd",
+                |x| x.is_kind("playableValueAdd") && x.value() > 0,
+                |x| x.set_value(x.value() + add),
+            )
         {
-            x.set_value(x.value() + add);
             return;
         }
         let early = self.x.turn_start_stance_transition
@@ -531,9 +632,11 @@ impl Engine {
             || b(&opts["turnStartGrant"]);
         self.set_status_value("playableValueAdd", add, Some(1));
         if early {
-            if let Some(x) = self.statuses.find_mut(|x| x.is_kind("playableValueAdd")) {
-                x.mark_turn_start()
-            }
+            self.statuses.update_first_of_kind(
+                "playableValueAdd",
+                |x| x.is_kind("playableValueAdd"),
+                |x| x.mark_turn_start(),
+            );
         }
     }
     pub fn playable_this_turn(&self) -> i32 {
@@ -1045,6 +1148,9 @@ impl Engine {
         }
     }
     pub fn is_card_play_restricted(&self, c: C) -> R<bool> {
+        if !self.has("cardPlayLimit") {
+            return Ok(false);
+        }
         for x in &self.statuses {
             if x.is_kind("cardPlayLimit") {
                 let id = x.search_id();
@@ -1087,7 +1193,10 @@ impl Engine {
         )
     }
     pub fn calculate_adding_parameter(&self, v: i32, opts: &Cell) -> i32 {
-        if b(&opts["fixedParameter"]) {
+        self.calculate_adding_parameter_opts(v, ParamOpts::from_cell(opts))
+    }
+    pub(crate) fn calculate_adding_parameter_opts(&self, v: i32, opts: ParamOpts) -> i32 {
+        if opts.fixed {
             return v;
         }
         if self.has("slump") {
@@ -1100,8 +1209,8 @@ impl Engine {
                 buff += p(self.config.settings.parameter_buff_multiple_per_turn_permil
                     * self.status_turns("parameterBuff"));
             }
-            if let Some(scale) = opts["parameterBuffScale"].as_f64() {
-                buff *= scale as f32;
+            if let Some(scale) = opts.parameter_buff_scale {
+                buff *= scale;
             }
             buff += 1.0;
         }
@@ -1120,11 +1229,11 @@ impl Engine {
             0
         };
         let mut zeal = self.status_value("zeal");
-        if !b(&opts["ignoreGimmickZeal"]) {
+        if !opts.ignore_gimmick_zeal {
             zeal += self.gimmick_zeal;
         }
-        if let Some(scale) = opts["enthusiasticScale"].as_f64() {
-            zeal = ceil(zeal as f32 * scale as f32)
+        if let Some(scale) = opts.enthusiastic_scale {
+            zeal = ceil(zeal as f32 * scale)
         }
         let base = (ceil(self.status_value("concentration") as f32 * self.lesson_buff_multiple())
             as i64
@@ -1141,14 +1250,12 @@ impl Engine {
         };
         let down_guard = (1.0 - self.lesson_add_multiple_down()).max(0.0);
         let stance = if matches!(self.stance.ty, 1 | 3) {
-            let k = if self.stance.ty == 1 {
-                "concentrationScale"
+            let s_scale = if self.stance.ty == 1 {
+                opts.concentration_scale.unwrap_or(1.0)
             } else {
-                "fullPowerScale"
+                opts.full_power_scale.unwrap_or(1.0)
             };
-            opts[k].as_f64().unwrap_or(1.0) as f32
-                * (p(self.stance_additive()) + (p(self.stance_base_permil()) - 1.0))
-                + 1.0
+            s_scale * (p(self.stance_additive()) + (p(self.stance_base_permil()) - 1.0)) + 1.0
         } else {
             p(self.stance_base_permil())
         };
@@ -1166,7 +1273,10 @@ impl Engine {
         ceil(prod - EPS)
     }
     pub fn add_parameter(&mut self, v: i32, ty: Option<&str>, opts: &Cell) -> R {
-        let mut gain = self.calculate_adding_parameter(v, opts);
+        self.add_parameter_opts(v, ty, ParamOpts::from_cell(opts))
+    }
+    pub(crate) fn add_parameter_opts(&mut self, v: i32, ty: Option<&str>, opts: ParamOpts) -> R {
+        let mut gain = self.calculate_adding_parameter_opts(v, opts);
         let turns = self.turn_scoring();
         if !turns {
             gain = self.limit_score_gain(gain)

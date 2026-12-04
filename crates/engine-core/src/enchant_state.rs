@@ -242,14 +242,154 @@ pub struct Enchantments {
     // Separate from mutable slots: firing doesn't detach this index. Removed
     // slots stay in their original list and are rejected by the phase check.
     phases: Arc<HashMap<Arc<str>, Vec<usize>>>,
+    known_mask: u64,
 }
 
 const PHASE_PREFIX: &str = "ProduceExamPhaseType_";
+#[inline]
 pub(crate) fn phase_name(id: &str) -> &str {
     id.strip_prefix(PHASE_PREFIX).unwrap_or(id)
 }
 
+#[inline]
+fn known_phase_bit(name: &str) -> u64 {
+    match name {
+        "ExamCardPlay" => 1u64 << 0,
+        "ExamCardPlayAfter" => 1u64 << 1,
+        "ExamStartTurn" => 1u64 << 2,
+        "ExamEndTurn" => 1u64 << 3,
+        "ExamTurnInterval" => 1u64 << 4,
+        "ExamEndTurnInterval" => 1u64 << 5,
+        "ExamTurnTimer" => 1u64 << 6,
+        "ExamTurnSkip" => 1u64 << 7,
+        "ExamCardMoveLost" => 1u64 << 8,
+        "ExamStaminaReduce" => 1u64 << 9,
+        "ExamStaminaReduceCard" => 1u64 << 10,
+        "ExamBuffConsume" => 1u64 << 11,
+        "ExamPlayCountInterval" => 1u64 << 12,
+        "ExamPlayCountIntervalAfter" => 1u64 << 13,
+        "ExamPlayTurnCountInterval" => 1u64 << 14,
+        "ExamStanceChangeFromFullPower" => 1u64 << 15,
+        "ExamStanceChangeConcentration" => 1u64 << 16,
+        "ExamStanceChangePreservation" => 1u64 << 17,
+        "ExamStanceChangeFullPower" => 1u64 << 18,
+        "ExamStanceChangeCountInterval" => 1u64 << 19,
+        "ExamReviewUpInterval" => 1u64 << 20,
+        "ExamAggressiveUpInterval" => 1u64 << 21,
+        "ExamStartExam" => 1u64 << 22,
+        "StartPlay" => 1u64 << 23,
+        "StartExamPlay" => 1u64 << 24,
+        _ => 1u64 << 63,
+    }
+}
+
+/// Inline stack buffer for `fire_phase` candidate indices (zero heap alloc for <= 16).
+pub(crate) enum CandBuf {
+    Stack([usize; 16], usize),
+    Heap(Vec<usize>),
+}
+impl CandBuf {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::Stack([0; 16], 0)
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, v: usize) {
+        match self {
+            Self::Stack(arr, len) => {
+                if *len < 16 {
+                    arr[*len] = v;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(32);
+                    vec.extend_from_slice(arr);
+                    vec.push(v);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+    #[inline]
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Stack(_, len) => {
+                if new_len < *len {
+                    *len = new_len;
+                }
+            }
+            Self::Heap(vec) => vec.truncate(new_len),
+        }
+    }
+    #[inline]
+    pub(crate) fn dedup_sorted(&mut self) {
+        match self {
+            Self::Stack(arr, len) => {
+                let n = *len;
+                if n <= 1 {
+                    return;
+                }
+                arr[..n].sort_unstable();
+                let mut w = 1;
+                for r in 1..n {
+                    if arr[r] != arr[w - 1] {
+                        arr[w] = arr[r];
+                        w += 1;
+                    }
+                }
+                *len = w;
+            }
+            Self::Heap(vec) => {
+                vec.sort_unstable();
+                vec.dedup();
+            }
+        }
+    }
+}
+impl std::ops::Deref for CandBuf {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+impl std::ops::DerefMut for CandBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [usize] {
+        match self {
+            Self::Stack(arr, len) => &mut arr[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
 impl Enchantments {
+    pub(crate) fn detach_for_thread(&self) -> Self {
+        let slots: Vec<Enchant> = self
+            .slots
+            .iter()
+            .map(|e| {
+                let mut copy = e.clone();
+                if let Some(ref r) = copy.rule {
+                    copy.rule = Some(Arc::new((**r).clone()));
+                }
+                copy
+            })
+            .collect();
+        let phases: HashMap<Arc<str>, Vec<usize>> = self
+            .phases
+            .iter()
+            .map(|(k, v)| (Arc::from(k.as_ref()), v.clone()))
+            .collect();
+        Self {
+            slots: Arc::new(slots),
+            phases: Arc::new(phases),
+            known_mask: self.known_mask,
+        }
+    }
     pub fn len(&self) -> usize {
         self.slots.len()
     }
@@ -267,6 +407,7 @@ impl Enchantments {
     }
     pub(crate) fn push(&mut self, e: Enchant) {
         let phase = phase_name(&e.rule().phase);
+        self.known_mask |= known_phase_bit(phase);
         let phases = Arc::make_mut(&mut self.phases);
         if let Some(indices) = phases.get_mut(phase) {
             indices.push(self.slots.len());
@@ -275,10 +416,13 @@ impl Enchantments {
         }
         Arc::make_mut(&mut self.slots).push(e);
     }
+    #[inline]
     pub(crate) fn phase_slots(&self, phase: &str) -> &[usize] {
-        self.phases
-            .get(phase_name(phase))
-            .map_or(&[], Vec::as_slice)
+        let p = phase_name(phase);
+        if (self.known_mask & known_phase_bit(p)) == 0 {
+            return &[];
+        }
+        self.phases.get(p).map_or(&[], Vec::as_slice)
     }
     // Live dispatch, unlike batch admission, can see slots appended by an
     // earlier activation. Merge the two ordered buckets without holding a
@@ -293,30 +437,31 @@ impl Enchantments {
             (one, None) | (None, one) => one,
         }
     }
-    pub(crate) fn candidates(&self, phases: &[&str]) -> Vec<usize> {
-        // A tombstone's string projection is empty. Preserve that behavior
-        // even for an explicit empty phase, without indexing dead entries.
+    pub(crate) fn candidates_buf(&self, phases: &[&str]) -> CandBuf {
+        let mut result = CandBuf::new();
         if phases.contains(&"") {
-            return self
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| phases.contains(&e.rule().phase.as_ref()).then_some(i))
-                .collect();
+            for (i, e) in self.iter().enumerate() {
+                if phases.contains(&e.rule().phase.as_ref()) {
+                    result.push(i);
+                }
+            }
+            return result;
         }
-        let mut result = Vec::new();
         for &p in phases {
-            result.extend(
-                self.phase_slots(p)
-                    .iter()
-                    .copied()
-                    .filter(|&i| self[i].rule().phase.as_ref() == p),
-            );
+            for &i in self.phase_slots(p) {
+                if self[i].rule().phase.as_ref() == p {
+                    result.push(i);
+                }
+            }
         }
         if phases.len() > 1 {
-            result.sort_unstable();
-            result.dedup();
+            result.dedup_sorted();
         }
         result
+    }
+    #[cfg(test)]
+    pub(crate) fn candidates(&self, phases: &[&str]) -> Vec<usize> {
+        self.candidates_buf(phases).to_vec()
     }
 }
 impl Index<usize> for Enchantments {

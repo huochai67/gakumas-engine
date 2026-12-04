@@ -19,6 +19,7 @@ struct Table {
 struct Form {
     row: usize,
     costs: Option<BaseCosts>,
+    play_trigger: Option<usize>,
     custom: usize,
     plays: Range<usize>,
     effects: OnceLock<Cell>,
@@ -26,6 +27,123 @@ struct Form {
     // The ordered captured operands can include structured grow rows, not just IDs.
     // Use the borrowed slice on hits: no JSON key formatting or effect-tree clones.
     captured: RwLock<HashMap<i32, HashMap<Box<[Cell]>, Arc<Cell>>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ClauseKind {
+    BlockUp,
+    NoBlock,
+    CardPlayAggressiveUp,
+    LessonBuff,
+    ParameterBuff,
+    StaminaConsumptionDown,
+    Review,
+    Stamina,
+    NoStance,
+    ConcentrationUp,
+    PreservationUp,
+    FullPowerUp,
+    OverPreservationUp,
+    ReviewUp,
+    FullPowerPointUp,
+    FullPowerPointGetSumUp,
+    ParameterBuffMultiplePerTurnUp,
+    TurnProgressUp,
+    RemainingTurn,
+    StanceChangeCountUp,
+    ConcentrationChangeCountUp,
+    PreservationChangeCountUp,
+    FullPowerChangeCountUp,
+    DebuffCountUp,
+    StaminaLessMultiple,
+    StaminaUpMultiple,
+    ConditionThresholdMultiple,
+    CardSearchCountUp,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledClause {
+    pub(crate) kind: ClauseKind,
+    pub(crate) need: i32,
+    pub(crate) negated: bool,
+    pub(crate) less: bool,
+    pub(crate) search_idx: Option<usize>,
+}
+
+fn compile_trigger_clauses(row: &Cell, search_by_id: &HashMap<Arc<str>, usize>) -> Box<[CompiledClause]> {
+    arr(&row["fieldStatusTypes"])
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| {
+            let kind_str = tail(s(ty));
+            let v = &row["fieldStatusValues"][i];
+            let presence = matches!(
+                kind_str,
+                "NoStance"
+                    | "NoBlock"
+                    | "ConcentrationUp"
+                    | "PreservationUp"
+                    | "FullPowerUp"
+                    | "OverPreservationUp"
+                    | "ParameterBuff"
+                    | "StaminaConsumptionDown"
+            );
+            let need = if v.is_null() || (presence && n(v) == 0) {
+                1
+            } else {
+                n(v)
+            };
+            let kind = match kind_str {
+                "BlockUp" => ClauseKind::BlockUp,
+                "NoBlock" => ClauseKind::NoBlock,
+                "CardPlayAggressiveUp" => ClauseKind::CardPlayAggressiveUp,
+                "LessonBuff" | "LessonBuffUp" => ClauseKind::LessonBuff,
+                "ParameterBuffUp" | "ParameterBuff" => ClauseKind::ParameterBuff,
+                "StaminaConsumptionDown" => ClauseKind::StaminaConsumptionDown,
+                "Review" => ClauseKind::Review,
+                "Stamina" => ClauseKind::Stamina,
+                "NoStance" => ClauseKind::NoStance,
+                "ConcentrationUp" => ClauseKind::ConcentrationUp,
+                "PreservationUp" => ClauseKind::PreservationUp,
+                "FullPowerUp" => ClauseKind::FullPowerUp,
+                "OverPreservationUp" => ClauseKind::OverPreservationUp,
+                "ReviewUp" => ClauseKind::ReviewUp,
+                "FullPowerPointUp" => ClauseKind::FullPowerPointUp,
+                "FullPowerPointGetSumUp" => ClauseKind::FullPowerPointGetSumUp,
+                "ParameterBuffMultiplePerTurnUp" => ClauseKind::ParameterBuffMultiplePerTurnUp,
+                "TurnProgressUp" => ClauseKind::TurnProgressUp,
+                "RemainingTurn" => ClauseKind::RemainingTurn,
+                "StanceChangeCountUp" => ClauseKind::StanceChangeCountUp,
+                "ConcentrationChangeCountUp" => ClauseKind::ConcentrationChangeCountUp,
+                "PreservationChangeCountUp" => ClauseKind::PreservationChangeCountUp,
+                "FullPowerChangeCountUp" => ClauseKind::FullPowerChangeCountUp,
+                "DebuffCountUp" => ClauseKind::DebuffCountUp,
+                "StaminaLessMultiple" => ClauseKind::StaminaLessMultiple,
+                "StaminaUpMultiple" => ClauseKind::StaminaUpMultiple,
+                "ConditionThresholdMultiple" => ClauseKind::ConditionThresholdMultiple,
+                "CardSearchCountUp" => ClauseKind::CardSearchCountUp,
+                _ => ClauseKind::Unknown,
+            };
+            let negated = s(&row["fieldStatusCheckTypes"][i]).ends_with("_Not");
+            let less = kind_str == "RemainingTurn"
+                || kind_str.ends_with("LessMultiple")
+                || kind_str.ends_with("Less");
+            let search_id = s(&row["fieldStatusProduceCardSearchIds"][i]);
+            let search_idx = if matches!(kind, ClauseKind::CardSearchCountUp) && !search_id.is_empty() {
+                search_by_id.get(search_id).copied()
+            } else {
+                None
+            };
+            CompiledClause {
+                kind,
+                need,
+                negated,
+                less,
+                search_idx,
+            }
+        })
+        .collect()
 }
 struct Forms {
     first: i32,
@@ -104,6 +222,8 @@ pub struct Master {
     programs: Box<[EffectProgram]>,
     search_table: Table,
     search_filters: Box<[CardFilter]>,
+    trigger_table: Table,
+    trigger_clauses: Box<[Box<[CompiledClause]>]>,
     item_table: Table,
     item_programs: Box<[EffectProgram]>,
     // Dense execution spans omit missing references. The source plays remain
@@ -118,6 +238,7 @@ pub struct Master {
     // None means that the enchant ID alone does not identify a use limit.
     item_uses_by_enchant: HashMap<Arc<str>, Option<i32>>,
     pub(crate) rules: Cell,
+    pub(crate) cache_id: u64,
     empty_custom: Cell,
     pub(crate) selection: OnceLock<crate::selection::SelectionTables>,
     boundary_only_full_power: OnceLock<bool>,
@@ -265,6 +386,12 @@ impl Master {
         let item_table = tables.remove("ProduceItemEffect").unwrap();
         let search_table = tables.remove("ProduceCardSearch").unwrap();
         let search_filters = search_table.rows.iter().map(CardFilter::compile).collect();
+        let trigger_table = tables.remove("ProduceExamTrigger").unwrap();
+        let trigger_clauses = trigger_table
+            .rows
+            .iter()
+            .map(|r| compile_trigger_clauses(r, &search_table.by_id))
+            .collect();
         let (grows, path_by_id) = GrowCatalog::import(
             &tables["ProduceCardGrowEffect"].rows,
             &tables["ProduceCardCustomize"].rows,
@@ -314,9 +441,18 @@ impl Master {
                     .get(s(&p["produceExamEffectId"]))
                     .copied()
             }));
+            let play_trigger = {
+                let tid = s(&row["playProduceExamTriggerId"]);
+                if tid.is_empty() {
+                    None
+                } else {
+                    trigger_table.by_id.get(tid).copied()
+                }
+            };
             forms.push(Form {
                 row: i,
                 costs: BaseCosts::compile(row),
+                play_trigger,
                 plays: start..play_indices.len(),
                 custom,
                 effects: OnceLock::new(),
@@ -342,12 +478,16 @@ impl Master {
                 .and_modify(|common| { if *common != Some(uses) { *common = None; } })
                 .or_insert(Some(uses));
         }
+        static NEXT_MASTER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let cache_id = NEXT_MASTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             card_table,
             effect_table,
             programs,
             search_table,
             search_filters,
+            trigger_table,
+            trigger_clauses,
             play_indices: play_indices.into_boxed_slice(),
             forms: forms.into_boxed_slice(),
             cards,
@@ -360,6 +500,7 @@ impl Master {
             item_programs,
             tables,
             rules: pack["rules"].take(),
+            cache_id,
             empty_custom: data!({"effects":[],"candidates":[],"modifiers":[],"ambiguous":false}),
             selection: OnceLock::new(),
             boundary_only_full_power: OnceLock::new(),
@@ -370,6 +511,7 @@ impl Master {
             "ProduceCard" => Some(&self.card_table),
             "ProduceExamEffect" => Some(&self.effect_table),
             "ProduceCardSearch" => Some(&self.search_table),
+            "ProduceExamTrigger" => Some(&self.trigger_table),
             "ProduceItemEffect" => Some(&self.item_table),
             _ => self.tables.get(name),
         }
@@ -410,7 +552,7 @@ impl Master {
                     matches!(k, "id" | "effectType" | "EffectType") || !mentions(v, &ids)
                 }))
             });
-            effects_safe && [&self.card_table, &self.item_table, &self.search_table].into_iter().chain(self.tables.values())
+            effects_safe && [&self.card_table, &self.item_table, &self.search_table, &self.trigger_table].into_iter().chain(self.tables.values())
                 .all(|table| table.rows.iter().all(|row| !mentions(row, &ids)))
         })
     }
@@ -470,6 +612,38 @@ impl Master {
         self.form(card.id(), card.upgrade_count())
             .and_then(|f| f.costs)
             .unwrap_or_else(|| BaseCosts::missing(card))
+    }
+    #[inline]
+    pub(crate) fn play_trigger_index(&self, id: &str, up: i32) -> Option<usize> {
+        self.form(id, up).and_then(|f| f.play_trigger)
+    }
+    #[inline]
+    pub(crate) fn trigger_index(&self, id: &str) -> Option<usize> {
+        self.trigger_table.by_id.get(id).copied()
+    }
+    #[inline]
+    pub(crate) fn trigger_clauses(&self, idx: usize) -> &[CompiledClause] {
+        &self.trigger_clauses[idx]
+    }
+    #[inline]
+    pub(crate) fn search_view_at(&self, idx: usize) -> SearchView<'_> {
+        self.search_filters[idx].bind(&self.search_table.rows[idx])
+    }
+    #[inline]
+    pub(crate) fn search_row_index(&self, row: &Cell) -> Option<usize> {
+        let len = self.search_table.rows.len();
+        if len == 0 {
+            return None;
+        }
+        let base = self.search_table.rows.as_ptr() as usize;
+        let ptr = row as *const Cell as usize;
+        let stride = std::mem::size_of::<Cell>();
+        let diff = ptr.checked_sub(base)?;
+        if diff < len * stride && diff % stride == 0 {
+            Some(diff / stride)
+        } else {
+            None
+        }
     }
     /// Base form has an explicit unconditional, recurring extra-play effect. A
     /// search hint only: the actual instance, costs and other effects still execute.
@@ -569,7 +743,11 @@ impl Master {
         }
     }
     pub fn trigger(&self, id: &str) -> &Cell {
-        self.row("ProduceExamTrigger", id)
+        self.trigger_table
+            .by_id
+            .get(id)
+            .map(|&i| &self.trigger_table.rows[i])
+            .unwrap_or(&Cell::Null)
     }
     pub fn search(&self, id: &str) -> &Cell {
         self.row("ProduceCardSearch", id)
@@ -616,6 +794,24 @@ impl Master {
         indices
             .iter()
             .map(move |&i| programs[i].bind(&table.rows[i]))
+    }
+    pub(crate) fn drink_timing_class(&self, id: &str) -> u8 {
+        let mut has_setup = false;
+        let mut has_finite_mult = false;
+        let mut has_encore = false;
+        for ef in self.consumable_effect_views(id, true) {
+            let row = ef.as_row();
+            let turns = n(&row["effectTurn"]);
+            let val = n(&row["effectValue1"]);
+            match tail(ef.ty()) {
+                "ExamReview" | "ExamLessonBuff" | "ExamFullPowerPoint" if val > 0 => has_setup = true,
+                "ExamStatusEnchant" if turns < 0 => has_setup = true,
+                "ExamLessonValueMultiple" if turns > 0 => has_finite_mult = true,
+                "ExamCardSearchEffectPlayCountBuff" | "ExamParameterBuffMultiplePerTurn" => has_encore = true,
+                _ => {}
+            }
+        }
+        if has_setup { 0 } else if has_finite_mult { 1 } else if has_encore { 2 } else { 0 }
     }
     pub(crate) fn item_enchant_grants(&self, item: &str) -> impl Iterator<Item = (&str, i32)> {
         let indices = self.item_effects.get(item).map(|list| list.indices.as_ref()).unwrap_or_default();

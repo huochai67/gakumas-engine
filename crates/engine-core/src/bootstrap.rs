@@ -206,7 +206,9 @@ impl Engine {
             if let Some(d) = e.drinks.iter_mut().find(|d| d.id() == id) {
                 d.uses += 1;
             } else {
-                e.drinks.push(Drink::new(row)?);
+                let mut d = Drink::new(row)?;
+                d.timing_class = e.master.drink_timing_class(d.id());
+                e.drinks.push(d);
             }
         }
         let snap = data!({"snapshot":true,"tickOnGrant":true});

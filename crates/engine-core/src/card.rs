@@ -55,6 +55,30 @@ impl WireField for Option<Arc<Vec<Cell>>> {
 type Text = Option<Arc<str>>;
 type List = Option<Arc<Vec<Cell>>>;
 
+pub(crate) const CARD_FLAG_TRB: u8 = 1;
+pub(crate) const CARD_FLAG_ACT: u8 = 2;
+pub(crate) const CARD_FLAG_MEN: u8 = 4;
+
+#[inline]
+fn compute_id_meta(id: &str) -> (u64, u8) {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let mut flags = 0u8;
+    if id.contains("-trb-") || id.contains("-acc-") {
+        flags |= CARD_FLAG_TRB;
+    }
+    if id.contains("-act-") {
+        flags |= CARD_FLAG_ACT;
+    }
+    if id.contains("-men-") {
+        flags |= CARD_FLAG_MEN;
+    }
+    (h, flags)
+}
+
 macro_rules! card_fields {
     ($($key:ident $field:ident : $ty:ty = $wire:literal),+ $(,)?) => {
         #[derive(Clone, Copy)]
@@ -69,6 +93,8 @@ macro_rules! card_fields {
             present: u32,
             exceptional: u32,
             object: bool,
+            id_flags: u8,
+            id_hash: u64,
             residual: Cell,
             // Hosted names the grant on every selected copy, even if it has no matching operand.
             // This is evidence, not part of the native card payload or the payout loop.
@@ -98,6 +124,9 @@ macro_rules! card_fields {
                     if let Some(v) = unusual { rest.push((name, v)); }
                 }
                 if !rest.is_empty() { card.residual = Cell::Object(Fields::from_entries(&mut rest)); }
+                let (h, fl) = compute_id_meta(card.id.as_deref().unwrap_or(""));
+                card.id_hash = h;
+                card.id_flags = fl;
                 card
             }
             pub fn to_cell(&self) -> Cell {
@@ -134,6 +163,46 @@ card_fields! {
 }
 
 impl Card {
+    /// Sound gameplay equivalence for exact-tail symmetry pruning: ignores only
+    /// per-copy identity/label metadata (`uid`, `guid`, `name`), requiring every
+    /// physical card modifier, upgrade, grow, cost, and residual field to match.
+    pub(crate) fn is_equivalent_for_play(&self, other: &Card) -> bool {
+        if self.id_hash != other.id_hash
+            || self.upgrade_count != other.upgrade_count
+            || self.id_flags != other.id_flags
+        {
+            return false;
+        }
+        let ignore = Key::Uid.bit() | Key::Guid.bit() | Key::Name.bit();
+        (self.present & !ignore) == (other.present & !ignore)
+            && (self.exceptional & !ignore) == (other.exceptional & !ignore)
+            && self.object == other.object
+            && self.id == other.id
+            && self.customize_count == other.customize_count
+            && self.path == other.path
+            && self.base_up == other.base_up
+            && self.effect_levels == other.effect_levels
+            && self.stamina == other.stamina
+            && self.move_turn == other.move_turn
+            && self.lesson_value == other.lesson_value
+            && self.lesson_hits == other.lesson_hits
+            && self.custom_value == other.custom_value
+            && self.custom_hits == other.custom_hits
+            && self.custom_key == other.custom_key
+            && self.growth_key == other.growth_key
+            && self.growth_enchant == other.growth_enchant
+            && self.encore == other.encore
+            && self.hold_release == other.hold_release
+            && self.upgraded == other.upgraded
+            && self.added == other.added
+            && self.captured == other.captured
+            && self.dynamic == other.dynamic
+            && self.entry == other.entry
+            && self.supports == other.supports
+            && self.fresh == other.fresh
+            && self.custom == other.custom
+            && self.residual == other.residual
+    }
     pub fn guid_str(&self) -> Option<&str> {
         self.guid.as_deref()
     }
@@ -240,8 +309,25 @@ impl Card {
         }
         Cell::Object(Fields::from_entries(&mut out[..used]))
     }
+    #[inline]
     pub fn id(&self) -> &str {
         self.id.as_deref().unwrap_or("")
+    }
+    #[inline]
+    pub(crate) fn id_hash(&self) -> u64 {
+        self.id_hash
+    }
+    #[inline]
+    pub(crate) fn is_trouble(&self) -> bool {
+        self.id_flags & CARD_FLAG_TRB != 0
+    }
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.id_flags & CARD_FLAG_ACT != 0
+    }
+    #[inline]
+    pub(crate) fn is_mental(&self) -> bool {
+        self.id_flags & CARD_FLAG_MEN != 0
     }
     pub(crate) fn shared_id(&self) -> Option<Arc<str>> {
         self.id.clone()
@@ -371,6 +457,14 @@ impl Card {
     pub(crate) fn captured_ids(&self) -> Option<&[Cell]> {
         self.captured.as_deref().map(Vec::as_slice)
     }
+    #[inline]
+    pub(crate) fn captured_arc(&self) -> Option<&Arc<Vec<Cell>>> {
+        self.captured.as_ref()
+    }
+    #[inline]
+    pub(crate) fn id_arc(&self) -> Option<&Arc<str>> {
+        self.id.as_ref()
+    }
     pub fn dynamic_ids(&self) -> &[Cell] {
         self.dynamic.as_deref().map_or(&[], Vec::as_slice)
     }
@@ -435,11 +529,14 @@ impl Card {
         self.stamina
     }
     pub(crate) fn fresh(id: Arc<str>, up: i32) -> Self {
+        let (id_hash, id_flags) = compute_id_meta(&id);
         Self {
             object: true,
             id: Some(id),
             upgrade_count: up,
             fresh: true,
+            id_hash,
+            id_flags,
             present: Key::Id.bit()
                 | Key::UpgradeCount.bit()
                 | Key::Fresh.bit()
@@ -448,6 +545,7 @@ impl Card {
         }
     }
     pub(crate) fn created(id: &str, up: i32, row: &Cell) -> Self {
+        let (id_hash, id_flags) = compute_id_meta(id);
         let id: Arc<str> = id.into();
         let name = match &row["name"] {
             Cell::String(n) if !n.is_empty() => n.clone(),
@@ -460,6 +558,8 @@ impl Card {
             custom: true,
             upgrade_count: up,
             stamina: row_stamina(row),
+            id_hash,
+            id_flags,
             present: Key::Id.bit()
                 | Key::Name.bit()
                 | Key::Custom.bit()

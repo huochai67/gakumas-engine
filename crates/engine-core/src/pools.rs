@@ -172,6 +172,37 @@ impl<'a> SearchView<'a> {
 
 // Lottery tickets have only a master id and level until materialization. Evaluating a
 // ticket must not allocate a physical card, consume a UID or detach the live arena.
+struct FormMatchCacheEntry {
+    master_id: u64,
+    search_idx: u32,
+    upgrade: i32,
+    cust_gt0: bool,
+    card_id: Arc<str>,
+    captured: Option<Arc<Vec<Cell>>>,
+    matched: bool,
+}
+
+const FORM_MATCH_CACHE_SIZE: usize = 512;
+thread_local! {
+    static FORM_MATCH_CACHE: std::cell::RefCell<Box<[Option<FormMatchCacheEntry>]>> =
+        std::cell::RefCell::new(
+            (0..FORM_MATCH_CACHE_SIZE)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+}
+
+#[inline]
+fn str_hash_fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 fn matches_form(
     master: &Master,
     search: SearchView<'_>,
@@ -184,6 +215,83 @@ fn matches_form(
     if filter.0 == 0 {
         return Ok(true);
     }
+    // Cache pure master-row card-filter queries thread-locally (zero lock, zero HashMap).
+    let cache_key = if let Some(sidx) = master.search_row_index(row) {
+        let dyn_empty = physical.is_none_or(|c| c.dynamic_ids().is_empty());
+        let status_safe = !filter.has(CardFilter::STATUS)
+            || physical.is_none_or(|c| c.customize_count() == 0 && c.captured_ids().is_none_or(|a| a.is_empty()));
+        if dyn_empty && status_safe {
+            let cust_gt0 = filter.has(CardFilter::CUSTOMIZED)
+                && physical.is_some_and(|c| c.customize_count() > 0);
+            let cap_arc = if filter.has(CardFilter::EFFECT | CardFilter::GROUPS) {
+                physical.and_then(|c| c.captured_arc()).filter(|a| !a.is_empty())
+            } else {
+                None
+            };
+            let id_hash = physical.map_or_else(|| str_hash_fnv(id), Card::id_hash);
+            let cap_ptr = cap_arc.map_or(0usize, |a| Arc::as_ptr(a) as usize);
+            let slot = (master.cache_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (sidx as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                ^ id_hash
+                ^ ((upgrade as u64) << 10)
+                ^ ((cust_gt0 as u64) << 15)
+                ^ (cap_ptr as u64)) as usize
+                & (FORM_MATCH_CACHE_SIZE - 1);
+            let hit = FORM_MATCH_CACHE.with(|cache| {
+                let borrow = cache.borrow();
+                borrow[slot].as_ref().and_then(|e| {
+                    let cap_eq = match (&e.captured, cap_arc) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    };
+                    (e.master_id == master.cache_id
+                        && e.search_idx == sidx as u32
+                        && e.upgrade == upgrade
+                        && e.cust_gt0 == cust_gt0
+                        && cap_eq
+                        && e.card_id.as_ref() == id)
+                        .then_some(e.matched)
+                })
+            });
+            if let Some(m) = hit {
+                return Ok(m);
+            }
+            Some((sidx as u32, cust_gt0, cap_arc, slot))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let res = matches_form_uncached(master, search, id, upgrade, physical)?;
+    if let Some((sidx, cust_gt0, cap_arc, slot)) = cache_key {
+        let id_arc = physical
+            .and_then(|c| c.id_arc().cloned())
+            .unwrap_or_else(|| Arc::from(id));
+        FORM_MATCH_CACHE.with(|cache| {
+            cache.borrow_mut()[slot] = Some(FormMatchCacheEntry {
+                master_id: master.cache_id,
+                search_idx: sidx,
+                upgrade,
+                cust_gt0,
+                card_id: id_arc,
+                captured: cap_arc.cloned(),
+                matched: res,
+            });
+        });
+    }
+    Ok(res)
+}
+
+fn matches_form_uncached(
+    master: &Master,
+    search: SearchView<'_>,
+    id: &str,
+    upgrade: i32,
+    physical: Option<&Card>,
+) -> R<bool> {
+    let SearchView { row, filter } = search;
     let m = master.card(id, upgrade);
     if m.is_null() {
         return Ok(true);
@@ -351,7 +459,7 @@ impl Engine {
         }
     }
     fn visit_candidates<'m>(
-        &self,
+        &mut self,
         master: &'m Master,
         search: SearchView<'_>,
         range: &str,
@@ -374,33 +482,72 @@ impl Engine {
             if plan.is_empty() || plan == "Unknown" {
                 return Err("Random card pool requires the exam planType input".into());
             }
-            for ratio in arr(&master.row("ProduceCardPool", id)["produceCardRatios"]) {
-                let Some(id) = ratio_id(ratio).filter(|id| !id.is_empty()) else {
-                    continue;
-                };
-                let cid = id.as_ref();
-                let copies = if range.ends_with("Select") {
-                    1
-                } else {
-                    n(&ratio["ratio"]).max(0) as usize
-                };
-                if copies == 0 {
-                    continue;
-                }
-                let up = n(&ratio["upgradeCount"]);
-                let cp =
-                    s(&master.card(cid, up)["planType"]).trim_start_matches("ProducePlanType_");
-                if (cp != "Common" && cp != plan && !self.config.plan_whitelist.contains(cid))
-                    || self.config.card_blacklist.contains(cid)
-                {
-                    continue;
-                }
-                if matches_form(master, search, cid, up, None)?
-                    && (!upgrade_only || up == 0 && master.card_can_upgrade(cid, 0) == Some(true))
-                {
-                    visit(Candidate::Fresh { id, up }, copies);
-                }
+            let pool_row = master.row("ProduceCardPool", id);
+            let ratios = arr(&pool_row["produceCardRatios"]);
+            let is_select = range.ends_with("Select");
+            use std::cell::RefCell;
+            use std::collections::HashMap;
+            use std::rc::Rc;
+            type Key = (u64, u64, usize, usize, bool, bool);
+            thread_local! {
+                static FRESH_POOL_CACHE: RefCell<HashMap<Key, Rc<[(usize, i32, usize)]>>> =
+                    RefCell::new(HashMap::new());
             }
+            let key: Key = (
+                master.cache_id,
+                self.config.cache_id,
+                pool_row as *const Cell as usize,
+                search.row as *const Cell as usize,
+                is_select,
+                upgrade_only,
+            );
+            let cached = FRESH_POOL_CACHE.with_borrow(|m| m.get(&key).cloned());
+            let entries: Rc<[(usize, i32, usize)]> = if let Some(hit) = cached {
+                hit
+            } else {
+                let mut built = Vec::new();
+                for (ri, ratio) in ratios.iter().enumerate() {
+                    let Some(id) = ratio_id(ratio).filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    let cid = id.as_ref();
+                    let copies = if is_select {
+                        1
+                    } else {
+                        n(&ratio["ratio"]).max(0) as usize
+                    };
+                    if copies == 0 {
+                        continue;
+                    }
+                    let up = n(&ratio["upgradeCount"]);
+                    let cp = s(&master.card(cid, up)["planType"])
+                        .trim_start_matches("ProducePlanType_");
+                    if (cp != "Common" && cp != plan && !self.config.plan_whitelist.contains(cid))
+                        || self.config.card_blacklist.contains(cid)
+                    {
+                        continue;
+                    }
+                    if matches_form(master, search, cid, up, None)?
+                        && (!upgrade_only
+                            || up == 0 && master.card_can_upgrade(cid, 0) == Some(true))
+                    {
+                        built.push((ri, up, copies));
+                    }
+                }
+                let rc: Rc<[(usize, i32, usize)]> = Rc::from(built);
+                FRESH_POOL_CACHE.with_borrow_mut(|m| {
+                    if m.len() >= 512 {
+                        m.clear();
+                    }
+                    m.insert(key, Rc::clone(&rc));
+                });
+                rc
+            };
+            for &(ri, up, copies) in entries.iter() {
+                let id = ratio_id(&ratios[ri]).unwrap();
+                visit(Candidate::Fresh { id, up }, copies);
+            }
+            return Ok(true);
         } else {
             let target = has_text(position, "Target")
                 || has_text(position, "Self")
@@ -428,6 +575,12 @@ impl Engine {
             } else {
                 &["deck"]
             };
+            if piles.contains(&"deck") {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
+            if (self.x.deck_audit & crate::DECK_AUDIT_DREW) != 0 && piles.contains(&"hand") {
+                self.x.deck_audit |= crate::DECK_AUDIT_HAND_AFTER_DRAW;
+            }
             let playing = self
                 .x
                 .playing
@@ -471,7 +624,7 @@ impl Engine {
         self.candidates_in(SearchView::raw(row))
     }
     pub(crate) fn candidates_in(&mut self, search: SearchView<'_>) -> R<Vec<C>> {
-        let master = self.master.clone();
+        let master = self.pin_master();
         Ok(self
             .gather(&master, search, false, "", false)?
             .into_iter()
@@ -479,7 +632,7 @@ impl Engine {
             .collect())
     }
     pub fn search_count(&mut self, id: &str) -> R<i32> {
-        let master = self.master.clone();
+        let master = self.pin_master();
         let search = master.search_view(id);
         let row = search.row;
         let mut size = 0;
@@ -500,7 +653,7 @@ impl Engine {
         if id.is_empty() {
             return Ok(true);
         }
-        let master = self.master.clone();
+        let master = self.pin_master();
         let search = master.search_view(id);
         let row = search.row;
         if row.is_null() {
@@ -568,7 +721,7 @@ impl Engine {
         effect: &Cell,
         upgrade_only: bool,
     ) -> R<Vec<C>> {
-        let master = self.master.clone();
+        let master = self.pin_master();
         let search = master.search_view(id);
         let row = search.row;
         if s(&effect["effectType"]).ends_with("ExamCardMove")
@@ -924,12 +1077,14 @@ impl Engine {
     }
     pub fn refill_from_future(&mut self) {
         while self.pools.deck.is_empty() && !self.future_deck.is_empty() {
+            self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
             let mut layer = self.future_deck.remove(0);
             self.shuffle(&mut layer);
             self.pools.deck = layer;
         }
     }
     fn shuffle_deck(&mut self) {
+        self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
         let mut deck = std::mem::take(&mut self.pools.deck);
         self.shuffle(&mut deck);
         self.pools.deck = deck;
@@ -967,6 +1122,9 @@ impl Engine {
             }
             let take = (requested - drawn.len()).min(self.pools.deck.len());
             drawn.extend(self.pools.deck.drain(..take));
+        }
+        if !drawn.is_empty() {
+            self.x.deck_audit |= crate::DECK_AUDIT_DREW;
         }
         self.pools.hand.extend_from_slice(&drawn);
         if self.can_roll_arrival_support_upgrades() {
@@ -1008,7 +1166,7 @@ impl Engine {
         if card.move_effect_used_turn() == Some(self.turn.into()) {
             return Ok(());
         }
-        let master = self.master.clone();
+        let master = self.pin_master();
         let row = master.card(card.id(), card.upgrade_count());
         if s(&row["moveEffectTriggerType"]).strip_prefix("ProduceCardMoveEffectTriggerType_")
             != Some(trigger_type)
@@ -1041,6 +1199,9 @@ impl Engine {
         }
         if pending.is_empty() {
             return Ok(());
+        }
+        if trigger_type == "Hand" && (self.x.deck_audit & crate::DECK_AUDIT_DREW) != 0 {
+            self.x.deck_audit |= crate::DECK_AUDIT_HAND_AFTER_DRAW;
         }
         if trigger_type == "Hand" && defer {
             if !self.x.pending_hand_arrivals.contains(&c) {
@@ -1130,7 +1291,11 @@ impl Engine {
                 }
             }
             for &sc in &eligible {
-                if self.next_rand(1000) as i32 >= n(&sc["produceCardUpgradePermil"]) {
+                let prev_sup = self.x.in_support_upgrade_roll;
+                self.x.in_support_upgrade_roll = true;
+                let roll = self.next_rand(1000) as i32;
+                self.x.in_support_upgrade_roll = prev_sup;
+                if roll >= n(&sc["produceCardUpgradePermil"]) {
                     continue;
                 }
                 let sid = &sc["supportCardId"];
@@ -1153,6 +1318,9 @@ impl Engine {
         self.arm_card_growth(cards)
     }
     pub fn upgrade_hand(&mut self, search: &str, effect: &Cell) -> R {
+        if (self.x.deck_audit & crate::DECK_AUDIT_DREW) != 0 {
+            self.x.deck_audit |= crate::DECK_AUDIT_HAND_AFTER_DRAW;
+        }
         let cards = if search.is_empty() {
             self.pools
                 .hand
@@ -1179,6 +1347,9 @@ impl Engine {
         Ok(())
     }
     fn insert_deck_random(&mut self, cards: &[C]) {
+        if !cards.is_empty() {
+            self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+        }
         let bound = self.pools.deck.len() as u32;
         if let &[c] = cards {
             let i = self.next_rand(bound) as usize;
@@ -1263,14 +1434,25 @@ impl Engine {
         } else {
             cards
         };
+        let deck_before = self.pools.deck.len();
+        let hand_before = self.pools.hand.len();
         for p in PILES {
             self.pools.get_mut(p).retain(|c| !selected.contains(c));
+        }
+        if self.pools.deck.len() != deck_before {
+            self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+        }
+        if (self.x.deck_audit & crate::DECK_AUDIT_DREW) != 0 && self.pools.hand.len() != hand_before {
+            self.x.deck_audit |= crate::DECK_AUDIT_HAND_AFTER_DRAW;
         }
         for &c in selected {
             self.revert_support_upgrades(c)?;
         }
         let selected = if has_text(position, "Hand") {
             let n = self.hand_slots().min(selected.len());
+            if n < selected.len() {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
             self.pools.deck.splice(..0, selected[n..].iter().copied());
             &selected[..n]
         } else {
@@ -1303,8 +1485,14 @@ impl Engine {
         } else if has_text(position, "DeckRandom") {
             self.insert_deck_random(selected);
         } else if has_text(position, "DeckTop") || has_text(position, "DeckFirst") {
+            if !selected.is_empty() {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
             self.pools.deck.splice(..0, selected.iter().copied());
         } else {
+            if !selected.is_empty() {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
             self.pools.deck.extend_from_slice(selected);
         }
         Ok(())
@@ -1368,10 +1556,16 @@ impl Engine {
             self.insert_deck_random(cards);
         } else if has_text(position, "Hand") {
             let fit = self.hand_slots().min(cards.len());
+            if fit < cards.len() {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
             self.pools.deck.splice(..0, cards[fit..].iter().copied());
             self.pools.hand.extend_from_slice(&cards[..fit]);
             return fit;
         } else if has_text(position, "DeckFirst") || has_text(position, "DeckTop") {
+            if !cards.is_empty() {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
             self.pools.deck.splice(..0, cards.iter().copied());
         } else if has_text(position, "Grave") {
             self.pools.grave.extend_from_slice(cards);
@@ -1380,6 +1574,9 @@ impl Engine {
         } else if has_text(position, "Hold") {
             self.pools.hold.extend_from_slice(cards);
         } else {
+            if !cards.is_empty() {
+                self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
+            }
             self.pools.deck.extend_from_slice(cards);
         }
         0
@@ -1402,7 +1599,7 @@ impl Engine {
         } else {
             position
         };
-        let master = self.master.clone();
+        let master = self.pin_master();
         let row = master.card(id, up.max(0));
         let up = if row.is_null() { 0 } else { up.max(0) };
         let guid = self.take_created_guid(id, up, pos)?;
@@ -1438,7 +1635,7 @@ impl Engine {
             self.create_card_by_id(id, pos, up)?;
             return Ok(());
         }
-        let master = self.master.clone();
+        let master = self.pin_master();
         let row = master.card(id, up);
         if row.is_null() {
             return Err(format!("Cannot create card without master row: {id}#{up}"));
@@ -1510,7 +1707,7 @@ impl Engine {
             if self.card(dest).has_support_upgrades() {
                 self.revert_support_upgrades(dest)?;
             }
-            let master = self.master.clone();
+            let master = self.pin_master();
             let card = self.card_mut(dest);
             let up = card.upgrade_count();
             let row = master.card(card.id(), up);

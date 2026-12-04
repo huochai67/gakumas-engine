@@ -377,7 +377,6 @@ impl Engine {
         gate: Gate<'_>,
     ) -> R<Option<bool>> {
         native_span!(Trigger);
-        let master = Arc::clone(&self.master);
         let mut met = true;
         for TriggerClause {
             kind,
@@ -388,6 +387,7 @@ impl Engine {
         {
             let need = f64::from(need);
             let have = if kind == "CardSearchCountUp" {
+                let master = self.pin_master();
                 let search = master.search_view(search_id);
                 if search.row.is_null() {
                     0.0
@@ -416,6 +416,76 @@ impl Engine {
         }
         Ok(Some(met))
     }
+    pub(crate) fn check_compiled_trigger(&mut self, trigger_idx: usize, gate: Gate<'_>) -> R<bool> {
+        use crate::master::ClauseKind;
+        native_span!(Trigger);
+        let len = self.master.trigger_clauses(trigger_idx).len();
+        let mut met = true;
+        for i in 0..len {
+            let cl = self.master.trigger_clauses(trigger_idx)[i];
+            let need = f64::from(cl.need);
+            let have = match cl.kind {
+                ClauseKind::CardSearchCountUp => {
+                    if let Some(sidx) = cl.search_idx {
+                        let master = self.pin_master();
+                        let search = master.search_view_at(sidx);
+                        self.candidates_in(search)?.len() as f64
+                    } else {
+                        0.0
+                    }
+                }
+                ClauseKind::Unknown => return Ok(true),
+                _ => {
+                    let kind_str = match cl.kind {
+                        ClauseKind::BlockUp => "BlockUp",
+                        ClauseKind::NoBlock => "NoBlock",
+                        ClauseKind::CardPlayAggressiveUp => "CardPlayAggressiveUp",
+                        ClauseKind::LessonBuff => "LessonBuff",
+                        ClauseKind::ParameterBuff => "ParameterBuff",
+                        ClauseKind::StaminaConsumptionDown => "StaminaConsumptionDown",
+                        ClauseKind::Review => "Review",
+                        ClauseKind::Stamina => "Stamina",
+                        ClauseKind::NoStance => "NoStance",
+                        ClauseKind::ConcentrationUp => "ConcentrationUp",
+                        ClauseKind::PreservationUp => "PreservationUp",
+                        ClauseKind::FullPowerUp => "FullPowerUp",
+                        ClauseKind::OverPreservationUp => "OverPreservationUp",
+                        ClauseKind::ReviewUp => "ReviewUp",
+                        ClauseKind::FullPowerPointUp => "FullPowerPointUp",
+                        ClauseKind::FullPowerPointGetSumUp => "FullPowerPointGetSumUp",
+                        ClauseKind::ParameterBuffMultiplePerTurnUp => "ParameterBuffMultiplePerTurnUp",
+                        ClauseKind::TurnProgressUp => "TurnProgressUp",
+                        ClauseKind::RemainingTurn => "RemainingTurn",
+                        ClauseKind::StanceChangeCountUp => "StanceChangeCountUp",
+                        ClauseKind::ConcentrationChangeCountUp => "ConcentrationChangeCountUp",
+                        ClauseKind::PreservationChangeCountUp => "PreservationChangeCountUp",
+                        ClauseKind::FullPowerChangeCountUp => "FullPowerChangeCountUp",
+                        ClauseKind::DebuffCountUp => "DebuffCountUp",
+                        ClauseKind::StaminaLessMultiple => "StaminaLessMultiple",
+                        ClauseKind::StaminaUpMultiple => "StaminaUpMultiple",
+                        ClauseKind::ConditionThresholdMultiple => "ConditionThresholdMultiple",
+                        ClauseKind::CardSearchCountUp | ClauseKind::Unknown => unreachable!(),
+                    };
+                    match self.field_status_with_gate(kind_str, gate) {
+                        Some(v) => v,
+                        None => return Ok(true),
+                    }
+                }
+            };
+            met &= if cl.negated {
+                if need > 0.0 {
+                    have < need
+                } else {
+                    have <= 0.0
+                }
+            } else if cl.less {
+                have <= need
+            } else {
+                have >= need
+            };
+        }
+        Ok(met)
+    }
     pub fn trigger_condition_met(&mut self, row: &Cell, gates: Option<&Cell>) -> R<bool> {
         self.trigger_at(row, Gate::Captured(gates.unwrap_or(&Cell::Null)))
     }
@@ -427,21 +497,26 @@ impl Engine {
         self.play_condition_with(card, &mods)
     }
     pub(crate) fn play_condition_with(&mut self, card: C, mods: &Cell) -> R<bool> {
-        let c = self.card(card);
-        let base = self.master.card(c.id(), c.upgrade_count());
-        let swapped = arr(&mods["modifiers"])
-            .iter()
-            .find(|m| s(&m["growType"]).ends_with("PlayTriggerChange"))
-            .map(|m| s(&m["triggerId"]))
-            .filter(|id| !id.is_empty());
-        let id = swapped.unwrap_or_else(|| s(&base["playProduceExamTriggerId"]));
-        if id.is_empty() {
+        let mod_list = arr(&mods["modifiers"]);
+        let swapped = if mod_list.is_empty() {
+            None
+        } else {
+            mod_list
+                .iter()
+                .find(|m| s(&m["growType"]).ends_with("PlayTriggerChange"))
+                .map(|m| s(&m["triggerId"]))
+                .filter(|id| !id.is_empty())
+        };
+        let trigger_idx = if let Some(id) = swapped {
+            self.master.trigger_index(id)
+        } else {
+            let c = self.card(card);
+            self.master.play_trigger_index(c.id(), c.upgrade_count())
+        };
+        let Some(idx) = trigger_idx else {
             return Ok(true);
-        }
-        // Hold only this immutable trigger across a mutable (possibly random)
-        // search, not a reference count on the master shared by every worker.
-        let trigger = self.master.trigger(id).clone();
-        self.trigger_condition_met(&trigger, None)
+        };
+        self.check_compiled_trigger(idx, Gate::Captured(&Cell::Null))
     }
 
     pub fn register_enchant(&mut self, id: &str, opts: &Cell) -> R<Option<usize>> {
@@ -636,7 +711,6 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let master = Arc::clone(&self.master);
         if let Some(rule) = e
             .shared_rule()
             .filter(|r| r.clauses.is_some() && (event.gate.is_some() || r.has_negation))
@@ -667,6 +741,7 @@ impl Engine {
             "NoBlock" => self.block == 0,
             "BlockUp" => self.block >= need,
             "CardSearchCountUp" => {
+                let master = self.pin_master();
                 let search = master.search_view(e.rule().field_status_search_id.as_ref());
                 !search.row.is_null() && self.candidates_in(search)?.len() as i32 >= need
             }
@@ -778,7 +853,7 @@ impl Engine {
     pub(crate) fn fire_phase(&mut self, phases: &[&str], event: PhaseEvent<'_>) -> R {
         native_span!(Dispatch);
         // Capture the candidate list, then admit the whole batch before any payout.
-        let mut candidates = self.enchantments.candidates(phases);
+        let mut candidates = self.enchantments.candidates_buf(phases);
         if candidates.is_empty() {
             return Ok(());
         }
@@ -847,7 +922,7 @@ impl Engine {
         }
         candidates.truncate(len);
         if event.queue {
-            self.x.phase_queue.extend(candidates);
+            self.x.phase_queue.extend_from_slice(&candidates);
             return Ok(());
         }
         self.activate_batch(&candidates, true)
@@ -1096,7 +1171,7 @@ impl Engine {
     }
 
     fn grant_self_grows(&mut self, ids: &[Box<str>], card: C) -> R {
-        let master = Arc::clone(&self.master);
+        let master = self.pin_master();
         let pending = self.x.playing == Some(card);
         for gid in ids {
             let gid = gid.as_ref();
@@ -1132,7 +1207,7 @@ impl Engine {
         let card = rule.card;
         let deferred = std::mem::replace(&mut self.x.defer_score_limit, true);
         let prior = self.x.active_enchant.replace(i);
-        let master = Arc::clone(&self.master);
+        let master = self.pin_master();
         let result: R = (|| {
             for eff in &rule.effects {
                 if self.enchantments[i].is_null() {
@@ -1169,7 +1244,7 @@ impl Engine {
     }
 
     pub fn run_chain(&mut self, chain: &[Cell]) -> R {
-        let master = Arc::clone(&self.master);
+        let master = self.pin_master();
         let card = self.x.effect_source_card;
         for id in chain {
             if let Some(view) = master.effect_view(s(id)) {
@@ -1199,7 +1274,7 @@ impl Engine {
             return self.unmodeled(&format!("unsupported effect type {ty} (effect {id})"));
         }
         let prior_card = std::mem::replace(&mut self.x.effect_source_card, card);
-        let non_lesson = !ty.is_empty() && !self.is_lesson_value_effect(ty);
+        let non_lesson = eff.non_lesson_source();
         let prior_type = std::mem::replace(&mut self.x.non_lesson_source, non_lesson);
         let prior_reduced = std::mem::replace(&mut self.x.effect_stamina_reduced, false);
         let mut probe = (self.audit && self.limit_border > 0).then(|| self.snapshot(true));
@@ -1243,7 +1318,7 @@ impl Engine {
     // Items/drinks share executors, but their granted enchant lifetimes and
     // budgets differ. Drinking defers the score cap through the whole command.
     fn consume_effects(&mut self, id: &str, drink: bool, opts: &Cell) -> R {
-        let master = Arc::clone(&self.master);
+        let master = self.pin_master();
         for view in master.consumable_effect_views(id, drink) {
             let e = view.as_row();
             let ty = view.ty();
@@ -1428,7 +1503,7 @@ impl Engine {
         }
         let deferred = std::mem::replace(&mut self.x.defer_score_limit, true);
         self.x.in_scheduled = true;
-        let master = Arc::clone(&self.master);
+        let master = self.pin_master();
         let result = due.iter().try_for_each(|r| {
             self.x.scheduled_source = r.source.clone();
             self.apply_effect(r.effect.view(&master), self.x.playing, None)
@@ -1450,7 +1525,7 @@ impl Engine {
     }
     pub fn rearm_per_turn_gimmicks(&mut self) {
         self.x.gimmick_turn_fired.fill(false);
-        let config = Arc::clone(&self.config);
+        let config = self.pin_config();
         for (i, g) in config.turn_gimmicks.iter().enumerate() {
             if b(&g["rearmPerTurn"]) {
                 Self::set_hook_slot(
@@ -1597,7 +1672,7 @@ impl Engine {
             }
             Self::set_hook_slot(&mut self.x.gimmick_uses, i, Some(left - 1));
         }
-        let master = Arc::clone(&self.master);
+        let master = self.pin_master();
         if arr(&g["actions"]).is_empty() {
             return self.unmodeled("turn gimmick has no serialized actions");
         }
@@ -1664,7 +1739,7 @@ impl Engine {
         turn: i32,
         conditions: Option<&[Option<bool>]>,
     ) -> R {
-        let config = Arc::clone(&self.config);
+        let config = self.pin_config();
         for (i, g) in config.turn_gimmicks.iter().enumerate() {
             let when = g["when"]
                 .as_str()

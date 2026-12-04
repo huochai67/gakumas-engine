@@ -132,9 +132,27 @@ impl CardCosts {
     }
 }
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+struct CapturedCacheEntry {
+    master_id: u64,
+    up: i32,
+    count: i32,
+    card_id: Arc<str>,
+    key: Arc<Vec<Cell>>,
+    val: Rc<Cell>,
+}
+
+const CAPTURED_CACHE_SIZE: usize = 64;
+thread_local! {
+    static CAPTURED_CACHE: RefCell<Box<[Option<CapturedCacheEntry>]>> =
+        RefCell::new((0..CAPTURED_CACHE_SIZE).map(|_| None).collect::<Vec<_>>().into_boxed_slice());
+}
+
 pub(crate) enum Operands {
     Empty,
-    Shared(Arc<Cell>),
+    Local(Rc<Cell>),
     Owned(Cell),
 }
 impl std::ops::Deref for Operands {
@@ -142,7 +160,7 @@ impl std::ops::Deref for Operands {
     fn deref(&self) -> &Cell {
         match self {
             Self::Empty => &Cell::Null,
-            Self::Shared(v) => v,
+            Self::Local(v) => v,
             Self::Owned(v) => v,
         }
     }
@@ -165,12 +183,57 @@ impl Engine {
     pub(crate) fn custom_operands(&self, c: C) -> R<Operands> {
         native_span!(Custom);
         let card = self.card(c);
-        match card.captured_ids() {
+        match card.captured_arc() {
             Some(ids) if ids.is_empty() => Ok(Operands::Empty),
-            Some(ids) => self.captured_modifiers(card, ids).map(Operands::Shared),
+            Some(ids) => self.captured_modifiers_local(card, ids).map(Operands::Local),
             None if card.customize_count() == 0 => Ok(Operands::Empty),
             None => self.uncaptured_modifiers(card, false).map(Operands::Owned),
         }
+    }
+    fn captured_modifiers_local(&self, card: &Card, captured: &Arc<Vec<Cell>>) -> R<Rc<Cell>> {
+        let master_id = self.master.cache_id;
+        let up = card.upgrade_count();
+        let count = card.customize_count();
+        let id = card.id();
+        let ptr = Arc::as_ptr(captured) as usize;
+        let slot = (master_id
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (ptr as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ card.id_hash()
+            ^ ((up as u64) << 8)
+            ^ (count as u64)) as usize
+            & (CAPTURED_CACHE_SIZE - 1);
+        let hit = CAPTURED_CACHE.with(|cache| {
+            let borrow = cache.borrow();
+            borrow[slot].as_ref().and_then(|e| {
+                (e.master_id == master_id
+                    && e.up == up
+                    && e.count == count
+                    && Arc::ptr_eq(&e.key, captured)
+                    && e.card_id.as_ref() == id)
+                    .then(|| Rc::clone(&e.val))
+            })
+        });
+        if let Some(val) = hit {
+            return Ok(val);
+        }
+        let shared = self.captured_modifiers(card, captured.as_slice())?;
+        let local = Rc::new((*shared).clone());
+        let id_arc = card
+            .id_arc()
+            .cloned()
+            .unwrap_or_else(|| Arc::from(id));
+        CAPTURED_CACHE.with(|cache| {
+            cache.borrow_mut()[slot] = Some(CapturedCacheEntry {
+                master_id,
+                up,
+                count,
+                card_id: id_arc,
+                key: Arc::clone(captured),
+                val: Rc::clone(&local),
+            });
+        });
+        Ok(local)
     }
     fn captured_modifiers(&self, card: &Card, captured: &[Cell]) -> R<Arc<Cell>> {
         let id = card.id();
@@ -392,7 +455,7 @@ impl Engine {
                 }
             }
             "EffectAdd" => {
-                let master = Arc::clone(&self.master);
+                let master = self.pin_master();
                 if let Some(effect) = master.effect_view(s(&m["effectId"])) {
                     self.apply_effect(effect, Some(c), None)?;
                 }
@@ -444,7 +507,7 @@ impl Engine {
         let Some(entries) = entry_grows.as_object() else {
             return Ok(());
         };
-        let master = self.master.clone();
+        let master = self.pin_master();
         for (item, entry) in entries {
             let ids = arr(&entry["growIds"]);
             if ids.is_empty() {
@@ -574,7 +637,7 @@ impl Engine {
                 }
             }
         }
-        let master = self.master.clone();
+        let master = self.pin_master();
         for st in arr(status_effects) {
             let id = s(&st["triggerId"]);
             let tr = master.trigger(id);
@@ -614,7 +677,7 @@ impl Engine {
         self.x.setup_dynamic_grows_from_initial = initial.is_some();
         let pool: Vec<_> = self.live_grow_cards().collect();
         let mut seen = HashSet::new();
-        let master = self.master.clone();
+        let master = self.pin_master();
         for c in pool {
             if !seen.insert(c) {
                 continue;
@@ -667,7 +730,7 @@ impl Engine {
         effect_row: &Cell,
         snapshot: bool,
     ) -> R {
-        let master = self.master.clone();
+        let master = self.pin_master();
         let pool = if effect_row.is_null() {
             self.candidates_in(master.search_view(search))?
         } else {
@@ -873,11 +936,14 @@ impl Engine {
         let mut fixed = None;
         let hosted = self.config.hosted_audition;
         if is_stamina && self.has("cardCostFix") {
-            for (i, st) in self.statuses.clone().iter().enumerate() {
+            let n_st = self.statuses.len();
+            for i in 0..n_st {
+                let st = &self.statuses[i];
                 if !st.is_kind("cardCostFix") || (st.uses_truthy() && st.used() >= st.uses()) {
                     continue;
                 }
-                if self.matches_search(c, st.search_id())? {
+                let sid = st.search_id().to_owned();
+                if self.matches_search(c, &sid)? {
                     fixed = Some(i);
                     break;
                 }
