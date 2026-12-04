@@ -5,6 +5,7 @@ use crate::model::next_rand;
 mod belief;
 mod drink_timing;
 pub(crate) mod endgame;
+pub mod opening_market;
 mod prefix_reuse;
 use prefix_reuse::fixed_reused;
 pub mod public_tree;

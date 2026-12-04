@@ -5,13 +5,16 @@ use super::*;
 mod bridge;
 mod corpus_prior;
 pub use corpus_prior::CorpusPrior;
+mod credit;
 mod duel;
 mod frontier;
+mod leaf_tail;
 #[cfg(feature = "route-ledger")]
 mod ledger;
 mod teacher_policy;
 mod turn_race;
 mod waypoints;
+pub mod work_probe;
 
 pub struct RouteResult {
     pub commands: Vec<RecordedCommand>,
@@ -827,6 +830,8 @@ fn improve_lanes<const GROUPS: usize>(
                 teacher_policy::search(base, legal, end, tape, g, teacher_policy::Prior::Menu)
             } else if let Some(g) = restart_teacher {
                 teacher_policy::restarts(base, legal, g, tape, end)
+            } else if let Some(g) = fortified {
+                work_probe::fortified::narrow_seed(base, legal, g, tape, end)
             } else if let Some(prior) = corpus {
                 corpus_prior::search(base, legal, end, tape, level.clamp(1, 2), inner.clamp(4, 32), [0.8, 1.0, 1.2][ti % 3], prior)
             } else if ti % 8 == 0 && threads > 1 {
