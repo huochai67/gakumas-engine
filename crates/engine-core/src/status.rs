@@ -623,6 +623,92 @@ impl StatusList {
     pub fn to_cell(&self) -> Cell {
         Cell::array(self.iter().map(Status::to_cell).collect())
     }
+    /// Sound 128-bit fingerprint of the status list: order-preserving WITHIN each `Kind`
+    /// (preserving `f32` multiple summation & finite charge consumption order) and order-independent
+    /// ACROSS distinct `Kind`s so commuting plays/drinks that add different buff types merge cleanly.
+    pub(crate) fn exact_hash(&self) -> Option<(u64, u64)> {
+        #[inline(always)]
+        fn mix1(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15)).rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb)
+        }
+        #[inline(always)]
+        fn mix2(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x517c_c1b7_2722_0a95)).rotate_left(31).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        }
+        let mut per_kind = [(0u64, 0u64); Kind::End as usize];
+        let mut active_mask = 0u64;
+        let mut other_h1 = 0x243f_6a88_85a3_08d3u64;
+        let mut other_h2 = 0x1319_8a2e_0370_7344u64;
+        let mut other_n = 0u64;
+
+        for row in self.iter() {
+            if row.extra.is_some() || row.irregular != 0 {
+                return None;
+            }
+            let sid_h = match &row.search_id {
+                SearchId::Null => 0u64,
+                SearchId::Text(s) => {
+                    let mut sh = 0xcbf29ce484222325u64;
+                    for &b in s.as_bytes() { sh = (sh ^ b as u64).wrapping_mul(0x100000001b3); }
+                    sh
+                }
+                SearchId::Other(_) => return None,
+            };
+            let name_h = |nm: &Name| -> u64 {
+                match nm {
+                    Name::Absent => 0,
+                    Name::Known(k) => (*k as u64) + 1,
+                    Name::Other(s) => {
+                        let mut sh = 0x8422_2325_cbf2_9ce4u64;
+                        for &b in s.as_bytes() { sh = (sh ^ b as u64).wrapping_mul(0x100000001b3); }
+                        sh | (1u64 << 63)
+                    }
+                }
+            };
+            let a = name_h(&row.id);
+            let b = name_h(&row.kind);
+            let c = ((row.value as u32 as u64) << 32) | (row.turns as u32 as u64);
+            let d = ((row.used as u32 as u64) << 32)
+                | ((row.present as u64) << 16)
+                | (row.truth as u64)
+                | ((row.turns_non_null as u64) << 63);
+
+            let (slot1, slot2) = match row.kind {
+                Name::Known(k) => {
+                    let ki = k as usize;
+                    if active_mask & (1u64 << ki) == 0 {
+                        active_mask |= 1u64 << ki;
+                        per_kind[ki] = (0x9e37_79b9_7f4a_7c15u64 ^ (ki as u64), 0x517c_c1b7_2722_0a95u64 ^ (ki as u64));
+                    }
+                    let s = &mut per_kind[ki];
+                    (&mut s.0, &mut s.1)
+                }
+                _ => {
+                    other_n += 1;
+                    (&mut other_h1, &mut other_h2)
+                }
+            };
+            for v in [a, b, c, d, row.uses as u64, row.granted_turn as u64, sid_h] {
+                *slot1 = mix1(*slot1, v);
+                *slot2 = mix2(*slot2, v);
+            }
+        }
+        let mut h1 = mix1(0x243f_6a88_85a3_08d3u64, active_mask);
+        let mut h2 = mix2(0x1319_8a2e_0370_7344u64, active_mask);
+        let mut m = active_mask;
+        while m != 0 {
+            let ki = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (k1, k2) = per_kind[ki];
+            h1 = mix1(h1, k1);
+            h2 = mix2(h2, k2);
+        }
+        if other_n > 0 {
+            h1 = mix1(mix1(h1, other_n), other_h1);
+            h2 = mix2(mix2(h2, other_n), other_h2);
+        }
+        Some((h1, h2))
+    }
     #[cfg(test)]
     pub(crate) fn find_mut(&mut self, f: impl FnMut(&Status) -> bool) -> Option<&mut Status> {
         let i = self.iter().position(f)?;

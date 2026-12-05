@@ -3,6 +3,7 @@
 use super::*;
 
 mod bridge;
+mod chokudai;
 mod corpus_prior;
 pub use corpus_prior::CorpusPrior;
 mod credit;
@@ -976,52 +977,137 @@ fn improve_lanes<const GROUPS: usize>(
             }
             return stats.rollouts;
         }
-        // On the cold escape island (grp == 1), dedicate `local_ti == 2, 10` to forced-alternative
-        // root discovery:
+        // On the cold escape island (grp == 1), dedicate `local_ti == 2, 10` to root-collapse immunity:
         // - On warm turns (`initial.is_some()`), immediately ban `incumbent[0]` for the full turn.
         // - On deep First Locks (`initial.is_none() && budget_ms >= 4000 && legal.len() >= 3`),
-        //   run 1.0s of unconstrained discovery, then ban Island 0's current leading root action
-        //   so Island 1 provably searches an orthogonal root family (e.g. saving a T2 drink)!
+        //   run Explicit Per-Root Sequential Halving across ALL deduplicated legal root actions
+        //   (split across `local_ti == 2` unbiased and `local_ti == 10` deferred-drink) so every
+        //   root action gets a fair isolated L2 NRPA probe before committing deep polish!
         let do_warm_alt = multi_island && island_cold && initial.is_some() && legal.len() >= 2 && matches!(local_ti, 2 | 10);
         let do_firstlock_alt = multi_island && island_cold && initial.is_none() && budget_ms >= 4000 && legal.len() >= 3 && matches!(local_ti, 2 | 10);
-        if do_warm_alt || do_firstlock_alt {
-            if do_firstlock_alt {
-                let probe_end = deadline.min(Instant::now() + Duration::from_millis(1000));
-                let cfg = v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold);
+        if do_firstlock_alt {
+            let mut roots = legal.to_vec();
+            endgame::dedup_equivalent_actions(base, &mut roots);
+            let my_parity = usize::from(local_ti == 10);
+            let lane_dh = if local_ti == 10 { island_disc_hold } else { 0.0 };
+            // Stage 1: Give every assigned root action an equal isolated stabilized L2 probe (~280ms each).
+            let mut scored_roots: Vec<(i32, Option<Arc<Guide>>)> = Vec::with_capacity(roots.len());
+            let my_roots: Vec<i32> = roots.iter().enumerate()
+                .filter(|(i, _)| roots.len() <= 3 || i % 2 == my_parity)
+                .map(|(_, &a)| a)
+                .collect();
+            let round1_per = if my_roots.is_empty() { 0 } else { (900 / my_roots.len() as u64).clamp(160, 320) };
+            for &ra in &my_roots {
+                if Instant::now() >= deadline { break; }
+                let slice_end = deadline.min(Instant::now() + Duration::from_millis(round1_per));
+                let cfg = NrpaLaneCfg { level: 2, n_iter: 16, stab: 3, alpha: 0.95, ctx_mode: 1, bias_scale: 0.25, drink_hold_bias: lane_dh };
                 let tape = sample_u32(&mut rng);
+                let single = [ra];
                 let (fresh, stats) = search_nrpa_portfolio_lane(
-                    base, legal, probe_end, tape, cfg, None, best_score_ref,
+                    base, &single, slice_end, tape, cfg, None, best_score_ref,
                     |cand| {
                         if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
                             .filter(|g| g.rank == cand.rank).map(Arc::new)
                         {
-                            publish(&g, "nrpa-fl-probe-live");
+                            publish(&g, "nrpa-sh1-live");
                         }
                     },
                 );
                 rollouts += stats.rollouts;
-                if let Some(g) = Guide::replay(base, legal, fresh.commands).filter(|g| g.rank == fresh.rank).map(Arc::new) {
-                    publish(&g, "nrpa-fl-probe");
+                let g_opt = Guide::replay(base, legal, fresh.commands)
+                    .filter(|g| g.rank == fresh.rank)
+                    .map(Arc::new);
+                if let Some(ref g) = g_opt {
+                    publish(g, "nrpa-sh1");
                 }
+                scored_roots.push((ra, g_opt));
             }
-            let ban_action = if let Some(ref inc) = initial {
-                inc.commands[0].action
-            } else {
-                island0_first_action.load(std::sync::atomic::Ordering::Relaxed)
-            };
-            let alt_legal: Vec<i32> = if ban_action != i32::MIN {
+            // Stage 2: Deep L3 probe on the top Stage-1 root differing from Island 0's leader,
+            // then UNLOCK `polish_legal = legal \ {ban_action}` for the remaining LNS/Discrepancies
+            // budget so repair/restart can pivot freely across all alternative roots!
+            let ban_action = island0_first_action.load(std::sync::atomic::Ordering::Relaxed);
+            let polish_legal: Vec<i32> = if ban_action != i32::MIN {
                 legal.iter().copied().filter(|&a| a != ban_action).collect()
             } else {
                 legal.to_vec()
             };
+            scored_roots.sort_by(|a, b| {
+                let ra = a.1.as_ref().map_or(LineRank::MIN, |g| g.rank);
+                let rb = b.1.as_ref().map_or(LineRank::MIN, |g| g.rank);
+                rb.cmp(&ra)
+            });
+            let chosen = scored_roots.iter()
+                .find(|(ra, g)| g.is_some() && *ra != ban_action)
+                .or_else(|| scored_roots.first())
+                .cloned();
+            if let Some((best_ra, mut alt_local)) = chosen {
+                let focus_legal = [best_ra];
+                let alt_legal = if polish_legal.is_empty() { legal.to_vec() } else { polish_legal };
+                if Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let disc_end = Instant::now() + remaining / 3;
+                    let cfg = NrpaLaneCfg { level: 3, n_iter: 7, stab: 2, alpha: 0.90, ctx_mode: 1, bias_scale: 0.20, drink_hold_bias: lane_dh };
+                    let tape = sample_u32(&mut rng);
+                    let (fresh, stats) = search_nrpa_portfolio_lane(
+                        base, &focus_legal, disc_end, tape, cfg, None, best_score_ref,
+                        |cand| {
+                            if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
+                                .filter(|g| g.rank == cand.rank).map(Arc::new)
+                            {
+                                publish(&g, "nrpa-sh2-live");
+                            }
+                        },
+                    );
+                    rollouts += stats.rollouts;
+                    if let Some(g) = Guide::replay(base, legal, fresh.commands)
+                        .filter(|g| g.rank == fresh.rank)
+                        .map(Arc::new)
+                    {
+                        publish(&g, "nrpa-sh2");
+                        if alt_local.as_ref().is_none_or(|old| g.rank > old.rank) {
+                            alt_local = Some(g);
+                        }
+                    }
+                }
+                let mut actions = Vec::with_capacity(12);
+                let mut suffix = Vec::with_capacity(40);
+                let mut discrepancies = Discrepancies::default();
+                let mut trials = 0u32;
+                while Instant::now() < deadline {
+                    let Some(g) = alt_local.as_deref() else { break; };
+                    trials += 1;
+                    let mutation = if trials % 3 == 0 && g.commands.len() >= 8 {
+                        discrepancies.restart(g, &alt_legal, &mut rng, &mut suffix, deadline, budget_ms, level, lane_dh, &mut rollouts)
+                    } else if trials % 3 == 1 {
+                        discrepancies.search(g, &alt_legal, &mut rng, &mut actions, &mut suffix, inner, deadline, &mut rollouts)
+                    } else {
+                        let len = g.commands.len();
+                        let pivot = if index(&mut rng, 4) == 0 { 0 } else { 1 + index(&mut rng, len.saturating_sub(1).max(1)) }.min(len - 1);
+                        let window = [1, 1, 2, 2, 3, 5][index(&mut rng, 6)];
+                        repair(g, pivot, window, None, &alt_legal, &mut rng, &mut actions, &mut suffix, deadline).map(|rank| {
+                            rollouts += 1;
+                            (pivot, rank)
+                        })
+                    };
+                    if let Some((pivot, rank)) = mutation {
+                        if rank > g.rank {
+                            if let Some(next) = g.splice(pivot, legal, &mut suffix, rank).map(Arc::new) {
+                                publish(&next, "sh-repair");
+                                alt_local = Some(next);
+                            }
+                        }
+                    }
+                }
+                return rollouts;
+            }
+        }
+        if do_warm_alt {
+            let ban_action = initial.as_ref().unwrap().commands[0].action;
+            let alt_legal: Vec<i32> = legal.iter().copied().filter(|&a| a != ban_action).collect();
             if !alt_legal.is_empty() && Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let disc_end = Instant::now() + if do_firstlock_alt { remaining * 2 / 5 } else { remaining / 2 };
-                let cfg = if do_firstlock_alt && local_ti == 10 {
-                    NrpaLaneCfg { level: 3, n_iter: 7, stab: 2, alpha: 0.90, ctx_mode: 1, bias_scale: 0.35, drink_hold_bias: island_disc_hold }
-                } else {
-                    v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold)
-                };
+                let disc_end = Instant::now() + remaining / 2;
+                let cfg = v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold);
                 let tape = sample_u32(&mut rng);
                 let (fresh, stats) = search_nrpa_portfolio_lane(
                     base, &alt_legal, disc_end, tape, cfg, None, best_score_ref,
@@ -1074,6 +1160,15 @@ fn improve_lanes<const GROUPS: usize>(
         }
         let lane_idx = if multi_island { local_ti } else { ti };
         let lane_workers = if multi_island { group_size } else { workers };
+        // Dedicated Turn-Boundary Chokudai + MAP-Elites + DAG State-Graph lanes (Zero-NN) on
+        // `local_ti == 5` of BOTH islands (replaces single-turn `turn_race` without starving LNS
+        // repair lanes `1, 8, 9` or `waypoints` lanes `6, 7`!).
+        if multi_island && rem >= 2 && budget_ms >= 80 && local_ti == 5 {
+            let variant = if grp == 0 { 0 } else { 1 };
+            let dh = if grp >= 1 { island_disc_hold } else { 0.0 };
+            let f0_ref = (grp == 0).then_some(&island0_first_action);
+            return chokudai::search(base, legal, elite, best_score_ref, f0_ref, &mut rng, deadline, dh, variant);
+        }
         if rem >= 3 && legal.len() >= 3 && budget_ms >= 24 && turn_race::lane(lane_idx, lane_workers) {
             if let Some(n) = turn_race::search(base, legal, island_prior, elite, &mut rng, deadline) {
                 return n;

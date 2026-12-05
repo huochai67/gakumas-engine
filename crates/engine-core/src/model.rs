@@ -135,6 +135,10 @@ impl StanceCounts {
         self.values[i] += delta;
         self.wire_extras.remove(key);
     }
+    #[inline]
+    pub(crate) fn exact_values(&self) -> Option<&[i32; 6]> {
+        self.wire_extras.is_empty().then_some(&self.values)
+    }
     fn to_cell(&self) -> Cell {
         let mut out = data!({"concentration":self.values[0], "preservation":self.values[1], "fullPower":self.values[2],
             "overPreservation":self.values[3], "total":self.values[4], "cardDriven":self.values[5]});

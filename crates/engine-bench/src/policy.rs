@@ -1503,8 +1503,9 @@ fn decide_action_inner(
         let until = Instant::now() + Duration::from_millis((step_budget_ms / 5).min(100));
         let proposals = tracked.seed_tracker.public_worlds(&base, count, *world_rng, until);
         if let [board] = proposals.as_slice() {
+            // `seedlock-fast` is strictly Zero-NN (blind GKNet degrades clairvoyant open-info search).
             if let Some((action, rollouts, score)) = tracked.seed_tracker.price_single_witness(board, obs, legal,
-                available().min(cfg.budget_ms.saturating_mul(2)), cfg, *world_rng, nn_guidance.as_ref()) {
+                available().min(cfg.budget_ms.saturating_mul(2)), cfg, *world_rng, None) {
                 return Ok(Decision { action, rollouts, early_stop: false, elapsed_ms: t0.elapsed().as_secs_f64()*1000.0,
                     meta: serde_json::json!({"mode":"belief-witness","witnessScore":score,
                         "unresolvedBank":tracked.seed_tracker.candidate_count()}) });
@@ -1523,7 +1524,7 @@ fn decide_action_inner(
                     cfg.threads,
                     cfg.level,
                     cfg.inner_iter,
-                    nn_guidance.as_ref(),
+                    None,
                     "belief",
                     tracked.seed_tracker.online_auto_deck_hold(),
                 )?;
@@ -1583,13 +1584,14 @@ fn decide_action_inner(
             }
         }
         let s = next_world_seed(world_rng);
+        let locked_nn = if fast { None } else { nn_guidance.as_ref() };
         if let Some(d) = tracked.seed_tracker.decide_locked_action(
             obs,
             legal,
             step_budget_ms,
             cfg,
             s,
-            nn_guidance.as_ref(),
+            locked_nn,
         ) {
             let mut meta = serde_json::json!({
                 "mode": if !fast { "seedlock-open" } else if d.reused { "route-cache" } else { "route-search" },

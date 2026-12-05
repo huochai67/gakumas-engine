@@ -203,6 +203,48 @@ impl Card {
             && self.custom == other.custom
             && self.residual == other.residual
     }
+    /// Sound 64-bit gameplay fingerprint matching `is_equivalent_for_play` (conservative on
+    /// dynamic `Vec<Cell>` lists via `Arc` pointer identity so false merges are impossible).
+    pub(crate) fn exact_gameplay_hash(&self) -> Option<u64> {
+        if !self.object || self.exceptional != 0 || !self.residual.is_null() {
+            return None;
+        }
+        #[inline(always)]
+        fn mix(mut h: u64, v: u64) -> u64 {
+            h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^ (h >> 31)
+        }
+        let ignore = Key::Uid.bit() | Key::Guid.bit() | Key::Name.bit();
+        let mut h = mix(self.id_hash, (self.present & !ignore) as u64);
+        h = mix(h, ((self.upgrade_count as u32 as u64) << 32) | (self.customize_count as u32 as u64));
+        h = mix(h, ((self.path as u32 as u64) << 32) | (self.base_up as u32 as u64));
+        h = mix(h, ((self.effect_levels as u32 as u64) << 32) | (self.stamina as u32 as u64));
+        h = mix(h, ((self.move_turn as u32 as u64) << 32) | (self.lesson_value as u32 as u64));
+        h = mix(h, ((self.lesson_hits as u32 as u64) << 32) | (self.custom_value as u32 as u64));
+        h = mix(h, ((self.custom_hits as u32 as u64) << 32) | (self.growth_key as u32 as u64));
+        let flags = (self.id_flags as u64)
+            | ((self.encore as u64) << 8)
+            | ((self.hold_release as u64) << 9)
+            | ((self.upgraded as u64) << 10)
+            | ((self.fresh as u64) << 11)
+            | ((self.custom as u64) << 12);
+        h = mix(h, flags);
+        if let Some(ref s) = self.custom_key {
+            for &b in s.as_bytes() { h = mix(h, b as u64); }
+        }
+        if let Some(ref s) = self.growth_enchant {
+            for &b in s.as_bytes() { h = mix(h, (b as u64) ^ 0x5a00); }
+        }
+        for opt in [&self.added, &self.captured, &self.dynamic, &self.entry, &self.supports] {
+            let tag = match opt {
+                Some(arc) if !arc.is_empty() => Arc::as_ptr(arc) as usize as u64,
+                _ => 0,
+            };
+            h = mix(h, tag);
+        }
+        Some(h)
+    }
     pub fn guid_str(&self) -> Option<&str> {
         self.guid.as_deref()
     }

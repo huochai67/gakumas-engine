@@ -90,3 +90,13 @@
 ### 离线探索分支（v14 – v26，归档于 `archive/v6-v26-research`）
 - 包括 `actor_duel`（双策略对抗、蒸馏切换、全菜单重估、嵌套重搜、六步规则、同回合策略树、主得分牌/下回合资产估值尺/两回合租约、投资停时与融合出价）与 `phase_fit`（阶段/覆盖库/占据度直优训练）及量化审计。
 - 上述实验分支保存在 `archive/v6-v26-research`，主线保持轻量与零警告编译。
+
+### `seedlock-fast` Zero-NN 状态图演进（`v0.3.1` / 线上 `gakumas-engine-seedlock-v10-chokudai`，Run ID `18512d8c626f`）
+- **彻底解耦 Zero-NN（`policy.rs`）**：`seedlock-fast` 在预锁 `belief`、单证人定价与锁种明牌求解中严格禁用盲打 `GKNet`（仅在极少数失锁退守 `public-tree` 盲打屏幕规划器时保留可选 NN），消除盲打网络对明牌连携的负向拖累。
+- **128-bit 精确尾局置换表（`endgame.rs`, `card.rs`, `status.rs`, `enchant_state.rs`, `model.rs`）**：为并行精确尾局 DFS 新增 100% 声音的 128-bit 状态指纹（`StatusList::exact_hash` 跨种类无关序、同种类保序，`Card::exact_gameplay_hash` / `Enchantments::exact_hash` / 前沿去重），在不损失精确最优证明的前提下折叠等价换序子树，并提供严格截止时间版本 `endgame::fixed_before`。
+- **回合边界状态图 Chokudai + MAP-Elites + DAG 支配剪枝（`search/route/chokudai.rs`, `route.rs`）**：在双岛 `local_ti == 5` 部署无 NN 回合边界状态图求解器，按 `(剩余饮料, 姿态/FPP 或核心 Buff 档位, Hold/牌堆相位)` 行为分桶防早盘坍塌，定价前做 DAG 支配预检，并用在线自适应 `PolicyMap` + `rem <= 1` 精确尾局 DFS 定价，与同岛 LNS 精修双向协同。
+- **首锁全根 Sequential Halving（`route.rs`）**：首锁（`budget_ms >= 4000`）在 Island 1 `local_ti == 2, 10` 上对全部去重合法根动作做第一阶段均等独立 L2 探针，第二阶段对优选非主岛根做 L3 深挖后解锁全部替代根做 LNS/Discrepancies 精修，根治早盘根节点坍塌。
+- **实测对比（i7-13700HX, `-b 500 -j 24`, Zero-NN）**：
+  - **线上 Hosted Formal Core-120 × 2（240 局，`gakumas-engine-seedlock-v10-chokudai`, Run ID `18512d8c626f`）**：Mean 提升至 **`1,468,003`**（较 `v0.3.0` / `v9` 的 `1,447,706` **`+20,297` / `+1.40%`**，总榜跃升至 **`#6`**），**`Geo = 0.861`**（距 `#1` 仅 `0.09%`，直面对决 `111W-115L-14T`），`240/240` 完赛、`0/0` Err/Ov、纯算法均时 `24.20 s`（最大 `28.02 s`）、本地 `p50 = 0.8 ms` / 榜端 `p50ms = 76 ms`；
+  - 本地高分难题 `hard12`（12 局，含全部主要落后榜一的高分 `stance`/`review` 局）：均分由 `6,017,367.5` 提升至 **`6,473,115.7`（`+7.57%`）**，几何均值 **`+3.07%`**（`AS-AXME8QK2#0` `10.52M` `+343万`、`AS-3ZT8ZKB6#0` `9.57M` `+170万`、`AS-WNK6ARRZ#0` `9.72M` `+163万`、`AS-BZXB28YJ#1` `9.58M` `+63万`，`12/12` 锁种、`max = 28.03s`、`0 Err/Illegal/Over`）；
+  - 全量 `Dev-60`（60 局）：`PLAN2` 创下新高 **`867,677`（`+3.05%` vs `v0.3.0`）**，`60/60` 锁种、`p50 = 1.1 ms`、`max = 28.02s`、`0 Err/Illegal/Over`；全工作区 **292 项单元测试零警告通过**，`review.gkc` **571/571 严格回放审计 EXACT PASS**。

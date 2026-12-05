@@ -175,6 +175,22 @@ impl Scheduled {
     pub fn reschedule_at(&mut self, turn: i32) {
         self.at = turn;
     }
+    pub(crate) fn exact_hash(&self) -> Option<u64> {
+        let idx = match self.effect {
+            EffectBinding::Master(i) => i as u64,
+            EffectBinding::Inline(_) => return None,
+        };
+        let mut h = (self.at as u32 as u64) ^ (idx.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for &b in self.phase.name().as_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        if let Some(ref src) = self.source {
+            for &b in src.as_bytes() {
+                h = (h ^ (b as u64) ^ 0x5500).wrapping_mul(0x100000001b3);
+            }
+        }
+        Some(h)
+    }
 }
 
 impl Enchant {
@@ -487,6 +503,68 @@ impl<'a> IntoIterator for &'a mut Enchantments {
     type IntoIter = slice::IterMut<'a, Enchant>;
     fn into_iter(self) -> Self::IntoIter {
         Arc::make_mut(&mut self.slots).iter_mut()
+    }
+}
+
+impl Enchantments {
+    /// Sound 128-bit fingerprint of all enchant slots (rules + mutable latches/charges).
+    /// Returns `None` if any live enchant contains inline/unknown effects whose identity cannot
+    /// be cheaply verified by master index.
+    pub(crate) fn exact_hash(&self) -> Option<(u64, u64)> {
+        #[inline(always)]
+        fn mix1(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15)).rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb)
+        }
+        #[inline(always)]
+        fn mix2(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x517c_c1b7_2722_0a95)).rotate_left(31).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        }
+        let mut h1 = 0x6a09_e667_f3bc_c908u64;
+        let mut h2 = 0xbb67_ae85_84ca_a73bu64;
+        h1 = mix1(h1, self.slots.len() as u64);
+        h2 = mix2(h2, self.slots.len() as u64);
+        for e in self.slots.iter() {
+            let Some(ref r) = e.rule else {
+                h1 = mix1(h1, 0);
+                h2 = mix2(h2, 0);
+                continue;
+            };
+            let mut rh = 0xcbf29ce484222325u64;
+            for &b in r.id.as_bytes() { rh = (rh ^ b as u64).wrapping_mul(0x100000001b3); }
+            for &b in r.trigger_id.as_bytes() { rh = (rh ^ b as u64).wrapping_mul(0x100000001b3); }
+            for &b in r.phase.as_bytes() { rh = (rh ^ b as u64).wrapping_mul(0x100000001b3); }
+            for ef in r.effects.iter() {
+                match ef {
+                    EnchantEffect::Bound(EffectBinding::Master(idx)) => {
+                        rh = (rh ^ (*idx as u64)).wrapping_mul(0x100000001b3);
+                    }
+                    EnchantEffect::Bound(EffectBinding::Inline(arc)) => {
+                        rh = (rh ^ (Arc::as_ptr(arc) as usize as u64)).wrapping_mul(0x100000001b3);
+                    }
+                    EnchantEffect::Unknown(_) => return None,
+                }
+            }
+            let rmeta = ((r.value as u32 as u64) << 32)
+                | ((r.per_turn_limit as u32 as u64) & 0xffff_ffff);
+            let rmeta2 = ((r.expires_turn.unwrap_or(i32::MIN) as u32 as u64) << 32)
+                | (r.card.map_or(u32::MAX, |c| c as u32) as u64)
+                | ((r.encore as u64) << 63)
+                | ((r.from_item as u64) << 62)
+                | ((r.from_drink as u64) << 61)
+                | ((r.card_provided as u64) << 60)
+                | ((r.play_search_is_self as u64) << 59);
+            let mut_a = ((e.count as u32 as u64) << 32) | (e.charges.unwrap_or(i32::MIN) as u32 as u64);
+            let mut_b = ((e.registered_turn as u32 as u64) << 32) | (e.fired_turn as u32 as u64);
+            let mut_c = ((e.fired_this_turn as u32 as u64) << 32)
+                | ((e.count_turn.unwrap_or(i32::MIN) as u32 as u64) & 0xffff)
+                | (((e.last_start_play_turn.unwrap_or(i32::MIN) as u32 as u64) & 0x7fff) << 16)
+                | ((e.pending as u64) << 31);
+            for v in [rh, rmeta, rmeta2, mut_a, mut_b, mut_c] {
+                h1 = mix1(h1, v);
+                h2 = mix2(h2, v);
+            }
+        }
+        Some((h1, h2))
     }
 }
 
