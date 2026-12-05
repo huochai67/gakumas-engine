@@ -134,7 +134,7 @@ enum GkbenchCmd {
         /// Optional limit on episodes to run
         #[arg(long)]
         limit: Option<usize>,
-        /// PIMC mode (`hybrid` | `public-tree` | `seedlock-fast` | `seedlock` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
+        /// PIMC mode (`hybrid` | `public-tree` | `ismcts` | `seedlock-fast` | `seedlock` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         mode: String,
         /// Optional `.gknn` policy and value weights
@@ -420,7 +420,7 @@ enum GkbenchCmd {
         /// Resume an existing hosted eval ID
         #[arg(long)]
         resume: Option<String>,
-        /// PIMC search mode (`hybrid` | `public-tree` | `seedlock-fast` | `seedlock` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
+        /// PIMC search mode (`hybrid` | `public-tree` | `ismcts` | `seedlock-fast` | `seedlock` | `nn-hybrid` | `nn` | `nn-1step` | `is` | `vote` | `eval`)
         #[arg(long, default_value = "hybrid")]
         pimc_mode: String,
         /// Optional `.gknn` neural network weights path
@@ -471,6 +471,9 @@ enum GkbenchCmd {
         /// Allow `core == true` problems (DEFAULT FALSE — never enable for Core-120 eval!)
         #[arg(long, default_value_t = false)]
         include_core: bool,
+        /// Use v0.3.1 strong multi-lane route solver (Chokudai + deferred drinks + ExactTt)
+        #[arg(long, default_value_t = false)]
+        strong_route: bool,
         /// Output `.gkds` binary dataset path
         #[arg(short, long)]
         out: PathBuf,
@@ -537,6 +540,9 @@ enum GkbenchCmd {
         /// Also write a new, aligned GKAF0001 public afterstate dataset using fresh episode/label streams.
         #[arg(long, requires = "nn_model", value_name = "FILE")]
         afterstates_out: Option<PathBuf>,
+        /// Label every decision step via blind-play paired `ismcts::eval_root_actions_ismcts` with this per-step ms budget
+        #[arg(long, value_name = "MS")]
+        ismcts_ms: Option<u64>,
         /// Parallel worker threads
         #[arg(short = 'j', long, default_value_t = 24)]
         threads: usize,
@@ -1258,6 +1264,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             threads,
             noisy_ratio,
             include_core,
+            strong_route,
             out,
         } => {
             let master = Arc::new(Master::open(&master)?);
@@ -1273,6 +1280,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 threads,
                 include_core,
                 include_suboptimal_value_ratio: noisy_ratio,
+                strong_route,
             };
             generate_training_dataset(&idx, &all_probs, &cfg, &out)?;
             Ok(0)
@@ -1303,6 +1311,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 threads,
                 include_core: false,
                 include_suboptimal_value_ratio: noisy_ratio,
+                strong_route: false,
             };
             generate_corpus_training_dataset(
                 &idx,
@@ -1325,6 +1334,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             ms_per_slice,
             nn_model,
             afterstates_out,
+            ismcts_ms,
             threads,
             out,
         } => {
@@ -1344,6 +1354,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 threads,
                 nn_model.as_deref(),
                 afterstates_out.as_deref(),
+                ismcts_ms,
                 &out,
             )?;
             Ok(0)

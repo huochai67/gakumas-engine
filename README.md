@@ -40,9 +40,10 @@ gakumas-engine/
 |---|---|---|---|---|---|
 | **1** | **Pure NN（纯网络快打）** | `nn` / `nn-1step` | `screen` | **Neon** (`v3`) | 零搜索，由 GKNet-v2 反事实优势头与策略头直接选牌 |
 | **2** | **NN-Hybrid PIMC** | `hybrid` | `screen` | **Neon** (`v1–v3`) | 独立随机世界采样 + GKNet-v2 与多线程 GNRPA 混合搜索 |
-| **3** | **Public-Tree（主力）** | **`public-tree`** | **`screen`** | **Neon & Astra** (`v6–v21`) | 分层抽牌 + 同未来多臂配对赛跑 + 下回合重决策前瞻 + 饮料计划 + 尾局条件分支图 + 跨屏承诺校验 |
-| **4** | **Seedlock-Exact** | `seedlock` | `seed` | **Neon** (`v4–v5.1`) | 公开观测恢复 32-bit PRNG 种子 + 每步全预算多线程明牌 GNRPA + `≤2T` 精确尾局 DFS |
-| **5** | **Seedlock-Fast** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+ / v0.3.1`) | 公开观测锁种 + 100% Zero-NN + 正交双岛（无偏 vs 延迟饮料 L3/L4）+ 回合边界 Chokudai MAP-Elites + 首锁全根 Sequential Halving + L2 饮料日历 + 早期饮料局内复核 + 纯计算 ≤ 28s 预算管家 + 128-bit 精确置换表尾局 DFS |
+| **3** | **Public-Tree** | `public-tree` | `screen` | **Neon & Astra** (`v6–v21`) | 分层抽牌 + 同未来多臂配对赛跑 + 下回合重决策前瞻 + 饮料计划 + 尾局条件分支图 + 跨屏承诺校验 |
+| **4** | **ISMCTS Dual-Track（`screen` 新主力）** | **`ismcts`** | **`screen`** | **Neon & Astra** | 拉丁方分层并发筛选 + Fan-Budget 动态扩时 + 无确认偏误 Top-Two/Three 深搜双轨 + `GKNet-v3` (`trunk=384`) 动作中立非全知续演与不确定度门控 + 128-bit `ExactTt` 精确尾局 / Belief-Expectimax |
+| **5** | **Seedlock-Exact** | `seedlock` | `seed` | **Neon** (`v4–v5.1`) | 公开观测恢复 32-bit PRNG 种子 + 每步全预算多线程明牌 GNRPA + `≤2T` 精确尾局 DFS |
+| **6** | **Seedlock-Fast（`seed` 主力）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+ / v0.3.1`) | 公开观测锁种 + 100% Zero-NN + 正交双岛（无偏 vs 延迟饮料 L3/L4）+ 回合边界 Chokudai MAP-Elites + 首锁全根 Sequential Halving + L2 饮料日历 + 早期饮料局内复核 + 纯计算 ≤ 28s 预算管家 + 128-bit 精确置换表尾局 DFS |
 
 > 另注：**v0** 初始基线由 **Astra** 编写；完整版本迭代与各阶段明细见 [docs/notes/algorithms.md](docs/notes/algorithms.md)。
 
@@ -61,6 +62,8 @@ gakumas-engine/
 > 说明：`public-tree` 在 Dev-60 上对 `hybrid` 为 **33W–27L** 且单局提速 **1.84×**；`seedlock-fast` 在 `v0.2.0` 同等 `800ms` 预算下达到 `seedlock` **99.6%** 的几何均比（`geo = 0.9956`，PLAN1/PLAN2 反超）而整局速度提升 **3.48×**（`p50 = 2.8 ms`）。
 >
 > **最新 `v0.3.1` 发布版（Zero-NN `seedlock-fast` Chokudai + TT-Endgame + SH / 线上 `gakumas-engine-seedlock-v10-chokudai`，Run ID `18512d8c626f`，`-b 500 -j 24`，100% 无 NN）**：线上 Hosted Core-120 × 2（240 局正式榜）提升至 **`1,468,003`** 均分（较 `v0.3.0` / `v9` 的 `1,447,706` 再涨 **`+20,297` / `+1.40%`**，总榜跃升至 **`#6`**）、**`Geo = 0.861`**（距榜一 `0.862` 仅 `0.09%`，直面对决 `111W-115L-14T`）、`0/0` Err/Ov（纯算法均时 `24.20 s` / 最大 `28.02 s`，`p50 = 0.8 ms`）；本地高分难题 `hard12` 均分 **`6,473,116`（`+7.57%` vs `v0.3.0`）**。详见 [docs/notes/algorithms.md](docs/notes/algorithms.md) 与 [docs/notes/seedlock-fast-v10.md](docs/notes/seedlock-fast-v10.md)。
+>
+> **最新 `screen` 赛道突破（`ismcts` Dual-Track Fan-Budget + `GKNet-v3` / 线上 `gakumas-engine-ismcts-gknet-v3`，Run ID `a6a6c434e3d5`，`-b 300 -j 24`）**：线上 Hosted `sees=screen` Core-120 × 2（240 局正式榜）刷新历史最高至 **`652,021`** 均分（同题同种 240 局较原主力 `public-tree` `615,067` **`+36,954 / +6.01%`**、`Geo = 1.0260×`、`124W-112L-4T`，跃居全站 **`#4`**；其中 `full_power` **`+22.0% / Geo 1.216×`**、`review` **`+19.8%`**、`stance` **`+9.1% / Geo 1.056×`**）、**`Geo = 0.454`**、`240/240` 完赛、`0/0` Err/Ov（本地 `p50 = 364.6 ms` / `max = 530.9 ms`）；纯网络 `GKNet-v3`（`trunk_hid=384`，`1.06M` 零 Core-120 泄露样本）在 `Dev-60` 裸打提升 **`+13.07%`**（`274k -> 310k`）。
 
 ---
 

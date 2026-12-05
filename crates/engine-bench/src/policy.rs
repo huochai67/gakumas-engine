@@ -1374,7 +1374,8 @@ fn decide_action_inner(
             tracked.public_guard.retire("public-contradiction");
         }
     }
-    let public_cause = if cfg.mode == "public-tree" {
+    let is_ismcts = cfg.mode == "ismcts";
+    let public_cause = if cfg.mode == "public-tree" || is_ismcts {
         Some("screen")
     } else if fast {
         tracked.public_guard.reason()
@@ -1418,6 +1419,51 @@ fn decide_action_inner(
     }
 
     let mut nn_guidance = nn;
+    if is_ismcts {
+        if legal_int.is_empty() {
+            return Ok(Decision {
+                action: legal[0].clone(),
+                meta: serde_json::json!({ "mode": "ismcts-empty-legal" }),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                rollouts: 0,
+                early_stop: false,
+            });
+        }
+        let fan_ms = engine_core::search::ismcts::fan_budget_ms(
+            &base,
+            &legal_int,
+            cfg.budget_ms,
+            cfg.step_cap_ms,
+        );
+        let remaining = fan_ms.saturating_sub(t0.elapsed().as_millis() as u64).max(25);
+        let res = engine_core::search::ismcts::choose(
+            &base,
+            &legal_int,
+            next_world_seed(world_rng),
+            remaining,
+            cfg.threads,
+            cfg.worlds,
+            nn_guidance.as_ref(),
+        )?;
+        let code = n(&res["action"]);
+        let action = int_to_obs
+            .get(&code)
+            .ok_or_else(|| format!("ismcts returned unavailable action {code}"))?
+            .clone();
+        let rollouts = res["rollouts"].as_u64().unwrap_or(0);
+        let early_stop = res["earlyStop"].as_bool().unwrap_or(false);
+        let mut meta = serde_json::to_value(res).map_err(|e| e.to_string())?;
+        meta["publicCause"] = Value::from("screen");
+        meta["fanBudgetMs"] = Value::from(fan_ms);
+        repair.annotate(&mut meta);
+        return Ok(Decision {
+            action,
+            meta,
+            rollouts,
+            early_stop,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
     if let Some(cause) = public_cause {
         let mut fit_info = None;
         let fit_allowance = if fast { available().min(cfg.budget_ms) }

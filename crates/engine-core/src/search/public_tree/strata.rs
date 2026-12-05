@@ -19,7 +19,7 @@ fn shuffle<T>(xs: &mut [T], rng: &mut u32) {
 /// Randomized Latin blocks for one fixed public board. Rows in a block (and
 /// blocks in a pair cycle) are correlated scenarios, not independent replicas.
 /// Position marginals balance per block, not arbitrary multi-card payoffs.
-pub(super) struct DrawStrata {
+pub(crate) struct DrawStrata {
     labels: Vec<C>,
     rows: Vec<usize>,
     columns: Vec<usize>,
@@ -29,7 +29,7 @@ pub(super) struct DrawStrata {
 }
 
 impl DrawStrata {
-    pub(super) fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         assert!(u32::try_from(n).is_ok(), "deck exceeds planner RNG range");
         Self {
             labels: Vec::with_capacity(n), rows: (0..n).collect(),
@@ -38,7 +38,7 @@ impl DrawStrata {
         }
     }
 
-    pub(super) fn world(&mut self, base: &Engine, rng: &mut u32) -> Engine {
+    pub(crate) fn world(&mut self, base: &Engine, rng: &mut u32) -> Engine {
         let n = self.rows.len();
         debug_assert_eq!(base.pools.deck.len(), n);
         let mut b = base.clone();

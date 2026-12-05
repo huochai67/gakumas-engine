@@ -20,7 +20,7 @@ mod resource;
 mod sequence;
 mod stopping;
 mod strata;
-use strata::DrawStrata;
+pub(crate) use strata::DrawStrata;
 use resource::{ResourceTiming, TimingStyle};
 use super::*;
 use std::sync::{mpsc, Mutex};

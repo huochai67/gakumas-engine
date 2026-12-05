@@ -24,6 +24,7 @@ pub struct GenDataConfig {
     pub threads: usize,
     pub include_core: bool,
     pub include_suboptimal_value_ratio: f32, // fraction of extra noisy episodes for Value diversity
+    pub strong_route: bool, // use v0.3.1 route::solve_opening (Chokudai + deferred drinks + ExactTt)
 }
 
 impl Default for GenDataConfig {
@@ -34,6 +35,7 @@ impl Default for GenDataConfig {
             threads: 24,
             include_core: false,
             include_suboptimal_value_ratio: 0.15,
+            strong_route: false,
         }
     }
 }
@@ -119,6 +121,55 @@ fn solve_and_extract_engine(
     Some((out, final_score))
 }
 
+fn solve_strong_route_and_extract(
+    mut base_eng: Engine,
+    vocab: &NnVocab,
+    seed: u32,
+    budget_ms: u64,
+    inner_threads: usize,
+    pol_weight: f32,
+) -> Option<(Vec<SampleRec>, i32)> {
+    let orig = base_eng.clone();
+    let rr = engine_core::search::route::solve_opening(
+        &mut base_eng,
+        budget_ms,
+        inner_threads,
+        2,
+        16,
+        seed ^ 0x5a5a_1234,
+        None,
+    )?;
+    let final_score = rr.score;
+    if final_score <= 0 || rr.commands.is_empty() {
+        return None;
+    }
+    let final_ln = (final_score.max(1) as f32).ln();
+    let mut eng = orig;
+    let mut out = Vec::with_capacity(rr.commands.len());
+    for cmd in &rr.commands {
+        if eng.is_finished() {
+            break;
+        }
+        let st = vocab.extract_state(&mut eng, None);
+        if st.legal_actions.len() >= 2 {
+            if let Some(pos) = st.legal_actions.iter().position(|&a| a == cmd.action) {
+                let cur_ln = (eng.score_of().max(1) as f32).ln();
+                out.push(SampleRec {
+                    state: st,
+                    chosen_idx: pos as u8,
+                    final_ln,
+                    cur_ln,
+                    pol_weight,
+                });
+            }
+        }
+        if eng.step_with_selects(cmd.action, cmd.selects.clone()).is_err() {
+            return None;
+        }
+    }
+    Some((out, final_score))
+}
+
 fn generate_one_episode(
     idx: &BenchMasterIndex,
     vocab: &NnVocab,
@@ -126,9 +177,15 @@ fn generate_one_episode(
     seed: u32,
     budget_ms: u64,
     pol_weight: f32,
+    strong_route: bool,
+    inner_threads: usize,
 ) -> Option<(Vec<SampleRec>, i32)> {
     let (base_eng, _meta) = build_problem_engine(idx, problem, seed).ok()?;
-    solve_and_extract_engine(base_eng, vocab, seed, budget_ms, pol_weight)
+    if strong_route && pol_weight > 0.0 {
+        solve_strong_route_and_extract(base_eng, vocab, seed, budget_ms, inner_threads, pol_weight)
+    } else {
+        solve_and_extract_engine(base_eng, vocab, seed, budget_ms, pol_weight)
+    }
 }
 
 fn engine_deck_fingerprint(e: &Engine) -> String {
@@ -551,6 +608,74 @@ fn generate_nn_adv_episode(
     (judge.is_finished() && !recs.is_empty()).then(|| (recs, judge.score()))
 }
 
+/// Blind-play counterfactual advantage episode labeled by `ismcts::eval_root_actions_ismcts`
+/// strictly from public UIObs screens (`reconcile_public_screen`, zero deck/seed peeking).
+fn generate_ismcts_adv_episode(
+    idx: &BenchMasterIndex,
+    problem: &BenchProblem,
+    episode_seed: u32,
+    mut planner_rng: u32,
+    step_ms: u64,
+    vocab: &NnVocab,
+    guide: Option<&NnGuidance<'_>>,
+) -> Option<(Vec<AdvSampleRec>, i32)> {
+    let mut judge = LocalJudge::new(idx, problem, episode_seed).ok()?;
+    let mut tracked = ObsTracker::default();
+    let mut recs = Vec::with_capacity(36);
+    for _ in 0..1024 {
+        if judge.is_finished() {
+            break;
+        }
+        let obs = judge.public_obs();
+        tracked.observe(&obs);
+        let options = obs.get("legal")?.as_array()?;
+        let first = options.first()?;
+        if first.get(0)?.as_str()? == "select" {
+            let i = Engine::next_rand_u32(&mut planner_rng, options.len() as u32) as usize;
+            tracked.record_action(&obs, &options[i]);
+            judge.step(&options[i]).ok()?;
+            continue;
+        }
+        let (mut base, legal, actions) =
+            hydrate_with_shadow(idx, &obs, &problem.loadout, &tracked).ok()?;
+        tracked.reconcile_public_screen(idx, &mut base, &obs);
+        tracked.sync_shadow(&base);
+        let mut code = *legal.first()?;
+        if legal.len() > 1 {
+            if legal.len() > usize::from(u8::MAX) {
+                return None;
+            }
+            let st = vocab.extract_state(&mut base, Some(&legal));
+            let _ = Engine::next_rand_u32(&mut planner_rng, 1);
+            if let Some((best, mut values)) = engine_core::search::ismcts::eval_root_actions_ismcts(
+                &base,
+                &legal,
+                planner_rng,
+                step_ms,
+                1,
+                guide,
+            ) {
+                let top = values[best];
+                code = legal[best];
+                for v in &mut values {
+                    *v = (*v - top).clamp(-3.0, 0.0);
+                }
+                recs.push(AdvSampleRec {
+                    state: st,
+                    chosen_idx: best as u8,
+                    cur_ln: (base.score_of().max(1) as f32).ln(),
+                    adv_targets: values,
+                    afterstates: None,
+                });
+            }
+        }
+        let action = actions.get(&code)?;
+        tracked.record_action(&obs, action);
+        judge.step(action).ok()?;
+    }
+    (judge.is_finished() && !recs.is_empty()).then(|| (recs, judge.score()))
+}
+
 /// Generate on-policy blind-play counterfactual multi-world advantage dataset (`GKDS0002`)
 /// strictly from non-core problems (zero Core-120 / Dev-60 leakage!).
 #[allow(clippy::too_many_arguments)]
@@ -563,6 +688,7 @@ pub fn generate_adv_training_dataset(
     threads: usize,
     nn_model: Option<&Path>,
     afterstates_out: Option<&Path>,
+    ismcts_ms: Option<u64>,
     out_path: &Path,
 ) -> R<(u64, usize)> {
     let t0 = Instant::now();
@@ -572,7 +698,7 @@ pub fn generate_adv_training_dataset(
     if afterstates_out.is_some() && nn_model.is_none() {
         return Err("--afterstates-out requires --nn-model".into());
     }
-    if nn_model.is_none() && ms_per_action_world == 0 {
+    if nn_model.is_none() && ismcts_ms.is_none() && ms_per_action_world == 0 {
         return Err("GNRPA needs a positive --ms-per-slice".into());
     }
     let vocab = Arc::new(NnVocab::from_master(&idx.master));
@@ -646,7 +772,17 @@ pub fn generate_adv_training_dataset(
                         }
                         let (pi, seed, planner_seed, probe_seed) = chunk[k];
                         let p = filt_ref[pi];
-                        let ep = if let Some(g) = guide {
+                        let ep = if let Some(ims) = ismcts_ms {
+                            generate_ismcts_adv_episode(
+                                idx,
+                                p,
+                                seed,
+                                planner_seed,
+                                ims,
+                                &vocab_ref,
+                                guide,
+                            )
+                        } else if let Some(g) = guide {
                             generate_nn_adv_episode(idx, p, seed, planner_seed, worlds_per_step, g, &mut worker, probe_seed, &mut features)
                         } else {
                             build_problem_engine(idx, p, seed).ok().and_then(|(eng, _)| generate_one_adv_episode(
@@ -755,7 +891,13 @@ pub fn generate_training_dataset(
     let mut writer = GkdsWriter::create(out_path, &vocab)?;
     let done_eps = Arc::new(AtomicUsize::new(0));
     let next_idx = Arc::new(AtomicUsize::new(0));
-    let t_count = cfg.threads.clamp(1, 32).min(total_tasks);
+    let inner_threads = if cfg.strong_route {
+        if cfg.threads >= 16 { 6 } else if cfg.threads >= 8 { 4 } else { 2 }
+    } else {
+        1
+    };
+    let t_count = (cfg.threads / inner_threads).clamp(1, 32).min(total_tasks);
+    let strong_route = cfg.strong_route;
 
     // Process in chunks of 512 episodes so memory stays tiny while all 24 cores stay 100% saturated.
     let batch_size = 512usize;
@@ -779,7 +921,7 @@ pub fn generate_training_dataset(
                             break;
                         }
                         let (pi, seed, budget, pw) = chunk[k];
-                        if let Some(ep) = generate_one_episode(idx, &vocab_ref, filt_ref[pi], seed, budget, pw) {
+                        if let Some(ep) = generate_one_episode(idx, &vocab_ref, filt_ref[pi], seed, budget, pw, strong_route, inner_threads) {
                             local.push(ep);
                         }
                         let d = done_ref.fetch_add(1, Ordering::Relaxed) + 1;

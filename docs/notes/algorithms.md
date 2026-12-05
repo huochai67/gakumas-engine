@@ -100,3 +100,15 @@
   - **线上 Hosted Formal Core-120 × 2（240 局，`gakumas-engine-seedlock-v10-chokudai`, Run ID `18512d8c626f`）**：Mean 提升至 **`1,468,003`**（较 `v0.3.0` / `v9` 的 `1,447,706` **`+20,297` / `+1.40%`**，总榜跃升至 **`#6`**），**`Geo = 0.861`**（距 `#1` 仅 `0.09%`，直面对决 `111W-115L-14T`），`240/240` 完赛、`0/0` Err/Ov、纯算法均时 `24.20 s`（最大 `28.02 s`）、本地 `p50 = 0.8 ms` / 榜端 `p50ms = 76 ms`；
   - 本地高分难题 `hard12`（12 局，含全部主要落后榜一的高分 `stance`/`review` 局）：均分由 `6,017,367.5` 提升至 **`6,473,115.7`（`+7.57%`）**，几何均值 **`+3.07%`**（`AS-AXME8QK2#0` `10.52M` `+343万`、`AS-3ZT8ZKB6#0` `9.57M` `+170万`、`AS-WNK6ARRZ#0` `9.72M` `+163万`、`AS-BZXB28YJ#1` `9.58M` `+63万`，`12/12` 锁种、`max = 28.03s`、`0 Err/Illegal/Over`）；
   - 全量 `Dev-60`（60 局）：`PLAN2` 创下新高 **`867,677`（`+3.05%` vs `v0.3.0`）**，`60/60` 锁种、`p50 = 1.1 ms`、`max = 28.02s`、`0 Err/Illegal/Over`；全工作区 **292 项单元测试零警告通过**，`review.gkc` **571/571 严格回放审计 EXACT PASS**。
+
+### `screen` 赛道新主力：`ismcts` Dual-Track Fan-Budget + `GKNet-v3`（线上 `gakumas-engine-ismcts-gknet-v3`，Run ID `a6a6c434e3d5`）
+- **核心求解器（`search/ismcts.rs`, `policy.rs`, `hosted.rs`）**：复用公开屏幕保真校准 `reconcile_public_screen` 与拉丁方分层抽牌 `DrawStrata`：
+  - **Stage 0（128-bit `ExactTt` 精确尾局 / Belief-Expectimax）**：确定性残局并行 `endgame::solve` 秒解，末 1–2 回合小牌库（`deck+grave <= 6`）经 `≥90% proven` 门槛做精确期望求解；
+  - **Stage 1（并发分层筛选 + 统计早停）**：12–24 核单波次分层筛选 Top-2/3，早中盘有饮料时强制保留非饮料候选，全票/近全票（`≥88%` 且 NN 同意或 `≥95%`）在 ~60–115 ms 早停；
+  - **Stage 2（Fan-Budget 无确认偏误双轨配对）**：按 Stage-1 分歧度与局面杠杆动态扩时，轨道 1 在全新 `DrawStrata` 世界上 100% 冷启动无偏深搜 Paired-CRN，轨道 2 采用 100% 动作中立的 `GKNet-v3` 非全知续演与按配对标准误 `paired_se` 门控的贝叶斯平局破冰。
+- **新一代零泄露大脑 `GKNet-v3`（`datagen.rs`, `main.rs`, `data/nn/gknet-v3.gknn`）**：
+  - 新增 `gen-data --strong-route`（调用 `v0.3.1` 强路线求解器产出 `102,099` 高分轨迹，`mean=817k`）与 `gen-adv-data --ismcts-ms`（盲打全菜单配对反事实优势，`32,541` 训练 + `3,377` 独立 family 验证）；
+  - 合并全部 `1,062,998` 条严格非 Core-120 样本训练 `trunk_hid=384` 模型并经独立验证集 `--cost-ranking` 精调（`va_deployed_regret=0.03692`, `va_vmae=0.261`），通过 Rust/PyTorch `1e-6` 级对齐校验；纯网络裸打 `Dev-60` 提升 **`+13.07%`**（`274k -> 310k`）、`Hard-15` Geo **`+9.72%`（11W–4L）**。
+- **线上 Hosted Formal Core-120 × 2（240 局，`sees=screen`, `-b 300 -j 24`）**：
+  - **`652,021` Mean / `0.454` Geo（总榜 `#4`，`240/240`, `0/0` Err/Ov，本地 `p50 = 364.6 ms` / `max = 530.9 ms`）**；
+  - 同题同种 240 局较原主力 `public-tree`（`615,067`）提升 **`+36,954 (+6.01%)`、`Geo = 1.0260×`、`124W-112L-4T`**（其中 `full_power` **`+22.0% / Geo 1.216×`**、`review` **`+19.8%`**、`stance` **`+9.1% / Geo 1.056×`**），较 `nn-hybrid` 提升 **`+77,212 (+13.43%)`、`Geo = 1.0706×`、`143W-95L-2T`**；全工作区 **294 项单元测试零警告通过**，`review.gkc` **571/571 EXACT PASS**。

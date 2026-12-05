@@ -254,7 +254,15 @@ pub fn run_hosted_eval(
             })
         };
         let sees_str = if pimc.uses_seed() { "seed" } else { "screen" };
-        let (summary_str, detail_arr) = if pimc.mode == "public-tree" {
+        let (summary_str, detail_arr) = if pimc.mode == "ismcts" {
+            (
+                "Screen-only SO-ISMCTS information-set tree search with Fan-Budget and exact endgame",
+                vec![
+                    "Strictly consumes UIObs v1/v2 public observation and opening loadout only; zero seed or hidden deck access.".to_owned(),
+                    format!("2-wave root-parallel SO-ISMCTS with DrawStrata Latin-block determinization, online public-feature policy distillation, optional cached GKNet priors/leaf values, Paired-CRN finalist verification, and 128-bit ExactTt endgame ({} nominal ms, {} workers).", pimc.budget_ms, pimc.threads),
+                ],
+            )
+        } else if pimc.mode == "public-tree" {
             (
                 "Screen-only planning on independently sampled public card pools",
                 vec![format!("Rebuilds the public board on every observation and compares legal actions across possible draws ({} workers). No game seed or hidden deck order.", pimc.threads)],
@@ -383,7 +391,7 @@ pub fn run_hosted_eval(
         // Public comparisons must not depend on an evaluation's slot number,
         // even as a source of artificial randomness. Match LocalJudge's tape.
         let mut world_rng = crate::policy::PUBLIC_TAPE_START;
-        if !matches!(pimc.mode.as_str(), "public-tree" | "nn" | "seedlock-fast") {
+        if !matches!(pimc.mode.as_str(), "public-tree" | "ismcts" | "nn" | "seedlock-fast") {
             world_rng ^= (slot_num as u32).wrapping_mul(0x9e37_79b9);
         }
         let mut step_ms = Vec::new();
