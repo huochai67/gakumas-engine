@@ -9,6 +9,7 @@
 **/*.gkds2
 **/*.pt
 **/*.jsonl
+**/*.pyc
 !tests/**/*.jsonl
 .DS_Store
 Thumbs.db
