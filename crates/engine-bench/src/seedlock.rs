@@ -1322,33 +1322,6 @@ impl SeedTracker {
         } else { false }
     }
 
-    /// True when we hold the exact current-cycle deck order via self-healing re-anchor
-    /// (`reanchor_count > 0`) AND a future `grave -> deck` reshuffle is still ahead before
-    /// the exam ends — in that case, average over post-reshuffle RNG worlds (`locked-deck`)
-    /// while keeping the 100% exact current deck order fixed so we never overfit to a drifted reshuffle!
-    pub fn needs_post_reshuffle_averaging(&self) -> bool {
-        if self.reanchor_count == 0 {
-            return false;
-        }
-        let Some(ref eng) = self.locked_engine else {
-            return false;
-        };
-        let rem_turns = (eng.limit_turn - eng.turn).max(0) as usize;
-        let expected_future_draws = rem_turns.saturating_mul(self.draw_cnt.max(1));
-        expected_future_draws > eng.pools.deck.len()
-    }
-
-    /// Build a fresh `Engine` cloned from `hydrated` (guaranteeing 100% drink/legal alignment with `obs`)
-    /// with `pools.deck` reordered to the exact locked top-to-bottom sequence!
-    pub fn build_deck_locked_board(&self, hydrated: &Engine) -> Option<Engine> {
-        if !self.deck_order_valid || self.known_deck_order.is_empty() {
-            return None;
-        }
-        let mut board = hydrated.clone();
-        apply_deck_order(&mut board, &self.known_deck_order);
-        Some(board)
-    }
-
     pub fn candidate_count(&self) -> usize {
         if self.locked_engine.is_some() {
             1
@@ -1388,17 +1361,6 @@ impl SeedTracker {
             self.witness_line = None;
         }
         self.history.push(step);
-    }
-
-    /// Offline forecast comparison only. This is exactly the final source used
-    /// by public_worlds when its current-generation audit is complete and the
-    /// price index is inactive. Expose replayed boards, never candidate keys.
-    pub(crate) fn audited_price_worlds(&self) -> Option<impl ExactSizeIterator<Item = Option<Engine>> + Clone + '_> {
-        (!self.failed && !self.is_locked() && self.scan_state.is_none()
-            && (2..=LARGE_REPLAY_BANK).contains(&self.candidates.len())
-            && self.replay_cursor == 0 && self.replay_hits.is_empty() && !self.replay_screens.is_empty()
-            && self.replay_pass_screens == self.replay_screens.len())
-            .then(|| self.candidates.iter().map(|&(s, b)| self.replay_public(s, b)))
     }
 
     /// A bounded sample of *already discovered* hypotheses, including when the opening
@@ -1753,6 +1715,7 @@ impl SeedTracker {
         }
     }
 
+    #[cfg(test)]
     fn replay_public(&self, seed: u32, burn: u8) -> Option<Engine> {
         self.replay_public_checked(seed, burn, None).ok()
     }
@@ -2160,6 +2123,7 @@ impl SeedTracker {
     /// Offline explicit-root setup only. Finish pending work on the already
     /// observed screen, not another command. A complete ambiguous pass stays
     /// ambiguous; an interrupted pass never becomes a certificate.
+    #[cfg(test)]
     pub(crate) fn finish_probe_audit(&mut self, obs: &Value, deadline: Instant) {
         while !self.failed && !self.is_locked() && Instant::now() < deadline {
             if self.scan_state.is_none() &&
@@ -3260,27 +3224,6 @@ impl SeedTracker {
         }
         self.plan = CachedPlan::default();
         None
-    }
-
-    /// Keep `expected_sig` advancing cleanly through forced (`legal.len() == 1`) steps.
-    pub fn advance_forced_plan(&mut self, obs: &Value, action: &Value) {
-        let Some(eng) = self.locked_engine.as_ref() else {
-            return;
-        };
-        let cur_sig = engine_state_sig(eng);
-        if self.plan.expected_sig.as_deref() != Some(cur_sig.as_str()) {
-            self.plan = CachedPlan::default();
-            return;
-        }
-        let Some(code) = obs_action_to_engine_code(eng, obs, action) else {
-            self.plan = CachedPlan::default();
-            return;
-        };
-        if let Some(cmd) = self.plan.commands.pop_front().filter(|c| c.action == code) {
-            self.plan.issue(eng, cmd);
-        } else {
-            self.plan = CachedPlan::default();
-        }
     }
 }
 

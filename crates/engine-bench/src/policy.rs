@@ -77,9 +77,9 @@ fn default_nn_pol_weight() -> f32 {
 impl Default for PimcConfig {
     fn default() -> Self {
         Self {
-            mode: "hybrid".into(),
+            mode: "ismcts".into(),
             budget_ms: 300,
-            worlds: 0, // 0 = auto dynamic scaling (24w@200ms, 32w@300ms, 64w@1000ms, 96w@2500ms)
+            worlds: 0, // 0 = auto dynamic scaling
             threads: 16,
             level: 2,
             inner_iter: 20,
@@ -93,7 +93,7 @@ impl Default for PimcConfig {
 
 impl PimcConfig {
     pub(crate) fn uses_seed(&self) -> bool {
-        matches!(self.mode.as_str(), "seedlock" | "seedlock-fast")
+        self.mode == "seedlock-fast"
     }
 }
 
@@ -121,10 +121,6 @@ pub struct ObsTracker {
     observed_encores: engine_core::ObservedEncores,
     grant_ages: visible_grants::Grants,
     power_history: power_history::PowerHistory,
-    commitment: engine_core::search::public_tree::commitment::Pending,
-    priority_attempted: bool,
-    stopping_attempted: bool,
-    priority: Option<engine_core::search::public_tree::branch_policy::Program>,
     // Used only in explicitly seed-classified competition modes.
     episode_start: Option<Instant>,
     wire_step_ms: f64,
@@ -1117,8 +1113,8 @@ fn decide_select_pimc(
         }
 
         if cand_boards.len() >= 2 {
-            // For pure NN modes (`nn` / `nn-1step`), score post-select states directly via Value Head (<1ms)!
-            if (cfg.mode == "nn" || cfg.mode == "nn-1step") && cfg.nn.is_some() {
+            // For pure NN mode (`nn`), score post-select states directly via Value Head (<1ms)!
+            if cfg.mode == "nn" && cfg.nn.is_some() {
                 let bundle = cfg.nn.as_ref().unwrap();
                 let mut best_ci = 0usize;
                 let mut best_v = f32::NEG_INFINITY;
@@ -1160,7 +1156,7 @@ fn decide_select_pimc(
             let (winner, rollouts, _steps) = engine_core::search::eval_boards_across_worlds(
                 &cand_boards,
                 &world_seeds,
-                if cfg.mode == "public-tree" || tracked.public_guard.public_parent {
+                if tracked.public_guard.public_parent {
                     budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).clamp(1, 140)
                 } else { budget_ms },
                 cfg.threads,
@@ -1259,23 +1255,25 @@ fn decide_action_inner(
     cfg: &PimcConfig,
     t0: Instant,
 ) -> R<Decision> {
+    if !matches!(cfg.mode.as_str(), "seedlock-fast" | "ismcts" | "nn") {
+        return Err(format!(
+            "unsupported mode `{}`; expected `seedlock-fast`, `ismcts`, or `nn`",
+            cfg.mode
+        ));
+    }
     let Some(legal) = obs.get("legal").and_then(Value::as_array) else {
         return Err("obs missing legal actions".into());
     };
     if legal.is_empty() {
-        tracked.commitment.clear();
         return Err("empty obs.legal".into());
     }
     let is_select = legal[0].get(0).and_then(Value::as_str) == Some("select");
     let fast = cfg.mode == "seedlock-fast";
-    if !(cfg.mode == "public-tree" || fast && tracked.public_guard.retired()) || is_select || legal.len() == 1 {
-        tracked.commitment.clear();
-    }
     let deadline = fast.then(|| tracked.fast_deadline(obs, t0, cfg.budget_ms, cfg.step_cap_ms));
     let available = || deadline.map_or(cfg.budget_ms, |d|
         d.saturating_duration_since(Instant::now()).as_millis() as u64);
     if is_select {
-        if cfg.uses_seed() && !tracked.public_guard.public_parent && tracked.seed_tracker.is_locked() {
+        if fast && !tracked.public_guard.public_parent && tracked.seed_tracker.is_locked() {
             if let Some(action) = tracked.seed_tracker.planned_select(legal) {
                 return Ok(Decision {
                     action, meta: serde_json::json!({ "mode": "seedlock-select" }),
@@ -1305,10 +1303,8 @@ fn decide_action_inner(
 
     let nn = cfg.nn.as_ref().map(|b| engine_core::search::NnGuidance {
         net: &b.net, vocab: &b.vocab, val_weight: cfg.nn_val_weight, pol_weight: cfg.nn_pol_weight,
-        advisor: None, priority: None, prior: None,
     });
     if fast && available() < 20 {
-        tracked.commitment.clear();
         // An RTT spike can consume this screen's allowance, not disprove a seed. Keep
         // the action transcript current; do not schedule any scan, witness or cold solve.
         if tracked.seed_tracker.initialized && !tracked.public_guard.retired() {
@@ -1321,7 +1317,7 @@ fn decide_action_inner(
                     tracked.public_guard.retire("public-contradiction");
                 } else {
                     if obs["status"].is_array() { tracked.seed_tracker.sync_public_gauges(&base, obs["v"] == "uiobs.v2"); }
-                    if let Some(d) = tracked.seed_tracker.decide_locked_action(obs, legal, 0, cfg, *world_rng, nn.as_ref()) {
+                    if let Some(d) = tracked.seed_tracker.decide_locked_action(obs, legal, 0, cfg, *world_rng, None) {
                         tracked.public_guard.public_parent = false;
                         tracked.sync_shadow(&base);
                         let mut meta = serde_json::json!({"mode":"budget-route","planScore":d.score,"routeRepriced":d.repriced});
@@ -1339,11 +1335,11 @@ fn decide_action_inner(
         tracked.public_guard.public_parent = true;
         tracked.sync_shadow(&base);
         let (action, rollouts) = if legal.len() == 1 || legal_int.is_empty() { (legal[0].clone(), 0) } else {
-            let res = if nn.is_some() {
-                engine_core::search::pimc_search_on_board_nn(&base, &legal_int, &[], 1, 1, "nn", 1, 4, t0, nn.as_ref())?
+            let res = if let Some(g) = nn.as_ref() {
+                engine_core::search::nn_choose_action(&base, &legal_int, g, t0)?
             } else {
-                engine_core::search::public_tree::choose(&base, &legal_int, next_world_seed(world_rng),
-                    2, 1, 2, None, None)?
+                engine_core::search::ismcts::choose(&base, &legal_int, next_world_seed(world_rng),
+                    10, 1, 2, None)?
             };
             (int_to_obs.get(&n(&res["action"])).ok_or("budget policy returned unavailable action")?.clone(),
                 res["rollouts"].as_u64().unwrap_or(0))
@@ -1352,22 +1348,18 @@ fn decide_action_inner(
             elapsed_ms: t0.elapsed().as_secs_f64()*1000.0, rollouts, early_stop: true });
     }
 
-    // Both seed modes use the public tracker; fast shares each decision between
-    // synchronization and play rather than charging a separate opening budget.
-    // Run `sync_obs` BEFORE screen-agreement checks so `seedlock` can resolve
-    // unprompted Deck/DeckGrave holds, auto-recover false locks, and re-lock reshuffles.
+    // `seedlock-fast` shares each decision between public-evidence synchronization
+    // and play rather than charging a separate opening budget.
     let retired_before = tracked.public_guard.retired();
     let previously_locked = tracked.seed_tracker.is_locked();
-    if cfg.uses_seed() && (!fast || !retired_before) {
+    if fast && !retired_before {
         // Reserve a genuine root comparison even when the resumable opening scan uses its slice.
-        let scan_slice = fast.then(|| (cfg.budget_ms.saturating_mul(7) / 4).min(1400)
+        let scan_slice = Some((cfg.budget_ms.saturating_mul(7) / 4).min(1400)
             .min(available().saturating_sub(cfg.budget_ms.min(180))));
         tracked.seed_tracker.sync_obs(idx, obs, loadout, &base, scan_slice);
-        if fast && obs["status"].is_array() {
+        if obs["status"].is_array() {
             tracked.seed_tracker.sync_public_gauges(&base, obs["v"] == "uiobs.v2");
         }
-    }
-    if fast && !retired_before {
         if tracked.seed_tracker.failed {
             tracked.public_guard.retire(if previously_locked { "public-contradiction" } else { "model-exhausted" });
         } else if tracked.seed_tracker.locked_engine.as_ref().is_some_and(|b| !public_guard::agrees_with_screen(b, obs)) {
@@ -1375,7 +1367,8 @@ fn decide_action_inner(
         }
     }
     let is_ismcts = cfg.mode == "ismcts";
-    let public_cause = if cfg.mode == "public-tree" || is_ismcts {
+    let is_nn = cfg.mode == "nn";
+    let public_cause = if is_ismcts || is_nn {
         Some("screen")
     } else if fast {
         tracked.public_guard.reason()
@@ -1387,27 +1380,17 @@ fn decide_action_inner(
     tracked.public_guard.public_parent = public_cause.is_some();
     let repair = if public_cause.is_some() { tracked.reconcile_public_screen(idx, &mut base, obs) } else { ScreenRepair::default() };
     tracked.sync_shadow(&base);
-    // Elapsed includes UI hydration and any resumable opening scan.
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let step_budget_ms = if fast {
-        available()
-    } else if cfg.uses_seed() {
-        cfg.budget_ms.saturating_sub(elapsed_ms).max(150)
-    } else {
-        cfg.budget_ms
-    };
+    let step_budget_ms = if fast { available() } else { cfg.budget_ms };
 
     if legal.len() == 1 {
         let mut meta = serde_json::json!({"mode":"forced","routeRepriced":false});
-        if cfg.uses_seed() && public_cause.is_none() && tracked.seed_tracker.is_locked() {
-            if fast {
-                if tracked.seed_tracker.forecast_commands_left() != 0 {
-                    if let Some(d) = tracked.seed_tracker.decide_locked_action(obs, legal, 0, cfg, *world_rng, nn.as_ref()) {
-                        meta["routeRepriced"] = d.repriced.into();
-                        d.note_silent_suffix(&mut meta);
-                    }
-                }
-            } else { tracked.seed_tracker.advance_forced_plan(obs, &legal[0]); }
+        if fast && public_cause.is_none() && tracked.seed_tracker.is_locked()
+            && tracked.seed_tracker.forecast_commands_left() != 0
+        {
+            if let Some(d) = tracked.seed_tracker.decide_locked_action(obs, legal, 0, cfg, *world_rng, None) {
+                meta["routeRepriced"] = d.repriced.into();
+                d.note_silent_suffix(&mut meta);
+            }
         }
         return Ok(Decision {
             action: legal[0].clone(),
@@ -1418,24 +1401,49 @@ fn decide_action_inner(
         });
     }
 
-    let mut nn_guidance = nn;
-    if is_ismcts {
-        if legal_int.is_empty() {
-            return Ok(Decision {
-                action: legal[0].clone(),
-                meta: serde_json::json!({ "mode": "ismcts-empty-legal" }),
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                rollouts: 0,
-                early_stop: false,
-            });
-        }
-        let fan_ms = engine_core::search::ismcts::fan_budget_ms(
-            &base,
-            &legal_int,
-            cfg.budget_ms,
-            cfg.step_cap_ms,
-        );
-        let remaining = fan_ms.saturating_sub(t0.elapsed().as_millis() as u64).max(25);
+    if legal_int.is_empty() {
+        return Ok(Decision {
+            action: legal[0].clone(),
+            meta: serde_json::json!({ "mode": "fallback-empty-legal" }),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            rollouts: 0,
+            early_stop: false,
+        });
+    }
+
+    if is_nn {
+        let g = nn.as_ref().ok_or("mode `nn` requires --nn-model")?;
+        let res = engine_core::search::nn_choose_action(&base, &legal_int, g, t0)?;
+        let code = n(&res["action"]);
+        let action = int_to_obs
+            .get(&code)
+            .ok_or_else(|| format!("nn returned unavailable action {code}"))?
+            .clone();
+        let mut meta = serde_json::to_value(res).map_err(|e| e.to_string())?;
+        meta["publicCause"] = Value::from("screen");
+        repair.annotate(&mut meta);
+        return Ok(Decision {
+            action,
+            meta,
+            rollouts: 0,
+            early_stop: true,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    if let Some(cause) = public_cause {
+        let (fan_ms, remaining) = if is_ismcts {
+            let f = engine_core::search::ismcts::fan_budget_ms(
+                &base,
+                &legal_int,
+                cfg.budget_ms,
+                cfg.step_cap_ms,
+            );
+            (f, f.saturating_sub(t0.elapsed().as_millis() as u64).max(25))
+        } else {
+            let rem = available().min(cfg.budget_ms).clamp(25, 220);
+            (rem, rem)
+        };
         let res = engine_core::search::ismcts::choose(
             &base,
             &legal_int,
@@ -1443,7 +1451,7 @@ fn decide_action_inner(
             remaining,
             cfg.threads,
             cfg.worlds,
-            nn_guidance.as_ref(),
+            nn.as_ref(),
         )?;
         let code = n(&res["action"]);
         let action = int_to_obs
@@ -1453,7 +1461,7 @@ fn decide_action_inner(
         let rollouts = res["rollouts"].as_u64().unwrap_or(0);
         let early_stop = res["earlyStop"].as_bool().unwrap_or(false);
         let mut meta = serde_json::to_value(res).map_err(|e| e.to_string())?;
-        meta["publicCause"] = Value::from("screen");
+        meta["publicCause"] = Value::from(cause);
         meta["fanBudgetMs"] = Value::from(fan_ms);
         repair.annotate(&mut meta);
         return Ok(Decision {
@@ -1464,86 +1472,7 @@ fn decide_action_inner(
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
-    if let Some(cause) = public_cause {
-        let mut fit_info = None;
-        let fit_allowance = if fast { available().min(cfg.budget_ms) }
-            else { cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64) };
-        if fit_allowance >= 320 || tracked.priority.is_some() {
-            if let Some(g) = nn_guidance.as_mut().filter(|g| g.priority.is_none()) {
-                if tracked.priority.as_ref().is_some_and(|p| p.calendar_expired(g.vocab,&base)) {
-                    tracked.priority = None;
-                }
-                if g.prior.is_none() && g.advisor.is_none() && !tracked.priority_attempted
-                    && base.turn <= 3 && base.limit_turn - base.turn >= 4 && fit_allowance >= 320 && cfg.threads >= 4
-                    && legal_int.iter().filter(|&&a| a < -1).take(2).count() == 2 {
-                    tracked.priority_attempted = true;
-                    let begin = Instant::now();
-                    let remaining = fit_allowance;
-                    let fit = engine_core::search::public_tree::calendar_search::fit(&base,&legal_int,g,
-                        *world_rng ^ 0x326e_819b, (remaining / 2).min(340), cfg.threads);
-                    let accepted = fit.policy.is_some();
-                    tracked.priority = fit.policy;
-                    fit_info = Some((fit.rollouts, "agendaFit", serde_json::json!({"accepted":accepted,
-                        "candidates":fit.candidates,"trainRows":fit.train_rows,"trainPairs":fit.train_pairs,"trainChanges":fit.train_changes,
-                        "testWorlds":fit.test_worlds,"responsiveWorlds":fit.responsive,"validationChanges":fit.changes,
-                        "relativeGain":fit.relative_gain,"relativeSE":fit.relative_se,"proposal":fit.proposal,
-                        "rollouts":fit.rollouts,"steps":fit.steps,"ms":begin.elapsed().as_secs_f64()*1000.0})));
-                }
-                let target = if tracked.stopping_attempted { None } else {
-                    engine_core::search::public_tree::episode::last_drink(g.vocab, &base, &legal_int)
-                };
-                if (!tracked.priority_attempted || target.is_some()) && g.prior.is_some() && g.advisor.is_none() && legal_int.len() >= 2
-                    && cfg.budget_ms >= 320 && cfg.threads >= 4 && base.limit_turn - base.turn >= 3 {
-                    tracked.priority_attempted = true;
-                    tracked.stopping_attempted |= target.is_some();
-                    let remaining = cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64);
-                    let begin = Instant::now();
-                    // Do not consume an extra draw from the ordinary root-racing tape.
-                    let previous = engine_core::search::NnGuidance { priority: tracked.priority.as_ref(), ..*g };
-                    let salt = if target.is_some() { 0x3195_76e1 } else { 0x6e19_8f2b };
-                    let fit = engine_core::search::public_tree::episode::fit(&base, &legal_int, &previous, target,
-                        *world_rng ^ salt, (remaining / 2).min(440), cfg.threads);
-                    let accepted = fit.policy.is_some();
-                    if let Some(p) = fit.policy { tracked.priority = Some(p); }
-                    fit_info = Some((fit.rollouts, "episodeFit", serde_json::json!({"accepted":accepted,"targetDrink":target,
-                        "trainingPaths":fit.paths,"exerciseOpportunities":fit.opportunities,"pricedExercises":fit.priced_exercises,
-                        "trainingStates":fit.states,"trainingPairs":fit.pairs,"trainingRollouts":fit.training_rollouts,
-                        "testWorlds":fit.test_worlds,"validationChanges":fit.changes,"rollouts":fit.rollouts,"steps":fit.steps,
-                        "relativeGain":fit.relative_gain,"relativeSE":fit.relative_se,"ms":begin.elapsed().as_secs_f64()*1000.0})));
-                }
-                g.priority = tracked.priority.as_ref();
-            }
-        }
-        // No candidate model enters this search, even during the discovery-turn guard.
-        // Budget follows the irreversible choices on this screen, not the time spent on a lost line.
-        let cap = if legal_int.len() >= 4 && legal_int.iter().any(|&a| a < -1) {
-            if base.turn <= 3 { 210 } else { 175 }
-        } else if base.limit_turn - base.turn <= 2 { 145 }
-        else if legal_int.len() <= 2 { 85 } else { 130 };
-        let cap = if nn_guidance.is_some() && base.limit_turn - base.turn > 2 && legal_int.len() >= 3
-            && legal_int.iter().any(|&a| a >= 0) { cap + 40 } else { cap };
-        let cap = if nn_guidance.is_some() && cfg.threads >= 4
-            && base.limit_turn - base.turn > 2 && legal_int.len() >= 3 && legal_int.iter().any(|&a| a >= 0)
-            { cap + if nn_guidance.as_ref().is_some_and(|g| g.prior.is_some()) { 70 } else { 95 } } else { cap };
-        let remaining = if fast { available().min(cfg.budget_ms).min(cap) }
-            else { cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).clamp(1, cap) };
-        let res = engine_core::search::public_tree::choose(&base, &legal_int, next_world_seed(world_rng),
-            remaining, cfg.threads, cfg.worlds, nn_guidance.as_ref(),
-            Some(&mut tracked.commitment))?;
-        let code = n(&res["action"]);
-        let action = int_to_obs.get(&code).ok_or_else(|| format!("public search returned unavailable action {code}"))?.clone();
-        let mut rollouts = res["rollouts"].as_u64().unwrap_or(0);
-        let early_stop = res["earlyStop"].as_bool().unwrap_or(false);
-        let mut meta = serde_json::to_value(res).map_err(|e| e.to_string())?;
-        meta["publicCause"] = Value::from(cause);
-        if let Some((n, key, fit)) = fit_info {
-            rollouts += u64::from(n);
-            meta["rollouts"] = rollouts.into();
-            meta[key] = fit;
-        }
-        repair.annotate(&mut meta);
-        return Ok(Decision { action, meta, rollouts, early_stop, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0 });
-    }
+
     if fast && !tracked.seed_tracker.is_locked() && step_budget_ms >= 20 {
         let count = if cfg.worlds == 0 { cfg.threads.clamp(4, 24) } else { cfg.worlds.clamp(1, 32) };
         let until = Instant::now() + Duration::from_millis((step_budget_ms / 5).min(100));
@@ -1585,62 +1514,18 @@ fn decide_action_inner(
         }
     }
 
-    if cfg.uses_seed() && tracked.seed_tracker.is_locked() {
-        if !fast && tracked.seed_tracker.needs_post_reshuffle_averaging() {
-            // After re-anchoring, keep the inferred current-cycle order but sample future RNG.
-            if let Some(deck_locked_base) = tracked.seed_tracker.build_deck_locked_board(&base) {
-                let w_count = if cfg.worlds > 0 { cfg.worlds } else { 32 };
-                let w_seeds = world_seeds(world_rng, w_count);
-                if !legal_int.is_empty() {
-                    let ld_mode = if nn_guidance.is_some() { "locked-deck-nn" } else { "locked-deck" };
-                    let search_t0 = Instant::now();
-                    if let Ok(res_cell) = engine_core::search::pimc_search_on_board_nn(
-                        &deck_locked_base,
-                        &legal_int,
-                        &w_seeds,
-                        step_budget_ms,
-                        cfg.threads,
-                        ld_mode,
-                        cfg.level,
-                        cfg.inner_iter,
-                        search_t0,
-                        nn_guidance.as_ref(),
-                    ) {
-                        let chosen_code = n(&res_cell["action"]);
-                        let action = int_to_obs
-                            .get(&chosen_code)
-                            .cloned()
-                            .unwrap_or_else(|| legal[0].clone());
-                        let rollouts = res_cell["rollouts"].as_u64().unwrap_or(0);
-                        let early_stop = res_cell["earlyStop"].as_bool().unwrap_or(false);
-                        return Ok(Decision {
-                            action,
-                            meta: serde_json::json!({
-                                "mode": ld_mode,
-                                "lockTurn": tracked.seed_tracker.lock_turn,
-                                "worlds": w_count,
-                                "rollouts": rollouts,
-                            }),
-                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                            rollouts,
-                            early_stop,
-                        });
-                    }
-                }
-            }
-        }
+    if fast && tracked.seed_tracker.is_locked() {
         let s = next_world_seed(world_rng);
-        let locked_nn = if fast { None } else { nn_guidance.as_ref() };
         if let Some(d) = tracked.seed_tracker.decide_locked_action(
             obs,
             legal,
             step_budget_ms,
             cfg,
             s,
-            locked_nn,
+            None,
         ) {
             let mut meta = serde_json::json!({
-                "mode": if !fast { "seedlock-open" } else if d.reused { "route-cache" } else { "route-search" },
+                "mode": if d.reused { "route-cache" } else { "route-search" },
                 "lockTurn": tracked.seed_tracker.lock_turn,
                 "planScore": d.score,
                 "rollouts": d.rollouts,
@@ -1657,66 +1542,21 @@ fn decide_action_inner(
         }
     }
 
-    let deck_len = obs.get("deck").and_then(Value::as_array).map_or(0, Vec::len);
-    let grave_len = obs.get("grave").and_then(Value::as_array).map_or(0, Vec::len);
-    let deterministic = deck_len <= 1 && grave_len == 0;
-    let w_count = if deterministic {
-        1
-    } else if fast && cfg.worlds == 0 {
-        cfg.threads.clamp(2, 16)
-    } else if cfg.worlds == 0 {
-        // Dynamic world scaling with thinking budget (kills fixed-16w saturation at >=500ms).
-        if cfg.budget_ms <= 250 {
-            24
-        } else if cfg.budget_ms <= 500 {
-            32
-        } else if cfg.budget_ms <= 1200 {
-            64
+    // Fallback when `seedlock-fast` has not yet locked and no belief bank was built.
+    let rem_budget_ms = available().min(cfg.budget_ms).clamp(25, 180);
+    let res_cell = if rem_budget_ms < 40 {
+        if let Some(g) = nn.as_ref() {
+            engine_core::search::nn_choose_action(&base, &legal_int, g, t0)?
         } else {
-            96
+            engine_core::search::ismcts::choose(
+                &base, &legal_int, next_world_seed(world_rng), rem_budget_ms, cfg.threads, cfg.worlds, None,
+            )?
         }
     } else {
-        cfg.worlds.max(1)
+        engine_core::search::ismcts::choose(
+            &base, &legal_int, next_world_seed(world_rng), rem_budget_ms, cfg.threads, cfg.worlds, nn.as_ref(),
+        )?
     };
-    let world_seeds = world_seeds(world_rng, w_count);
-
-    if legal_int.is_empty() {
-        return Ok(Decision {
-            action: legal[0].clone(),
-            meta: serde_json::json!({ "mode": "fallback-empty-legal" }),
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            rollouts: 0,
-            early_stop: false,
-        });
-    }
-
-    let search_t0 = Instant::now();
-    let eff_mode = if fast && step_budget_ms < 80 && cfg.nn.is_some() {
-        "nn"
-    } else if cfg.uses_seed() {
-        if cfg.nn.is_some() { "nn-hybrid" } else { "hybrid" }
-    } else {
-        cfg.mode.as_str()
-    };
-    let rem_budget_ms = if fast {
-        available().min(cfg.budget_ms).min(180)
-    } else if cfg.uses_seed() {
-        cfg.budget_ms.saturating_sub(t0.elapsed().as_millis() as u64).max(50)
-    } else {
-        step_budget_ms
-    };
-    let res_cell = engine_core::search::pimc_search_on_board_nn(
-        &base,
-        &legal_int,
-        &world_seeds,
-        rem_budget_ms,
-        cfg.threads,
-        eff_mode,
-        cfg.level,
-        cfg.inner_iter,
-        search_t0,
-        nn_guidance.as_ref(),
-    )?;
     let chosen_code = n(&res_cell["action"]);
     let action = int_to_obs
         .get(&chosen_code)
@@ -1732,278 +1572,4 @@ fn decide_action_inner(
         rollouts,
         early_stop,
     })
-}
-
-#[cfg(test)]
-mod fidelity_diag {
-    use super::*;
-    use crate::judge::LocalJudge;
-    use crate::problem::{load_cases, load_problems};
-    use std::path::Path;
-
-    fn status_summary(e: &Engine) -> Vec<String> {
-        let snap = e.snapshot(false);
-        let mut out: Vec<String> = engine_core::arr(&snap["statuses"])
-            .iter()
-            .map(|st| {
-                format!(
-                    "{}:v={},t={},g={},ts={}",
-                    s(&st["kind"]),
-                    n(&st["value"]),
-                    n(&st["turns"]),
-                    n(&st["grantedTurn"]),
-                    engine_core::b(&st["turnStartGrant"]) as u8
-                )
-            })
-            .collect();
-        out.sort();
-        out
-    }
-
-    fn ench_summary(e: &Engine) -> Vec<String> {
-        let mut out: Vec<String> = e
-            .enchantments
-            .iter()
-            .filter(|en| !en.enchant_id().is_empty())
-            .map(|en| {
-                format!(
-                    "{}:u={:?},exp={:?}",
-                    en.enchant_id(),
-                    en.remaining_uses(),
-                    en.expires_turn()
-                )
-            })
-            .collect();
-        out.sort();
-        out
-    }
-
-    #[test]
-    #[ignore]
-    fn diagnose_worst_problems() {
-        let master = Arc::new(
-            engine_core::Master::open(Path::new(r"E:\code\gakumas-engine\data\master.gkmp"))
-                .expect("load master.gkmp"),
-        );
-        let idx = BenchMasterIndex::build(master);
-        let probs_vec = load_problems(Path::new(r"E:\code\gakumas-engine\data\bench\hif-problems.json"))
-            .expect("load problems");
-        let probs: HashMap<String, _> = probs_vec.into_iter().map(|p| (p.id.clone(), p)).collect();
-        let cases = load_cases(Path::new(r"E:\code\gakumas-engine\data\bench\core.json")).expect("load cases");
-
-        let target_ids = [
-            "AS-A7TVEQAN",
-            "AS-93WKA9BK",
-            "AS-WDKWQYW5",
-            "AS-DE36RWPS",
-            "AS-4G377XCN",
-            "AS-P8ZJTXNA",
-        ];
-
-        for pid in target_ids {
-            let c = cases.iter().find(|x| x.id == pid && x.slot == 0).unwrap();
-            let p = &probs[pid];
-            let mut judge = LocalJudge::new(&idx, p, c.seed).unwrap();
-            let loadout = judge.loadout.clone();
-            let mut tracked = ObsTracker::default();
-            let mut world_rng: u32 = 0x574f_524c;
-            let cfg = PimcConfig {
-                budget_ms: 150,
-                worlds: 16,
-                threads: 16,
-                ..PimcConfig::default()
-            };
-
-            println!("\n==================== {pid}#0 ({} {}) ====================", p.plan, p.stage);
-            let mut step = 0usize;
-            let mut mismatch_steps = 0usize;
-            let mut score_1step_diffs = 0usize;
-            let mut max_1step_diff = 0i32;
-
-            // Also test: 1-step diff AND true-engine shuffled-deck PIMC vs reconstructed PIMC!
-            let mut judge_true_pimc = LocalJudge::new(&idx, p, c.seed).unwrap();
-
-            while !judge.is_finished() && step < 120 {
-                let obs = judge.public_obs();
-                tracked.observe(&obs);
-
-                let (mut recon, _legal_int, _map) =
-                    hydrate_with_shadow(&idx, &obs, &loadout, &tracked).unwrap();
-
-                let real = judge.engine_ref();
-                let mut diffs = Vec::new();
-
-                // Compare scalars
-                if real.turn != recon.turn { diffs.push(format!("turn: real={} recon={}", real.turn, recon.turn)); }
-                if real.limit_turn != recon.limit_turn { diffs.push(format!("limit_turn: real={} recon={}", real.limit_turn, recon.limit_turn)); }
-                if real.limit_border != recon.limit_border { diffs.push(format!("limit_border: real={} recon={}", real.limit_border, recon.limit_border)); }
-                if real.playable_this_turn() != recon.playable_this_turn() {
-                    diffs.push(format!("playable: real={} recon={}", real.playable_this_turn(), recon.playable_this_turn()));
-                }
-                if real.base_plays_spent != recon.base_plays_spent {
-                    diffs.push(format!("base_plays_spent: real={} recon={}", real.base_plays_spent, recon.base_plays_spent));
-                }
-                if real.turn_score != recon.turn_score {
-                    diffs.push(format!("turn_score: real={} recon={}", real.turn_score, recon.turn_score));
-                }
-                if real.full_power_point_sum != recon.full_power_point_sum {
-                    diffs.push(format!("fpp_sum: real={} recon={}", real.full_power_point_sum, recon.full_power_point_sum));
-                }
-                if real.total_consume_stamina != recon.total_consume_stamina {
-                    diffs.push(format!("consume_stam: real={} recon={}", real.total_consume_stamina, recon.total_consume_stamina));
-                }
-                if real.stance_change_count.get("total") != recon.stance_change_count.get("total") {
-                    diffs.push(format!("stance_cnt: real={} recon={}", real.stance_change_count.get("total"), recon.stance_change_count.get("total")));
-                }
-                if !real.scheduled.is_empty() {
-                    diffs.push(format!("scheduled: real={} recon={}", real.scheduled.len(), recon.scheduled.len()));
-                }
-
-                let rs = status_summary(real);
-                let cs = status_summary(&recon);
-                if rs != cs {
-                    let missing: Vec<_> = rs.iter().filter(|x| !cs.contains(x)).cloned().collect();
-                    let extra: Vec<_> = cs.iter().filter(|x| !rs.contains(x)).cloned().collect();
-                    if !missing.is_empty() || !extra.is_empty() {
-                        diffs.push(format!("statuses miss={missing:?} extra={extra:?}"));
-                    }
-                }
-
-                let re = ench_summary(real);
-                let ce = ench_summary(&recon);
-                if re != ce {
-                    let mut rc: HashMap<&str, usize> = HashMap::new();
-                    let mut cc: HashMap<&str, usize> = HashMap::new();
-                    for x in &re { *rc.entry(x.as_str()).or_default() += 1; }
-                    for x in &ce { *cc.entry(x.as_str()).or_default() += 1; }
-                    let mut ediff = Vec::new();
-                    for (k, &v) in &rc {
-                        let cv = cc.get(k).copied().unwrap_or(0);
-                        if cv != v { ediff.push(format!("-{k}(real={v},rec={cv})")); }
-                    }
-                    for (k, &v) in &cc {
-                        if !rc.contains_key(k) { ediff.push(format!("+{k}(rec={v})")); }
-                    }
-                    diffs.push(format!("ench: {}", ediff.join(", ")));
-                }
-
-                if !diffs.is_empty() {
-                    mismatch_steps += 1;
-                    if mismatch_steps <= 6 {
-                        println!("  [step {step} T{}] {}", real.turn, diffs.join(" | "));
-                    }
-                }
-
-                let dec = decide_action(&idx, &obs, &loadout, &mut tracked, &mut world_rng, &cfg).unwrap();
-
-                // 1-step score prediction check on non-select actions
-                if dec.action[0].as_str() != Some("select") {
-                    let action_code = match dec.action[0].as_str() {
-                        Some("end") => -1,
-                        Some("play") => dec.action[1].as_i64().unwrap() as i32,
-                        Some("drink") => {
-                            let slot = dec.action[1].as_u64().unwrap() as usize;
-                            let obs_drinks: Vec<&str> = obs["drinks"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-                            let did = obs_drinks[slot];
-                            let di = recon.drinks.iter().position(|d| d.id() == did).unwrap_or(0);
-                            -2 - di as i32
-                        }
-                        _ => -1,
-                    };
-                    // Align RNG and deck order on recon to isolate state fidelity from RNG!
-                    recon.rng = real.rng;
-                    let mut r_trial = real.clone();
-                    let mut c_trial = recon.clone();
-                    let r_ok = r_trial.step_with_selects(action_code, Vec::new()).is_ok();
-                    let c_ok = c_trial.step_with_selects(action_code, Vec::new()).is_ok();
-                    if r_ok && c_ok {
-                        let dsc = (r_trial.score_of() - c_trial.score_of()).abs();
-                        if dsc > 0 {
-                            score_1step_diffs += 1;
-                            if dsc > max_1step_diff { max_1step_diff = dsc; }
-                            if score_1step_diffs <= 3 {
-                                let card_info = if action_code >= 0 {
-                                    let rc = real.pools.hand.get(action_code as usize).map(|&c| real.card(c).to_cell());
-                                    let cc = recon.pools.hand.get(action_code as usize).map(|&c| recon.card(c).to_cell());
-                                    format!(" | real_card={rc:?} recon_card={cc:?}")
-                                } else {
-                                    String::new()
-                                };
-                                println!(
-                                    "  [1-step DIFF @ step {step} T{} act={}] real_sc={} recon_sc={} (diff={}) | real_blk={} rec_blk={} | real_stam={} rec_stam={} | real_played={}{card_info}",
-                                    real.turn, dec.action, r_trial.score_of(), c_trial.score_of(),
-                                    r_trial.score_of() - c_trial.score_of(),
-                                    r_trial.block, c_trial.block,
-                                    r_trial.stamina, c_trial.stamina,
-                                    real.played.len(),
-                                );
-                            }
-                        }
-                    }
-                }
-
-                tracked.record_action(&obs, &dec.action);
-                judge.step(&dec.action).unwrap();
-                step += 1;
-            }
-
-            // Now run True-State PIMC (same 150ms, 16 worlds, ONLY deck reshuffled + rng randomized, ZERO obs loss!)
-            let mut rng2: u32 = 0x574f_524c;
-            let mut steps2 = 0usize;
-            while !judge_true_pimc.is_finished() && steps2 < 120 {
-                let obs = judge_true_pimc.public_obs();
-                let legal = obs["legal"].as_array().unwrap();
-                let act = if legal.len() == 1 {
-                    legal[0].clone()
-                } else if legal[0][0].as_str() == Some("select") {
-                    decide_select_heuristic(&idx, &obs, legal)
-                } else {
-                    // Use judge_true_pimc's exact engine directly, only reshuffling deck in worlds!
-                    let base = judge_true_pimc.engine_ref();
-                    let mut world_seeds = Vec::with_capacity(16);
-                    for _ in 0..16 {
-                        let _ = Engine::next_rand_u32(&mut rng2, 1);
-                        world_seeds.push(rng2);
-                    }
-                    let mut leg_codes = Vec::new();
-                    let mut code_to_act: HashMap<i32, Value> = HashMap::new();
-                    for a in legal {
-                        let op = a[0].as_str().unwrap();
-                        let code = match op {
-                            "end" => -1,
-                            "play" => a[1].as_i64().unwrap() as i32,
-                            "drink" => {
-                                let obs_slot = a[1].as_u64().unwrap() as usize;
-                                let mut cur = 0usize;
-                                let mut di_found = 0usize;
-                                for (di, d) in base.drinks.iter().enumerate() {
-                                    let u = d.uses.max(0) as usize;
-                                    if obs_slot < cur + u { di_found = di; break; }
-                                    cur += u;
-                                }
-                                -2 - di_found as i32
-                            }
-                            _ => continue,
-                        };
-                        if !code_to_act.contains_key(&code) {
-                            leg_codes.push(code);
-                            code_to_act.insert(code, a.clone());
-                        }
-                    }
-                    let chosen = engine_core::search::pimc_search_board(
-                        base, &leg_codes, &world_seeds, 150, 16, "hybrid", 2, 20,
-                    );
-                    code_to_act.get(&chosen).cloned().unwrap_or_else(|| legal[0].clone())
-                };
-                judge_true_pimc.step(&act).unwrap();
-                steps2 += 1;
-            }
-
-            println!(
-                "SUMMARY {pid}#0: recon_pimc={} | true_state_pimc={} | mismatch_steps={mismatch_steps}/{step} | 1step_score_diffs={score_1step_diffs} (max_diff={max_1step_diff})",
-                judge.score(),
-                judge_true_pimc.score()
-            );
-        }
-    }
 }

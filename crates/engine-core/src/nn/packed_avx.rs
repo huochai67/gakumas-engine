@@ -15,34 +15,6 @@ pub(super) fn write_panels(weights: &[f32], bias: &[f32], x: &[f32], out: &mut [
     0
 }
 
-#[inline]
-pub(super) fn four_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    { std::is_x86_feature_detected!("avx") }
-    #[cfg(not(target_arch = "x86_64"))]
-    { false }
-}
-
-/// Four independent input/output pairs; no activation staging or tail path.
-#[inline]
-pub(super) fn write_four(weights: &[f32], bias: &[f32], lanes: [(&[f32], &mut [f32]); 4]) -> Option<()> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let n = lanes[0].0.len();
-        let rows = bias.len();
-        if !four_available() || n == 0 || rows == 0 || rows % 16 != 0
-            || n.checked_mul(rows) != Some(weights.len())
-            || lanes.iter().any(|(x, y)| x.len() != n || y.len() != rows)
-        { return None; }
-        // SAFETY: both panels in every pair are complete, and every lane spans
-        // precisely n inputs and rows outputs. The four mutable slices are disjoint.
-        unsafe { avx::four(weights, bias, lanes, n) };
-        Some(())
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    { let _ = (weights, bias, lanes); None }
-}
-
 #[cfg(target_arch = "x86_64")]
 mod avx {
     use std::arch::x86_64::*;
@@ -59,34 +31,6 @@ mod avx {
             while row < filled {
                 group::<1>(weights, bias, x, out, row);
                 row += 8;
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx")]
-    pub(super) unsafe fn four(weights: &[f32], bias: &[f32], lanes: [(&[f32], &mut [f32]); 4], n: usize) {
-        let ptrs = lanes.map(|(x, y)| (x.as_ptr(), y.as_mut_ptr()));
-        // SAFETY: write_four checked the entire panel pair and all lane extents.
-        unsafe {
-            for row in (0..bias.len()).step_by(16) {
-                let p = weights.as_ptr().add(row * n);
-                let q = p.add(8 * n);
-                let mut a = [_mm256_loadu_ps(bias.as_ptr().add(row)); 4];
-                let mut b = [_mm256_loadu_ps(bias.as_ptr().add(row + 8)); 4];
-                for i in 0..n {
-                    let w0 = _mm256_loadu_ps(p.add(8 * i));
-                    let w1 = _mm256_loadu_ps(q.add(8 * i));
-                    for k in 0..4 {
-                        let v = _mm256_set1_ps(*ptrs[k].0.add(i));
-                        a[k] = _mm256_add_ps(a[k], _mm256_mul_ps(w0, v));
-                        b[k] = _mm256_add_ps(b[k], _mm256_mul_ps(w1, v));
-                    }
-                }
-                for k in 0..4 {
-                    let dst = ptrs[k].1.add(row);
-                    _mm256_storeu_ps(dst, a[k]);
-                    _mm256_storeu_ps(dst.add(8), b[k]);
-                }
             }
         }
     }

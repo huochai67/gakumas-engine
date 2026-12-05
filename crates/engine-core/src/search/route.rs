@@ -2,20 +2,8 @@
 //! commands, not an estimate of future value. Checkpoints are private to one search/root.
 use super::*;
 
-mod bridge;
 mod chokudai;
-mod corpus_prior;
-pub use corpus_prior::CorpusPrior;
-mod credit;
-mod duel;
-mod frontier;
-mod leaf_tail;
-#[cfg(feature = "route-ledger")]
-mod ledger;
-mod teacher_policy;
-mod turn_race;
 mod waypoints;
-pub mod work_probe;
 
 pub struct RouteResult {
     pub commands: Vec<RecordedCommand>,
@@ -203,8 +191,6 @@ fn install(elite: &std::sync::Mutex<Option<Arc<Guide>>>, rank: LineRank, _source
     let mut slot = elite.lock().unwrap();
     if slot.as_ref().is_none_or(|old| rank > old.rank) {
         let g = next();
-        #[cfg(feature = "route-ledger")]
-        ledger::record(&g, _source);
         *slot = Some(g);
         return true;
     }
@@ -743,52 +729,18 @@ pub fn improve_route_with_auto_hold(
     level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
 ) -> Option<RouteResult> {
     if threads >= 16 && budget_ms >= 200 {
-        improve_lanes::<2>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold,
-            ColdLanes::Base, |_, _, _, _, _, _| {}, |_, _, _| {}, #[cfg(feature = "route-ledger")] None)
+        improve_lanes::<2>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold)
     } else {
-        improve_lanes::<1>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold,
-            ColdLanes::Base, |_, _, _, _, _, _| {}, |_, _, _| {}, #[cfg(feature = "route-ledger")] None)
+        improve_lanes::<1>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold)
     }
-}
-
-#[derive(Clone, Copy)]
-pub enum ColdLanes<'a> {
-    Base,
-    ExtraTeacher,
-    TeacherRestarts,
-    Fortified,
-    EarlyRepair,
-    Corpus(&'a CorpusPrior<'a>),
-}
-
-// One cold worker can repair as soon as a terminal exists. If nobody has offered one
-// yet, spend the wait actually playing; never manufacture a parent out of a partial run.
-fn first_repair_parent(root: &Engine, legal: &[i32], elite: &std::sync::Mutex<Option<Arc<Guide>>>,
-                       rng: &mut u32, deadline: Instant) -> (Option<Arc<Guide>>, SearchStats) {
-    let mut stats = SearchStats { rollouts: 0, steps: 0 };
-    let policy = PolicyMap::default();
-    while Instant::now() < deadline {
-        if let Some(g) = elite.lock().unwrap().clone() { return (Some(g), stats); }
-        let line = playout_with_temp::<false>(root, &policy, rng, Some(legal), 1.0, &mut stats);
-        if line.rank == LineRank::MIN || Instant::now() >= deadline { continue; }
-        if let Some(g) = elite.lock().unwrap().as_ref().filter(|g| g.rank >= line.rank).cloned() {
-            return (Some(g), stats);
-        }
-        if let Some(g) = Guide::replay(root, legal, line.commands).filter(|g| g.rank == line.rank) {
-            install(elite, g.rank, "early-pilot", || Arc::new(g));
-        }
-    }
-    (None, stats)
 }
 
 fn retire_elites<const GROUPS: usize>(
     elites: [std::sync::Mutex<Option<Arc<Guide>>>; GROUPS], rollouts: [u64; GROUPS],
-    mut observe: impl FnMut(usize, &Guide, u64),
 ) -> Option<RouteResult> {
     let mut best: Option<Arc<Guide>> = None;
-    for (group, elite) in elites.into_iter().enumerate() {
+    for elite in elites {
         if let Some(g) = elite.into_inner().unwrap() {
-            observe(group, &g, rollouts[group]);
             if best.as_ref().is_none_or(|old| g.rank > old.rank) { best = Some(g); }
         }
     }
@@ -836,9 +788,6 @@ fn v5_discovery_cfg(ti: usize, budget_ms: u64, rem: i32, drink_hold_bias: f32) -
 fn improve_lanes<const GROUPS: usize>(
     base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
     level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
-    cold: ColdLanes<'_>, observe: impl Fn(usize, bool, bool, &SearchStats, Option<i32>, Option<bool>) + Sync,
-    mut retire: impl FnMut(usize, &Guide, u64),
-    #[cfg(feature = "route-ledger")] journal: Option<&ledger::Journal>,
 ) -> Option<RouteResult> {
     let _adh_main = AutoDeckHoldGuard::set(online_auto_deck_hold);
     let start = Instant::now();
@@ -846,7 +795,7 @@ fn improve_lanes<const GROUPS: usize>(
     let deadline = start + budget;
     let mut initial = Guide::replay(base, legal, incumbent.to_vec());
     let rem = base.limit_turn - base.turn;
-    let use_v5 = matches!(cold, ColdLanes::Base) && threads >= 4 && budget_ms >= 120;
+    let use_v5 = threads >= 4 && budget_ms >= 120;
     let short_hand = base.pools.hand.len() <= 4 && base.drinks.iter().all(|d| d.uses == 0);
     if rem <= 2 || (rem == 3 && (use_v5 || short_hand)) {
         let slice = if use_v5 {
@@ -860,7 +809,6 @@ fn improve_lanes<const GROUPS: usize>(
         if initial.as_ref().is_none_or(|g| tail.rank >= g.rank) {
             if let Some(g) = Guide::replay(base, legal, tail.commands) {
                 if exhausted && g.rank == tail.rank {
-                    retire(0, &g, 0); // Exact early exit also has a verified winner for offline observers.
                     return Some(RouteResult { commands: g.commands, score: g.rank.score, rollouts: 0, exhaustive: true });
                 }
                 if initial.as_ref().is_none_or(|old| g.rank > old.rank) { initial = Some(g); }
@@ -892,8 +840,6 @@ fn improve_lanes<const GROUPS: usize>(
         island_seeds[0].as_ref().and_then(|g| g.commands.first()).map_or(i32::MIN, |c| c.action)
     );
     let run = |ti: usize| {
-        #[cfg(feature = "route-ledger")]
-        let _recording = journal.map(|j| j.enter(start, ti));
         let grp = group(ti);
         let elite = &elites[grp];
         let best_score_ref = &global_best_scores[grp];
@@ -1169,11 +1115,6 @@ fn improve_lanes<const GROUPS: usize>(
             let f0_ref = (grp == 0).then_some(&island0_first_action);
             return chokudai::search(base, legal, elite, best_score_ref, f0_ref, &mut rng, deadline, dh, variant);
         }
-        if rem >= 3 && legal.len() >= 3 && budget_ms >= 24 && turn_race::lane(lane_idx, lane_workers) {
-            if let Some(n) = turn_race::search(base, legal, island_prior, elite, &mut rng, deadline) {
-                return n;
-            }
-        }
         if rem >= 2 && budget_ms >= 24 && waypoints::lane(lane_idx, lane_workers) {
             return waypoints::search(base, legal, elite, &mut rng, ti, deadline);
         }
@@ -1182,17 +1123,7 @@ fn improve_lanes<const GROUPS: usize>(
                 return timed_discovery(base, legal, dates, &mut rng, elite, deadline);
             }
         }
-        // These alternatives change only a cold start. A priced incumbent keeps the base schedule.
-        let cold_eligible = !island_has_init && rem >= 3 && legal.len() >= 3 && threads >= 16 && budget_ms >= 48;
-        let extra = matches!(cold, ColdLanes::ExtraTeacher) && ti % 16 == 10 && cold_eligible;
-        let menu_teacher = nn.filter(|_| (lane_idx % 16 == 9 || (GROUPS == 3 && grp == 0 && local_ti == 1) || extra) && rem >= 3 && legal.len() >= 3 && budget_ms >= 48);
-        let restart_teacher = nn.filter(|_| matches!(cold, ColdLanes::TeacherRestarts) && ti == 10 && cold_eligible);
-        let fortified = nn.filter(|_| matches!(cold, ColdLanes::Fortified) && ti == 10 && cold_eligible);
-        let corpus = match cold {
-            ColdLanes::Corpus(prior) if cold_eligible && matches!(ti % 16, 3 | 10) => Some(prior),
-            _ => None,
-        };
-        if menu_teacher.is_none() && (!island_has_init || lane_idx % 8 == 1) && lane_idx % 4 == 1 {
+        if (!island_has_init || lane_idx % 8 == 1) && lane_idx % 4 == 1 {
             if let Some(g) = nn.and_then(|nn| teacher(base, legal, nn, &mut rng, lane_idx != 1, start + budget / 3)).map(Arc::new) {
                 if local.as_ref().is_none_or(|l| g.rank > l.rank) {
                     publish(&g, "teacher");
@@ -1201,24 +1132,11 @@ fn improve_lanes<const GROUPS: usize>(
                 rollouts += 1;
             }
         }
-        if matches!(cold, ColdLanes::EarlyRepair) && ti == 10 && cold_eligible {
-            let (parent, stats) = first_repair_parent(base, legal, elite, &mut rng, deadline);
-            local = parent;
-            rollouts += stats.rollouts;
-            observe(ti, false, false, &stats, local.as_ref().map(|g| g.rank.score), None);
-        } else if (!island_has_init || lane_idx % 4 <= 1) && Instant::now() < deadline {
+        if (!island_has_init || lane_idx % 4 <= 1) && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let end = Instant::now() + remaining / if lane_idx % 4 == 1 || island_has_init { 2 } else { 3 };
             let tape = sample_u32(&mut rng);
-            let (fresh, stats) = if let Some(g) = menu_teacher {
-                teacher_policy::search(base, legal, end, tape, g, teacher_policy::Prior::Menu)
-            } else if let Some(g) = restart_teacher {
-                teacher_policy::restarts(base, legal, g, tape, end)
-            } else if let Some(g) = fortified {
-                work_probe::fortified::narrow_seed(base, legal, g, tape, end)
-            } else if let Some(prior) = corpus {
-                corpus_prior::search(base, legal, end, tape, level.clamp(1, 2), inner.clamp(4, 32), [0.8, 1.0, 1.2][ti % 3], prior)
-            } else if use_v5 && lane_idx % 4 != 1 {
+            let (fresh, stats) = if use_v5 && lane_idx % 4 != 1 {
                 let cfg = v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold);
                 search_nrpa_portfolio_lane(
                     base, legal, end, tape, cfg, None, best_score_ref,
@@ -1243,16 +1161,11 @@ fn improve_lanes<const GROUPS: usize>(
                     [0.8, 1.0, 1.2][ti % 3], Some(legal), warm)
             };
             rollouts += stats.rollouts;
-            let mut published = false;
             if local.as_ref().is_none_or(|g| fresh.rank > g.rank) {
                 if let Some(g) = Guide::replay(base, legal, fresh.commands).filter(|g| g.rank == fresh.rank).map(Arc::new) {
-                    published = publish(&g, "discovery");
+                    publish(&g, "discovery");
                     local = Some(g);
                 }
-            }
-            if matches!(ti, 3 | 10) && initial.is_none() {
-                observe(ti, menu_teacher.is_some() || restart_teacher.is_some() || fortified.is_some(), corpus.is_some(),
-                    &stats, local.as_ref().map(|g| g.rank.score), Some(published));
             }
         }
         let mut actions = Vec::with_capacity(12);
@@ -1260,16 +1173,10 @@ fn improve_lanes<const GROUPS: usize>(
         let mut discrepancies = Discrepancies::default();
         let mut trials = 0u32;
         let mut stale = 0u32;
-        #[cfg(feature = "route-ledger")]
-        let mut excursions = journal.and_then(|j| j.excursions(start, ti));
         while Instant::now() < deadline {
             if lane_idx % 4 != 0 && trials % (if lane_idx % 4 >= 2 { 4 } else { 64 }) == 0 {
                 let shared = elite.lock().unwrap();
                 if shared.as_ref().is_some_and(|g| local.as_ref().is_none_or(|l| g.rank > l.rank)) {
-                    #[cfg(feature = "route-ledger")]
-                    if let (Some(track), Some(old), Some(new)) = (&mut excursions, &local, shared.as_ref()) {
-                        track.shared(trials, rollouts, old.rank.score, new.rank.score);
-                    }
                     local.clone_from(&shared);
                 }
             }
@@ -1299,16 +1206,12 @@ fn improve_lanes<const GROUPS: usize>(
                 if rank > g.rank || kick {
                     if let Some(next) = g.splice(pivot, legal, &mut suffix, rank).map(Arc::new) {
                         publish(&next, "repair");
-                        #[cfg(feature = "route-ledger")]
-                        if let Some(track) = &mut excursions { track.accepted(trials, rollouts, g, &next); }
                         local = Some(next);
                         stale = 0;
                     }
                 }
             }
         }
-        #[cfg(feature = "route-ledger")]
-        if let Some(track) = excursions { track.finish(trials, rollouts, local.as_deref()); }
         rollouts
     };
     let rollouts = std::thread::scope(|scope| {
@@ -1321,7 +1224,7 @@ fn improve_lanes<const GROUPS: usize>(
     });
     drop(island_seeds);
     drop(initial);
-    retire_elites(elites, rollouts, retire)
+    retire_elites(elites, rollouts)
 }
 
 #[cfg(test)]
@@ -1339,25 +1242,6 @@ mod tests {
         root.limit_turn = 1;
         root.drinks.push(Drink::new(data!("juice")).unwrap());
         root
-    }
-
-    #[test]
-    fn early_handoff_keeps_the_shared_parent_or_earns_one_from_the_public_menu() {
-        let b = juice_root();
-        let cmds = [-2, -1].map(|action| RecordedCommand { action, selects: Vec::new() }).to_vec();
-        let g = Arc::new(Guide::replay(&b, &[-1, -2], cmds).unwrap());
-        let until = Instant::now() + Duration::from_secs(1);
-        let mut rng = 7;
-        let slot = std::sync::Mutex::new(Some(Arc::clone(&g)));
-        let (adopted, stats) = first_repair_parent(&b, &[-1, -2], &slot, &mut rng, until);
-        assert!(Arc::ptr_eq(&adopted.unwrap(), &g));
-        assert_eq!((stats.steps, stats.rollouts, rng), (0, 0, 7));
-        let empty = std::sync::Mutex::new(None);
-        let (earned, stats) = first_repair_parent(&b, &[-1], &empty, &mut rng, until);
-        let earned = earned.unwrap();
-        assert_eq!((stats.steps, stats.rollouts, earned.commands[0].action, earned.rank.score), (1, 1, -1, 0));
-        assert_eq!(Guide::follow(&b, &earned.commands, |_| ()), Some(earned.rank));
-        assert!(Arc::ptr_eq(empty.lock().unwrap().as_ref().unwrap(), &earned));
     }
 
     #[test]

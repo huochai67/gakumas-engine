@@ -10,8 +10,6 @@ publish.workspace = true
 native-profile = []
 # Records pack-local form lookup requests in those sampled commands; offline calibration only.
 form-profile = ["native-profile"]
-# Record installed shared champions and accepted local escapes in an offline team probe.
-route-ledger = []
 
 [dependencies]
 serde.workspace = true

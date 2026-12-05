@@ -1,51 +1,43 @@
-# `gakumas-engine` 五大固化算法路线与版本迭代日志
+# `gakumas-engine` 求解架构与版本迭代日志
 
 > **署名说明**：
 > - **引擎核心与观测层保真底座**：**Neon & Astra** 共同完成
 > - **v0 初始基线**：**Astra**
-> - **v1 – v5.1**（PIMC / GKNet-v2 / `nn` / `hybrid` / `seedlock`）：**Neon**
-> - **v6+**（`seedlock-fast` / `public-tree` 与后续保真及调度优化）：**Neon & Astra** 共同完成
+> - **v1 – v5.1**（PIMC / GKNet-v2 / `nn` / 早期 `hybrid` & `seedlock`）：**Neon**
+> - **v6+**（`seedlock-fast` / `ismcts`、`GKNet-v3` 与后续保真及调度优化）：**Neon & Astra** 共同完成
 >
-> 完整历史研究快照（v6–v26 离线探索代码、实验笔记与一次性分析脚本）归档于 Git 分支 **`archive/v6-v26-research`**；主线 `main` 固化保留 **公共模拟器/观测层保真修复 + 5 条正交算法路线 + 离线明牌/回放诊断工具**，`Engine` 热路径零多余字段。
+> 主线 `main` 已完成仓库收口，仅保留 **各赛道唯一主力方案（`seedlock-fast` + `ismcts`）与纯网络模式（`nn`）**，并清理全部旧版模式与离线研究探针（`public-tree` / `hybrid` / `seedlock` v5.1 / `work_probe` / `opening_market` 等完整历史代码可通过 Git Tag `v0.3.2` 或分支 `archive/v6-v26-research` 查阅）。
 
 ---
 
-## 一、五大固化算法路线与标准命令预设
+## 一、保留算法路线与标准命令预设
 
 | # | 路线名称 | `--mode` / `--pimc-mode` | 赛道 (`sees`) | 署名 | 核心解题思路 |
 |---|---|---|---|---|---|
-| **1** | **Pure NN（纯网络快打）** | `nn` / `nn-1step` | `screen` | **Neon** (`v3`) | 零搜索，直接由 GKNet-v2 优势头/策略头选牌 |
-| **2** | **NN-Hybrid PIMC (v3)** | `hybrid` | `screen` | **Neon** (`v1–v3`) | 独立随机世界 + GNRPA/NN 混合搜索求均分 |
-| **3** | **Public-Tree（主力）** | **`public-tree`** | **`screen`** | **Neon & Astra** (`v6–v21`) | 同未来配对赛跑 + 下回合重决策前瞻 + 多瓶饮料计划 + 尾局条件分支图 + 跨屏前缀承诺校验 |
-| **4** | **Seedlock-Exact (v5.1)** | `seedlock` | `seed` | **Neon** (`v4–v5.1`) | 公开观测锁种 + 每步全预算 16 线程 GNRPA + `≤2T` 精确尾局 DFS |
-| **5** | **Seedlock-Fast (v6+)** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+`) | 公开观测锁种 + 整局可执行路线缓存与局部修线 + 公开量校准 + 错锁自动退守 `public-tree` |
+| **1** | **Seedlock-Fast（`seed` 唯一主力）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+ / v0.3.1`) | 公开观测锁种 + 100% Zero-NN + 正交双岛 + Chokudai MAP-Elites + 首锁 Sequential Halving + 128-bit `ExactTt` 精确尾局（失锁自动退守 `ismcts`） |
+| **2** | **ISMCTS Dual-Track（`screen` 唯一主力）** | **`ismcts`** | **`screen`** | **Neon & Astra** (`v0.3.2`) | `DrawStrata` 分层并发筛选 + Fan-Budget 动态扩时 + 无确认偏误双轨 Paired-CRN + `GKNet-v3` 中立续演与不确定度门控 + 128-bit `ExactTt` / Belief-Expectimax |
+| **3** | **Pure NN（纯网络快打）** | **`nn`** | `screen` | **Neon** (`v3 / v0.3.2`) | 零搜索（`< 0.5 ms/step`），直接由 `GKNet` 反事实优势头与策略头选牌 |
 
 ### 标准复现命令
 
 ```powershell
-# 1. Pure NN (screen)
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode nn --nn-model data\nn\gknet-v2.gknn -j 16
+# 1. Seedlock-Fast（seed 赛道主力，100% Zero-NN）
+.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode seedlock-fast --budget-ms 500 -j 24
 
-# 2. NN-Hybrid PIMC v3 (screen)
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode hybrid --nn-model data\nn\gknet-v2.gknn --budget-ms 300 --worlds 0 -j 16
+# 2. ISMCTS Dual-Track + GKNet-v3（screen 赛道主力，Hosted 请将 --mode 改为 --pimc-mode）
+.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode ismcts --nn-model data\nn\gknet-v3.gknn --budget-ms 300 -j 24
 
-# 3. Public-Tree (screen 主力，Hosted 请将 --mode 改为 --pimc-mode)
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode public-tree --nn-model data\nn\gknet-v2.gknn --budget-ms 800 --worlds 64 -j 16
-
-# 4. Seedlock-Exact v5.1 (seed)
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode seedlock --nn-model data\nn\gknet-v2.gknn --budget-ms 800 -j 16
-
-# 5. Seedlock-Fast v6+ (seed 路线修线，失锁自动退守 public-tree)
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode seedlock-fast --nn-model data\nn\gknet-v2.gknn --budget-ms 800 -j 16
+# 3. Pure NN（纯网络快打）
+.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode nn --nn-model data\nn\gknet-v3.gknn
 
 # 附：离线显式明牌修线 & 单步回放核验
-.\target\release\gakumas.exe gkbench oracle --route-repair -p data\bench\hif-problems.json -m data\master.gkmp -c <cases.json> --nn-model data\nn\gknet-v2.gknn --budget-ms 800 -j 16 -o <out.jsonl>
+.\target\release\gakumas.exe gkbench oracle --route-repair -p data\bench\hif-problems.json -m data\master.gkmp -c <cases.json> --budget-ms 800 -j 16 -o <out.jsonl>
 .\target\release\gakumas.exe gkbench replay-check <replay.json> -p data\bench\hif-problems.json -m data\master.gkmp
 ```
 
 ---
 
-## 二、本地 Dev-60 五路线统一评测（`1922e38`，i7-13700HX，`-j 16`）
+## 二、历史归档：本地 Dev-60 五路线统一评测（`v0.2.0` `1922e38`，i7-13700HX，`-j 16`）
 
 同一批 60 局固定种子开局（PLAN1 / PLAN2 / PLAN3 各 20 局，全 5 路线均 `60/60 finished, 0 Err, 0 Illegal, 0 Over`）：
 

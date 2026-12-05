@@ -5,13 +5,11 @@
 use crate::problem::{build_problem_engine, BenchMasterIndex, BenchProblem};
 use crate::policy::{hydrate_with_shadow, ObsTracker, PimcConfig};
 use crate::LocalJudge;
-use engine_core::search::{public_tree::{afterstate::{Features, DIM}, labels::LabelWorker}, NnGuidance};
+use engine_core::search::NnGuidance;
 use engine_core::nn::{ExtractedState, Gkds2Writer, GkdsWriter, NnVocab};
 use engine_core::{arr, n, Engine, R};
 use engine_corpus::{extract_clean_opening, GkcArchive};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -402,66 +400,6 @@ struct AdvSampleRec {
     chosen_idx: u8,
     cur_ln: f32,
     adv_targets: Vec<f32>,
-    afterstates: Option<Vec<[f32; DIM]>>,
-}
-
-/// Companion to GKDS0002. There are no IDs or order hints: the group and arm
-/// positions are exactly those in the simultaneously written target stream.
-struct AfterstateWriter {
-    w: BufWriter<File>,
-    states: u64,
-}
-
-impl AfterstateWriter {
-    fn create(path: &Path, out: &Path, vocab_hash: u64) -> R<Self> {
-        let same = "--afterstates-out and --out must name different files";
-        if path == out { return Err(same.into()); }
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        // Like paired decision traces, never truncate an existing sidecar (or a hard link).
-        let file = File::options().write(true).create_new(true).open(path)
-            .map_err(|e| format!("create new afterstate dataset {}: {e}", path.display()))?;
-        if out.exists() {
-            let canonical = |p: &Path| p.canonicalize().map_err(|e| format!("resolve {}: {e}", p.display()));
-            if canonical(path)? == canonical(out)? {
-                drop(file);
-                std::fs::remove_file(path).map_err(|e| e.to_string())?;
-                return Err(same.into());
-            }
-        }
-        let mut w = BufWriter::with_capacity(1 << 20, file);
-        w.write_all(b"GKAF0001").and_then(|_| w.write_all(&(DIM as u32).to_le_bytes()))
-            .and_then(|_| w.write_all(&vocab_hash.to_le_bytes()))
-            .and_then(|_| w.write_all(&0u64.to_le_bytes())).map_err(|e| e.to_string())?;
-        Ok(Self { w, states: 0 })
-    }
-
-    fn group(&mut self, rec: &AdvSampleRec) -> R<()> {
-        let rows = rec.afterstates.as_deref().ok_or("missing paired afterstates")?;
-        let n = rows.len();
-        if !(2..=usize::from(u8::MAX)).contains(&n) || n != rec.state.legal_actions.len()
-            || n != rec.adv_targets.len() || usize::from(rec.chosen_idx) >= n {
-            return Err("misaligned GKAF/GKDS action group".into());
-        }
-        self.w.write_all(&(n as u16).to_le_bytes()).map_err(|e| e.to_string())?;
-        let mut wire = [0u8; (DIM + 1) * 4];
-        for (row, target) in rows.iter().zip(&rec.adv_targets) {
-            for (dst, v) in wire.chunks_exact_mut(4).zip(row.iter().chain(std::iter::once(target))) {
-                if !v.is_finite() { return Err("non-finite GKAF sample".into()); }
-                dst.copy_from_slice(&v.to_le_bytes());
-            }
-            self.w.write_all(&wire).map_err(|e| e.to_string())?;
-        }
-        self.states += 1;
-        Ok(())
-    }
-
-    fn finish(mut self, paired_count: u64) -> R<()> {
-        if self.states != paired_count { return Err("misaligned GKAF/GKDS state count".into()); }
-        self.w.seek(SeekFrom::Start(20)).and_then(|_| self.w.write_all(&self.states.to_le_bytes()))
-            .and_then(|_| self.w.flush()).map_err(|e| e.to_string())
-    }
 }
 
 fn generate_one_adv_episode(
@@ -521,7 +459,6 @@ fn generate_one_adv_episode(
                     chosen_idx: best_i as u8,
                     cur_ln,
                     adv_targets: advs,
-                    afterstates: None,
                 });
             }
             st.legal_actions[best_i]
@@ -536,76 +473,6 @@ fn generate_one_adv_episode(
         return None;
     }
     Some((recs, final_score))
-}
-
-/// Interact only with the judge's public screen. Neither its engine nor any of
-/// the sampled continuations can be substituted for the next actual observation.
-#[allow(clippy::too_many_arguments)]
-fn generate_nn_adv_episode(
-    idx: &BenchMasterIndex, problem: &BenchProblem, episode_seed: u32, mut planner_rng: u32,
-    worlds: usize, guide: &NnGuidance<'_>, worker: &mut LabelWorker,
-    mut feature_rng: Option<u32>, features: &mut Features,
-) -> Option<(Vec<AdvSampleRec>, i32)> {
-    let mut judge = LocalJudge::new(idx, problem, episode_seed).ok()?;
-    let mut tracked = ObsTracker::default();
-    let mut recs = Vec::with_capacity(36);
-    for _ in 0..1024 {
-        if judge.is_finished() { break; }
-        let obs = judge.public_obs();
-        tracked.observe(&obs);
-        let options = obs.get("legal")?.as_array()?;
-        let first = options.first()?;
-        if first.get(0)?.as_str()? == "select" {
-            // Neutral choice from the actual prompt, including prompts opened by
-            // a previous Select. Never copy a synthetic rollout's choices.
-            let i = Engine::next_rand_u32(&mut planner_rng, options.len() as u32) as usize;
-            tracked.record_action(&obs, &options[i]);
-            judge.step(&options[i]).ok()?;
-            continue;
-        }
-        let (mut base, legal, actions) =
-            hydrate_with_shadow(idx, &obs, &problem.loadout, &tracked).ok()?;
-        tracked.reconcile_public_screen(idx, &mut base, &obs);
-        tracked.sync_shadow(&base);
-        let mut code = *legal.first()?;
-        if legal.len() > 1 {
-            // The wire layout has an 8-bit legal count; never drop hard arms.
-            if legal.len() > usize::from(u8::MAX) { return None; }
-            let feature_tape = feature_rng.as_mut().map(|rng| {
-                Engine::next_rand_u32(rng, 1);
-                *rng
-            });
-            let st = guide.vocab.extract_state(&mut base, Some(&legal));
-            if let Some(mut values) = worker.log_returns(&base, &legal, worlds, &mut planner_rng, guide) {
-                let mut best = 0;
-                for i in 1..values.len() {
-                    if values[i] > values[best] { best = i; }
-                }
-                let top = values[best];
-                code = legal[best];
-                for v in &mut values { *v = (*v - top).clamp(-3.0, 0.0); }
-                recs.push(AdvSampleRec {
-                    state: st, chosen_idx: best as u8,
-                    cur_ln: (base.score_of().max(1) as f32).ln(), adv_targets: values,
-                    afterstates: feature_tape.map(|t| {
-                        features.encode_with_guide(&base, &legal, guide, t);
-                        std::mem::take(&mut features.rows)
-                    }),
-                });
-            } else {
-                // No complete comparison: play the base network, without claiming a label.
-                let (logits, adv, _) = guide.net.forward_v2(&st);
-                let score = |i: usize| guide.pol_weight * logits[i] + guide.val_weight * adv[i];
-                let mut best = 0;
-                for i in 1..legal.len() { if score(i) > score(best) { best = i; } }
-                code = legal[best];
-            }
-        }
-        let action = actions.get(&code)?;
-        tracked.record_action(&obs, action);
-        judge.step(action).ok()?;
-    }
-    (judge.is_finished() && !recs.is_empty()).then(|| (recs, judge.score()))
 }
 
 /// Blind-play counterfactual advantage episode labeled by `ismcts::eval_root_actions_ismcts`
@@ -665,7 +532,6 @@ fn generate_ismcts_adv_episode(
                     chosen_idx: best as u8,
                     cur_ln: (base.score_of().max(1) as f32).ln(),
                     adv_targets: values,
-                    afterstates: None,
                 });
             }
         }
@@ -687,7 +553,6 @@ pub fn generate_adv_training_dataset(
     ms_per_action_world: u64,
     threads: usize,
     nn_model: Option<&Path>,
-    afterstates_out: Option<&Path>,
     ismcts_ms: Option<u64>,
     out_path: &Path,
 ) -> R<(u64, usize)> {
@@ -695,11 +560,8 @@ pub fn generate_adv_training_dataset(
     if seeds_per_problem == 0 || worlds_per_step == 0 || !(1..=32).contains(&threads) {
         return Err("expected positive seeds/worlds and 1..=32 workers".into());
     }
-    if afterstates_out.is_some() && nn_model.is_none() {
-        return Err("--afterstates-out requires --nn-model".into());
-    }
-    if nn_model.is_none() && ismcts_ms.is_none() && ms_per_action_world == 0 {
-        return Err("GNRPA needs a positive --ms-per-slice".into());
+    if ismcts_ms.is_none() && ms_per_action_world == 0 {
+        return Err("GNRPA needs a positive --ms-per-slice (or pass --ismcts-ms)".into());
     }
     let vocab = Arc::new(NnVocab::from_master(&idx.master));
     let net = nn_model.map(|path| engine_core::nn::GkNet::load(path, Some(vocab.vocab_hash))).transpose()?;
@@ -712,40 +574,34 @@ pub fn generate_adv_training_dataset(
     let cfg = PimcConfig::default();
     let guide = net.as_ref().map(|net| NnGuidance {
         net, vocab: &vocab, val_weight: cfg.nn_val_weight, pol_weight: cfg.nn_pol_weight,
-        advisor: None, priority: None, prior: None,
     });
     let core_ids: HashSet<_> = problems.iter().filter(|p| p.core).map(|p| p.id.as_str()).collect();
     let filtered: Vec<_> = problems.iter().filter(|p| !core_ids.contains(p.id.as_str())).collect();
     if filtered.is_empty() {
         return Err("no non-core problems for counterfactual advantage datagen".into());
     }
-    // Legacy runs retain v9 streams. Paired runs use fresh local episodes and
-    // label worlds, plus a third tape that cannot advance either of those.
-    let (episode_salt, planner_salt) = if afterstates_out.is_some() {
-        (0xd475_e923, 0x4b9a_12df)
-    } else {
-        (if net.is_some() { 0x549c_ba71 } else { 0x7777_8888 }, 0xc812_3df9)
-    };
+    let (episode_salt, planner_salt) = (
+        if net.is_some() { 0x549c_ba71 } else { 0x7777_8888 },
+        0xc812_3df9,
+    );
     let mut tasks = Vec::new();
     for (pi, p) in filtered.iter().enumerate() {
         for slot in 0..seeds_per_problem {
             let sd = deterministic_train_seed(&p.id, slot, episode_salt);
             let planner_seed = deterministic_train_seed(&p.id, slot, planner_salt);
-            let probe_seed = afterstates_out.map(|_| deterministic_train_seed(&p.id, slot, 0xa77c_0f35));
-            tasks.push((pi, sd, planner_seed, probe_seed));
+            tasks.push((pi, sd, planner_seed));
         }
     }
     let total_tasks = tasks.len();
     let t_count = threads.min(total_tasks);
     eprintln!("GKDS0002 noncore families={}, episodes={total_tasks}, worlds={worlds_per_step}, workers={t_count}",
               filtered.len());
-    if let Some(path) = nn_model {
-        eprintln!("paired terminal policy improvement: model={}, vocab={:#x}", path.display(), vocab.vocab_hash);
+    if let Some(ims) = ismcts_ms {
+        eprintln!("paired ISMCTS counterfactual labeling: {ims}ms/step (nn={})", nn_model.is_some());
     } else {
         eprintln!("paired GNRPA: {ms_per_action_world}ms/(action*world)");
     }
 
-    let mut paired = afterstates_out.map(|p| AfterstateWriter::create(p, out_path, vocab.vocab_hash)).transpose()?;
     let mut writer = Gkds2Writer::create(out_path, &vocab)?;
     let done_eps = Arc::new(AtomicUsize::new(0));
     let mut total_ok = 0usize;
@@ -763,14 +619,12 @@ pub fn generate_adv_training_dataset(
                 let guide = guide.as_ref();
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
-                    let mut worker = LabelWorker::default();
-                    let mut features = Features::default();
                     loop {
                         let k = next_ref.fetch_add(1, Ordering::Relaxed);
                         if k >= chunk.len() {
                             break;
                         }
-                        let (pi, seed, planner_seed, probe_seed) = chunk[k];
+                        let (pi, seed, planner_seed) = chunk[k];
                         let p = filt_ref[pi];
                         let ep = if let Some(ims) = ismcts_ms {
                             generate_ismcts_adv_episode(
@@ -782,8 +636,6 @@ pub fn generate_adv_training_dataset(
                                 &vocab_ref,
                                 guide,
                             )
-                        } else if let Some(g) = guide {
-                            generate_nn_adv_episode(idx, p, seed, planner_seed, worlds_per_step, g, &mut worker, probe_seed, &mut features)
                         } else {
                             build_problem_engine(idx, p, seed).ok().and_then(|(eng, _)| generate_one_adv_episode(
                                 eng,
@@ -815,7 +667,6 @@ pub fn generate_adv_training_dataset(
             sum_score += sc as f64;
             let final_ln = (sc.max(1) as f32).ln();
             for rec in recs {
-                if let Some(paired) = &mut paired { paired.group(&rec)?; }
                 writer.write_sample(
                     &rec.state,
                     rec.chosen_idx,
@@ -828,7 +679,6 @@ pub fn generate_adv_training_dataset(
         }
     }
     let n_samples = writer.finish()?;
-    if let Some(paired) = paired { paired.finish(n_samples)?; }
     eprintln!(
         "GKDS0002 complete: {} counterfactual states from {}/{} episodes | mean_score={:.0} | {:.1}s -> {}",
         n_samples,

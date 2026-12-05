@@ -1,6 +1,5 @@
 //! Local fixed-seed cases only. A search score is not a result until the same
 //! commands, including every Select, finish in the public-command LocalJudge.
-pub mod order;
 
 use super::{card_cell_to_uobs, LocalJudge};
 use crate::{BenchCase, BenchMasterIndex, BenchProblem, EpisodeRow};
@@ -122,7 +121,7 @@ pub fn run(idx: &BenchMasterIndex, problems: &HashMap<String, BenchProblem>, cas
         let vocab = NnVocab::from_master(&idx.master);
         Ok((GkNet::load(p, Some(vocab.vocab_hash))?, vocab))
     }).transpose()?;
-    let guidance = checkpoint.as_ref().map(|(net,vocab)| NnGuidance { net, vocab, val_weight:0.20, pol_weight:0.02, advisor:None, priority:None, prior:None });
+    let guidance = checkpoint.as_ref().map(|(net,vocab)| NnGuidance { net, vocab, val_weight:0.20, pol_weight:0.02 });
     let file = File::create_new(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     let mut writer = BufWriter::new(file);
     let mut rows = Vec::with_capacity(cases.len());

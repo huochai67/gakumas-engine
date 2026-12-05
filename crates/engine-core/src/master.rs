@@ -23,7 +23,6 @@ struct Form {
     custom: usize,
     plays: Range<usize>,
     effects: OnceLock<Cell>,
-    direct_refund: OnceLock<bool>,
     // The ordered captured operands can include structured grow rows, not just IDs.
     // Use the borrowed slice on hits: no JSON key formatting or effect-tree clones.
     captured: RwLock<HashMap<i32, HashMap<Box<[Cell]>, Arc<Cell>>>>,
@@ -456,7 +455,6 @@ impl Master {
                 plays: start..play_indices.len(),
                 custom,
                 effects: OnceLock::new(),
-                direct_refund: OnceLock::new(),
                 captured: RwLock::default(),
             });
             let family = cards.entry(id.to_owned()).or_insert_with(|| Forms {
@@ -645,18 +643,6 @@ impl Master {
             None
         }
     }
-    /// Base form has an explicit unconditional, recurring extra-play effect. A
-    /// search hint only: the actual instance, costs and other effects still execute.
-    pub(crate) fn form_refunds_play(&self, card: &Card) -> bool {
-        let Some(form) = self.form(card.id(), card.upgrade_count()) else { return false; };
-        *form.direct_refund.get_or_init(|| arr(&self.card_table.rows[form.row]["playEffects"]).iter().any(|p| {
-            if b(&p["isOncePlayEffect"]) || !s(&p["produceExamTriggerId"]).is_empty() { return false; }
-            let e = self.effect(s(&p["produceExamEffectId"]));
-            tail(s(&e["effectType"])) == "ExamPlayableValueAdd" && n(&e["effectCount"]) > 0
-                && s(&e["produceExamTriggerId"]).is_empty()
-        }))
-    }
-
     pub fn card_can_upgrade(&self, id: &str, up: i32) -> Option<bool> {
         let forms = self.cards.get(id)?;
         forms.exact(up).map(|_| forms.exact(up + 1).is_some())

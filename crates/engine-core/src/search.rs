@@ -6,11 +6,8 @@ mod belief;
 mod drink_timing;
 pub(crate) mod endgame;
 pub mod ismcts;
-pub mod opening_market;
-mod prefix_reuse;
-use prefix_reuse::fixed_reused;
-pub mod public_tree;
 pub mod route;
+pub(crate) mod strata;
 
 use crate::*;
 use std::cell::RefCell;
@@ -217,7 +214,6 @@ fn legal_menu(e: &mut Engine, out: &mut Vec<i32>) -> (bool, bool) {
 /// Lexicographic line quality: primary is score; on ties (especially score-capped
 /// exams with limitBorder > 0), prefer saving drinks, keeping stamina, and fewer turns.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-#[cfg_attr(feature = "route-ledger", derive(serde::Serialize))]
 struct LineRank {
     score: i32,
     drinks_remaining: i32,
@@ -274,7 +270,6 @@ impl PolicySequence {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "route-ledger", derive(PartialEq, Eq, serde::Serialize))]
 pub struct RecordedCommand {
     pub action: i32,
     pub selects: Vec<Vec<usize>>,
@@ -650,14 +645,6 @@ fn playout_with_bias<const PHASE: bool>(
     playout_bounded::<PHASE, false>(root, policy, prng, root_filter, inv_temp, stats, 0, extra, &mut DirectPath)
 }
 
-/// `end_steps` is absolute, including work already charged by the caller.
-fn playout_credits<const PHASE: bool>(
-    root: &Engine, policy: &PolicyMap, prng: &mut u32, root_filter: Option<&[i32]>,
-    inv_temp: f32, stats: &mut SearchStats, end_steps: u64,
-) -> BestLine {
-    playout_bounded::<PHASE, true>(root, policy, prng, root_filter, inv_temp, stats, end_steps, |_, _| 0.0, &mut DirectPath)
-}
-
 fn action_menu(b: &mut Engine, actions: &mut Vec<i32>, filter: Option<&[i32]>) -> bool {
     if let Some(allowed) = filter {
         actions.clear();
@@ -925,32 +912,15 @@ fn adapt_menus_with<'a>(policy: &mut PolicyMap, menus: impl Iterator<Item = (&'a
 trait NrpaBound: Copy {
     fn expired(self, stats: &SearchStats) -> bool;
     fn remaining(self, stats: &SearchStats) -> u64;
-    /// A new subsearch has zeroed counters; give it at most 1/n of the unspent allowance.
-    fn share(self, stats: &SearchStats, n: u32) -> Self;
     fn step_cap(self) -> Option<u64> { None }
-    // A timed repair probe can count real commands without acquiring a step limit.
     fn count_repair_steps(self) -> bool { self.step_cap().is_some() }
 }
 
 impl NrpaBound for Instant {
     fn expired(self, _: &SearchStats) -> bool { Instant::now() >= self }
-    fn share(self, _: &SearchStats, n: u32) -> Self {
-        let now = Instant::now();
-        self.min(now + self.saturating_duration_since(now) / n)
-    }
     fn remaining(self, _: &SearchStats) -> u64 {
         self.saturating_duration_since(Instant::now()).as_nanos().min(u128::from(u64::MAX)) as u64
     }
-}
-
-#[derive(Clone, Copy)]
-struct StepCap(u64);
-
-impl NrpaBound for StepCap {
-    fn expired(self, stats: &SearchStats) -> bool { stats.steps >= self.0 }
-    fn remaining(self, stats: &SearchStats) -> u64 { self.0.saturating_sub(stats.steps) }
-    fn share(self, stats: &SearchStats, n: u32) -> Self { Self(self.remaining(stats) / u64::from(n)) }
-    fn step_cap(self) -> Option<u64> { Some(self.0) }
 }
 
 fn nrpa_alpha<const PHASE: bool>(
@@ -1315,29 +1285,6 @@ fn search_world_gnrpa_batched<const PHASE: bool, const BATCH: usize>(
     search_world_bounded::<PHASE, BATCH>(world, prng_seed, deadline, level, inner_iter, alpha, root_filter, warm_policy)
 }
 
-fn fixed_fine(root: &Engine, legal: &[i32], limit: u64, tape: u32, prior: Option<&PolicyMap>) -> (BestLine, SearchStats) {
-    fixed_fine_path(root, legal, limit, tape, prior, &mut DirectPath)
-}
-
-fn fixed_fine_path(root: &Engine, legal: &[i32], limit: u64, tape: u32, prior: Option<&PolicyMap>, path: &mut impl RolloutPath) -> (BestLine, SearchStats) {
-    search_world_path::<false, 1>(root, tape, StepCap(limit), 2, 20, 0.8, Some(legal), prior, path)
-}
-
-fn fixed_gnrpa(root: &Engine, legal: &[i32], limit: u64, tape: u32, stabilized: bool) -> (BestLine, SearchStats) {
-    // Match route discovery with its normal level=2, inner=20 and cold worker 0.
-    if root.is_finished() {
-        return (BestLine { rank: LineRank::of(root), ..BestLine::empty(-1) }, SearchStats { rollouts: 0, steps: 0 });
-    }
-    if legal.is_empty() || limit == 0 {
-        return (BestLine::empty(-1), SearchStats { rollouts: 0, steps: 0 });
-    }
-    if stabilized {
-        search_world_bounded::<true, 3>(root, tape, StepCap(limit), 3, 6, 0.8, Some(legal), None)
-    } else {
-        fixed_fine(root, legal, limit, tape, None)
-    }
-}
-
 fn search_world_bounded<const PHASE: bool, const BATCH: usize>(
     world: &Engine, prng_seed: u32, bound: impl NrpaBound, level: u8, inner_iter: usize,
     alpha: f32, root_filter: Option<&[i32]>, warm_policy: Option<&PolicyMap>,
@@ -1470,51 +1417,6 @@ fn select_records_large_menu_then_stop_without_reoffering_the_pick() {
         assert_eq!(first[..65], second[..65]);
         assert!(menus.next().is_none());
     });
-}
-
-#[cfg(test)]
-#[test]
-fn fixed_work_only_returns_terminal_witnesses_on_a_repeatable_tape() {
-    let root = score_drink_test_root();
-    let policy = PolicyMap::default();
-    let force = |action, cap| {
-        let mut stats = SearchStats { rollouts: 0, steps: 7 };
-        let line = playout_credits::<false>(&root, &policy, &mut 17, Some(&[action]), 1.0, &mut stats, cap);
-        (line, stats)
-    };
-    let (none, stats) = force(-2, 7);
-    assert_eq!((none.rank, stats.rollouts, stats.steps), (LineRank::MIN, 0, 7));
-    let (unfinished, stats) = force(-2, 8); // drink scored, turn did not finish
-    assert_eq!((unfinished.rank, unfinished.first_action, stats.steps), (LineRank::MIN, -1, 8));
-    assert!(unfinished.commands.is_empty() && unfinished.seq.is_empty());
-    let (terminal, stats) = force(-2, 9);
-    assert_eq!((terminal.rank.score, terminal.commands.len(), stats.steps), (75, 2, 9));
-    let (invalid, stats) = force(-3, 9); // absent drink slot still costs a command
-    assert_eq!((invalid.rank, stats.steps), (LineRank::MIN, 8));
-
-    for stabilized in [false, true] {
-        for cap in [1, 2, 3, 23, 81] {
-            let run = || fixed_gnrpa(&root, &[-1, -2], cap, 0x1234_5678, stabilized);
-            let (line, stats) = run();
-            let (again, repeated) = run();
-            assert_eq!((stats.steps, repeated.steps), (cap, cap));
-            assert_eq!((line.rank, stats.rollouts), (again.rank, repeated.rollouts));
-            assert_eq!(line.commands.len(), again.commands.len());
-            assert!(line.commands.iter().zip(&again.commands).all(|(a, b)| a.action == b.action && a.selects == b.selects));
-            let mut replay = root.clone();
-            for c in line.commands { replay.step_with_selects(c.action, c.selects).unwrap(); }
-            assert!(replay.is_finished());
-            assert_eq!(line.rank, LineRank::of(&replay));
-            if stabilized && cap == 2 { assert_eq!(line.rank.score, 0); }
-            if stabilized && cap == 3 { assert_eq!(line.rank.score, 75); }
-        }
-        let (failed, stats) = fixed_gnrpa(&root, &[-3], 7, 1, stabilized);
-        assert_eq!(failed.rank, LineRank::MIN);
-        assert!(failed.commands.is_empty());
-        assert_eq!(stats.steps, if stabilized { 3 } else { 7 });
-        let (empty, stats) = fixed_gnrpa(&root, &[], 7, 1, stabilized);
-        assert_eq!((empty.rank, stats.steps, stats.rollouts), (LineRank::MIN, 0, 0));
-    }
 }
 
 #[cfg(test)]
@@ -1964,8 +1866,8 @@ fn eval_actions_across_worlds(
     (scores, total_rollouts, total_steps)
 }
 
+/// Blind-play search entry point for C ABI (`ge_pimc_search`), routed to the `ismcts` solver.
 pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
-    let t0 = Instant::now();
     let board_spec = take_field(&mut req, "board");
     let base = hydrate_obs_engine(master, board_spec)?;
 
@@ -1974,48 +1876,10 @@ pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
         return Err("pimc_search requires at least one legal action".into());
     }
     let world_seeds: Vec<u32> = arr(&req["worldSeeds"]).iter().map(|v| n(v) as u32).collect();
+    let seed = world_seeds.first().copied().unwrap_or(0x574f_524c);
     let budget_ms = n(&req["budgetMs"]).max(20) as u64;
-    let threads = n(&req["threads"]).clamp(1, 32) as usize;
-    let mode = s(&req["mode"]);
-    let mode = if mode.is_empty() { "hybrid" } else { mode };
-    let level = n(&req["level"]).clamp(1, 2) as u8;
-    let inner_iter = n(&req["innerIter"]).clamp(4, 64) as usize;
-    pimc_search_on_board(
-        &base,
-        &legal_actions,
-        &world_seeds,
-        budget_ms,
-        threads,
-        mode,
-        level,
-        inner_iter,
-        t0,
-    )
-}
-
-pub fn pimc_search_board(
-    base: &Engine,
-    legal_actions: &[i32],
-    world_seeds: &[u32],
-    budget_ms: u64,
-    threads: usize,
-    mode: &str,
-    level: u8,
-    inner_iter: usize,
-) -> i32 {
-    pimc_search_on_board(
-        base,
-        legal_actions,
-        world_seeds,
-        budget_ms,
-        threads,
-        mode,
-        level,
-        inner_iter,
-        Instant::now(),
-    )
-    .map(|c| n(&c["action"]))
-    .unwrap_or_else(|_| legal_actions.first().copied().unwrap_or(-1))
+    let threads = n(&req["threads"]).clamp(1, 24) as usize;
+    ismcts::choose(&base, &legal_actions, seed, budget_ms, threads, world_seeds.len(), None)
 }
 
 /// Single-threaded paired-CRN multi-world action evaluator for 24-thread counterfactual data generation.
@@ -2059,18 +1923,12 @@ pub fn eval_actions_fast_pimc(
     out
 }
 
-/// Optional `GKNet` Policy + Advantage + Value guidance for `nn`, `nn-1step`, and `nn-hybrid` modes.
+/// Optional `GKNet` Policy + Advantage + Value guidance for `ismcts` and pure `nn` modes.
 pub struct NnGuidance<'a> {
     pub net: &'a crate::nn::GkNet,
     pub vocab: &'a crate::nn::NnVocab,
     pub val_weight: f32,
     pub pol_weight: f32,
-    /// Optional action-consequence residual. Only the observation-only planner applies it.
-    pub advisor: Option<&'a crate::nn::ActionAdvisor>,
-    /// An independently qualified public policy (episode-local or globally fitted), never a route.
-    pub priority: Option<&'a public_tree::branch_policy::Program>,
-    /// Empirical root-margin calibration bound to this exact checkpoint and blend.
-    pub prior: Option<crate::nn::ReturnPrior>,
 }
 
 /// Pure Master-driven pre-lock option-value / hand-room adjustment for `seedlock-fast`
@@ -2311,77 +2169,15 @@ pub fn choose_on_world_bank_with_auto_hold(
         "expected": Cell::array(expected)}))
 }
 
-/// Evaluate 1-step post-action expected value `E_w[V_nn(s_after_a)]` across up to `n_worlds` worlds.
-fn nn_eval_post_actions(
-    worlds: &[Engine],
-    actions: &[i32],
-    nn: &NnGuidance<'_>,
-    n_worlds: usize,
-) -> Vec<f32> {
-    let nw = n_worlds.clamp(1, worlds.len());
-    let mut out = Vec::with_capacity(actions.len());
-    for &act in actions {
-        let mut sum = 0.0f32;
-        let mut cnt = 0usize;
-        for w in worlds.iter().take(nw) {
-            let mut trial = w.clone();
-            if trial.step(act).is_ok() && trial.unsupported.len() == w.unsupported.len() {
-                let v = if trial.is_finished() {
-                    (trial.score_of().max(1) as f32).ln()
-                } else {
-                    let st = nn.vocab.extract_state(&mut trial, None);
-                    nn.net.forward(&st).1
-                };
-                sum += v;
-                cnt += 1;
-            }
-        }
-        out.push(if cnt > 0 { sum / cnt as f32 } else { 0.0 });
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn pimc_search_on_board(
+/// Pure `GKNet` zero-search action selection (`--mode nn`, <0.5 ms/step).
+pub fn nn_choose_action(
     base: &Engine,
     legal_actions: &[i32],
-    world_seeds: &[u32],
-    budget_ms: u64,
-    threads: usize,
-    mode: &str,
-    level: u8,
-    inner_iter: usize,
+    g: &NnGuidance<'_>,
     t0: Instant,
-) -> R<Cell> {
-    pimc_search_on_board_nn(
-        base,
-        legal_actions,
-        world_seeds,
-        budget_ms,
-        threads,
-        mode,
-        level,
-        inner_iter,
-        t0,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn pimc_search_on_board_nn(
-    base: &Engine,
-    legal_actions: &[i32],
-    world_seeds: &[u32],
-    budget_ms: u64,
-    threads: usize,
-    mode: &str,
-    level: u8,
-    inner_iter: usize,
-    t0: Instant,
-    nn: Option<&NnGuidance<'_>>,
 ) -> R<Cell> {
     if legal_actions.is_empty() {
-        return Err("pimc_search requires at least one legal action".into());
+        return Err("nn_choose_action requires at least one legal action".into());
     }
     if legal_actions.len() == 1 {
         return Ok(data!({
@@ -2393,844 +2189,32 @@ pub fn pimc_search_on_board_nn(
             "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
         }));
     }
-
-    let world_seeds = if world_seeds.is_empty() { &[0x574f_524c] } else { world_seeds };
-    let budget_ms = budget_ms.max(20);
-    let threads = threads.clamp(1, 32);
-    let mode = if mode.is_empty() { "hybrid" } else { mode };
-    let level = level.clamp(1, 2);
-    let inner_iter = inner_iter.clamp(4, 64);
-
-    // Pure GKNet policy / advantage mode (`< 0.1ms/step`, zero rollouts)
-    if mode == "nn" {
-        let g = nn.ok_or("mode `nn` requires --nn-model")?;
-        let mut root_clone = base.clone();
-        if g.net.has_actor_switch() {
-            let mut work = crate::nn::PolicyWorkspace::default();
-            g.net.action_scores(g.vocab, &mut root_clone, legal_actions, g.val_weight, g.pol_weight, &mut work);
-            if let Some(code) = work.switch_choice() {
-                return Ok(data!({"action":code,"mode":"nn-switch","switchConflict":work.switch_conflict(),
-                    "switchUsed":work.switch_used(),"worlds":0,"rollouts":0,"steps":0,"earlyStop":true,
-                    "elapsedMs":t0.elapsed().as_secs_f64()*1000.0}));
-            }
-            root_clone.rng = base.rng;
-        }
-        if g.net.has_cascade() {
-            let mut work = crate::nn::PolicyWorkspace::default();
-            let scores = g.net.action_scores(g.vocab,&mut root_clone,legal_actions,g.val_weight,g.pol_weight,&mut work);
-            let mut best = 0;
-            for i in 1..scores.len() { if scores[i] > scores[best] { best = i; } }
-            // A direct screen-policy trial must actually use the gate, not the
-            // full-teacher root prior used by public-tree's outer race.
-            return Ok(data!({"action":legal_actions[best],"mode":"nn-cascade","teacherUsed":work.used_teacher(),
-                "earlyStop":true,"worlds":0,"rollouts":0,"steps":0,"elapsedMs":t0.elapsed().as_secs_f64()*1000.0}));
-        }
-        let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
-        let (mut logits, advs, root_v) = g.net.forward_v2(&st);
-        let logp = crate::nn::GkNet::log_softmax(&logits);
-        let mut best_i = 0usize;
-        let mut best_sc = f32::NEG_INFINITY;
-        for i in 0..legal_actions.len() {
-            let sc = if g.net.has_adv_head && g.val_weight.abs() > 1e-6 {
-                g.val_weight * advs[i] + g.pol_weight * logp[i]
-            } else {
-                logits[i]
-            };
-            if sc > best_sc {
-                best_sc = sc;
-                best_i = i;
-            }
-            if g.priority.is_some() { logits[i] = sc; }
-        }
-        if let Some(p) = g.priority {
-            // Same raw bids, tie order and value head as the direct policy above.
-            // The teacher comparison is on this actual screen, before the change.
-            let eligible = p.adjust_window(base, legal_actions, &mut logits);
-            let mut adjusted = 0;
-            for i in 1..logits.len() { if logits[i] > logits[adjusted] { adjusted = i; } }
-            return Ok(data!({"action":legal_actions[adjusted],"mode":"nn-card-window",
-                "cardWindowRootArms":eligible,"cardWindowChanged":adjusted != best_i,
-                "earlyStop":true,"worlds":0,"rollouts":0,"steps":0,"rootVal":root_v as f64,
-                "elapsedMs":t0.elapsed().as_secs_f64()*1000.0}));
-        }
-        return Ok(data!({
-            "action": legal_actions[best_i],
-            "mode": if g.net.has_adv_head && g.val_weight.abs() > 1e-6 { "nn-adv" } else { "nn" },
-            "earlyStop": true,
-            "worlds": 0,
-            "rollouts": 0,
-            "steps": 0,
-            "rootVal": root_v as f64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
-        }));
-    }
-
-    // UIHorizon-style 1-step exact lookahead (`~2-4ms/step`, zero rollouts)
-    if mode == "nn-1step" {
-        let g = nn.ok_or("mode `nn-1step` requires --nn-model")?;
-        let mut root_clone = base.clone();
-        let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
-        let (logits, root_v) = g.net.forward(&st);
-        let log_probs = crate::nn::GkNet::log_softmax(&logits);
-        let n_w = world_seeds.len().min(8);
-        let worlds: Vec<Engine> = world_seeds[..n_w]
-            .iter()
-            .map(|&sd| sample_world(base, sd))
-            .collect();
-        let v_after = nn_eval_post_actions(&worlds, legal_actions, g, n_w);
-        let mut best_i = 0usize;
-        let mut best_sc = f32::NEG_INFINITY;
-        for i in 0..legal_actions.len() {
-            let sc = g.val_weight * v_after[i] + g.pol_weight * log_probs[i];
-            if sc > best_sc {
-                best_sc = sc;
-                best_i = i;
-            }
-        }
-        return Ok(data!({
-            "action": legal_actions[best_i],
-            "mode": "nn-1step",
-            "earlyStop": true,
-            "worlds": n_w as i32,
-            "rollouts": 0,
-            "steps": 0,
-            "rootVal": root_v as f64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
-        }));
-    }
-
-    // Precompute root GKNet log-probabilities & counterfactual advantages for `nn-hybrid` / `locked-deck-nn` (~0.06ms)
-    let paired = matches!(mode, "paired" | "paired-deck");
-    let use_nn_hybrid = matches!(mode, "nn-hybrid" | "locked-deck-nn") && nn.is_some();
-    let (nn_root_logp, nn_root_adv, nn_top_actions): (HashMap<i32, f32>, HashMap<i32, f32>, Vec<i32>) =
-        if use_nn_hybrid {
-            let g = nn.unwrap();
-            let mut root_clone = base.clone();
-            let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
-            let (logits, advs, _) = g.net.forward_v2(&st);
-            let logp = crate::nn::GkNet::log_softmax(&logits);
-            let logp_map: HashMap<i32, f32> = legal_actions
-                .iter()
-                .copied()
-                .zip(logp.iter().copied())
-                .collect();
-            let adv_map: HashMap<i32, f32> = legal_actions
-                .iter()
-                .copied()
-                .zip(advs.iter().copied())
-                .collect();
-            let mut ranked_nn: Vec<(i32, f32)> = legal_actions
-                .iter()
-                .enumerate()
-                .map(|(i, &a)| {
-                    let s = if g.net.has_adv_head {
-                        advs[i] + 0.08 * logp[i]
-                    } else {
-                        logp[i]
-                    };
-                    (a, s)
-                })
-                .collect();
-            ranked_nn.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let tops = ranked_nn.into_iter().map(|(a, _)| a).collect();
-            (logp_map, adv_map, tops)
+    let mut root_clone = base.clone();
+    let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
+    let (logits, advs, root_v) = g.net.forward_v2(&st);
+    let logp = crate::nn::GkNet::log_softmax(&logits);
+    let mut best_i = 0usize;
+    let mut best_sc = f32::NEG_INFINITY;
+    for i in 0..legal_actions.len() {
+        let sc = if g.net.has_adv_head && g.val_weight.abs() > 1e-6 {
+            g.val_weight * advs[i] + g.pol_weight * logp[i]
         } else {
-            (HashMap::new(), HashMap::new(), Vec::new())
+            logits[i]
         };
-
-    let preserve_deck = matches!(mode, "locked-deck" | "locked-deck-nn" | "paired-deck");
-    let make_world = |sd| {
-        if preserve_deck {
-            let mut w = base.clone();
-            w.rng = if sd == 0 { 1 } else { sd };
-            w
-        } else {
-            sample_world(base, sd)
-        }
-    };
-    let worlds: Vec<Engine> = world_seeds.iter().copied().map(make_world).collect();
-    let mut total_rollouts = 0u64;
-    let mut total_steps = 0u64;
-
-    // Deterministic endgame (`worlds.len() == 1`, e.g. deck <= 1 and grave == 0):
-    // parallelize ALL threads on that single deterministic world with independent seeds & restarts!
-    if worlds.len() == 1 {
-        let deadline = t0 + Duration::from_millis(budget_ms);
-        let t_count = threads.clamp(1, 32);
-        let world_ref = &worlds[0];
-        let base_seed = world_seeds[0];
-        let results: Vec<(BestLine, SearchStats)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(t_count);
-            for ti in 0..t_count {
-                let filter = legal_actions;
-                let s = base_seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
-                handles.push(scope.spawn(move || {
-                    search_world_gnrpa(world_ref, s, deadline, level, inner_iter, Some(filter))
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let mut best = BestLine::empty(legal_actions[0]);
-        for (line, st) in results {
-            total_rollouts += st.rollouts;
-            total_steps += st.steps;
-            if line.rank > best.rank && legal_actions.contains(&line.first_action) {
-                best = line;
-            }
-        }
-        return Ok(data!({
-            "action": best.first_action,
-            "mode": "deterministic",
-            "earlyStop": true,
-            "worlds": 1,
-            "rollouts": total_rollouts as i64,
-            "steps": total_steps as i64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
-        }));
-    }
-
-    if mode == "is" {
-        return pimc_is_search_on_board(
-            base,
-            &worlds,
-            &world_seeds,
-            legal_actions,
-            budget_ms,
-            threads,
-            level,
-            inner_iter,
-            t0,
-        );
-    }
-
-    if mode == "eval" || paired {
-        return choose_on_world_bank(&worlds, world_seeds, legal_actions, budget_ms, threads,
-            level, inner_iter, nn.filter(|_| paired), mode);
-    }
-
-    let vote_budget_ms = if mode == "vote" || legal_actions.len() <= 2 {
-        if (mode == "hybrid" || mode == "nn-hybrid" || mode == "locked-deck" || mode == "locked-deck-nn")
-            && legal_actions.len() <= 2
-        {
-            0
-        } else {
-            budget_ms
-        }
-    } else {
-        (budget_ms * 32 / 100).max(40)
-    };
-
-    let mut vote_counts: HashMap<i32, (usize, f64)> = HashMap::new();
-    if vote_budget_ms > 0 {
-        let t_count = threads.max(1).min(worlds.len());
-        let chunk_size = worlds.len().div_ceil(t_count);
-        let vote_deadline = Instant::now() + Duration::from_millis(vote_budget_ms);
-        let indices: Vec<usize> = (0..worlds.len()).collect();
-        let worlds_ref: &[Engine] = &worlds;
-        let seeds_ref: &[u32] = &world_seeds;
-        let vote_results: Vec<(Vec<(i32, i32)>, u64, u64)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(t_count);
-            for chunk in indices.chunks(chunk_size) {
-                let filter = legal_actions;
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    let mut r = 0u64;
-                    let mut s = 0u64;
-                    let n_chunk = chunk.len() as u64;
-                    for (ci, &wi) in chunk.iter().enumerate() {
-                        let now = Instant::now();
-                        if now >= vote_deadline {
-                            break;
-                        }
-                        let rem = vote_deadline.saturating_duration_since(now).as_millis() as u64;
-                        let left = (n_chunk - ci as u64).max(1);
-                        let slice_ms = (rem / left).max(10);
-                        let wd = (now + Duration::from_millis(slice_ms)).min(vote_deadline);
-                        let (best, st) = search_world_gnrpa(
-                            &worlds_ref[wi],
-                            seeds_ref[wi] ^ 0x1357_9bdf,
-                            wd,
-                            level,
-                            inner_iter,
-                            Some(filter),
-                        );
-                        r += st.rollouts;
-                        s += st.steps;
-                        if best.rank.score > i32::MIN && filter.contains(&best.first_action) {
-                            out.push((best.first_action, best.rank.score));
-                        }
-                    }
-                    (out, r, s)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-
-        for (triples, r, s) in vote_results {
-            total_rollouts += r;
-            total_steps += s;
-            for (act, sc) in triples {
-                let entry = vote_counts.entry(act).or_insert((0, 0.0));
-                entry.0 += 1;
-                entry.1 += sc as f64;
-            }
-        }
-    }
-
-    let mut ranked: Vec<(i32, usize, f64)> = vote_counts
-        .iter()
-        .map(|(&act, &(cnt, sum))| (act, cnt, if cnt > 0 { sum / cnt as f64 } else { 0.0 }))
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let total_votes: usize = ranked.iter().map(|x| x.1).sum();
-    let nn_agrees_top1 = !use_nn_hybrid
-        || nn_top_actions.first().copied() == ranked.first().map(|x| x.0);
-    let unanimous_early = (mode == "hybrid" || mode == "nn-hybrid" || mode == "locked-deck" || mode == "locked-deck-nn")
-        && nn_agrees_top1
-        && !ranked.is_empty()
-        && total_votes >= 8
-        && ranked[0].1 * 100 >= total_votes * 90;
-
-    if mode == "vote"
-        || unanimous_early
-        || (!use_nn_hybrid && vote_budget_ms > 0 && ranked.len() <= 1)
-    {
-        let best_action = ranked.first().map(|x| x.0).unwrap_or(legal_actions[0]);
-        let votes_json: Vec<Cell> = ranked
-            .iter()
-            .map(|&(a, c, m)| data!({"action": a, "votes": c as i32, "mean": m.round() as i64}))
-            .collect();
-        return Ok(data!({
-            "action": best_action,
-            "mode": if mode == "vote" { "vote" } else if use_nn_hybrid { "nn-hybrid-early" } else { "hybrid-early" },
-            "earlyStop": unanimous_early,
-            "worlds": worlds.len() as i32,
-            "rollouts": total_rollouts as i64,
-            "steps": total_steps as i64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
-            "votes": Cell::array(votes_json)
-        }));
-    }
-
-    let max_fin = if budget_ms >= 600 { 4 } else { 3 };
-    let mut finalists: Vec<i32> = if ranked.is_empty() {
-        legal_actions.iter().copied().take(max_fin).collect()
-    } else {
-        ranked.iter().take(max_fin).map(|x| x.0).collect()
-    };
-    // In `nn-hybrid`, guarantee NN's top-1 action (and top-2 if slot allows) is evaluated in Phase 2
-    // so non-clairvoyant plays missed by clairvoyant Phase-1 voting still enter Paired-CRN evaluation!
-    if use_nn_hybrid {
-        let inject_k = if budget_ms >= 300 { 2 } else { 1 };
-        for &na in nn_top_actions.iter().take(inject_k) {
-            if !finalists.contains(&na) {
-                if finalists.len() < (max_fin + 1).min(4) {
-                    finalists.push(na);
-                } else if let Some(last) = finalists.last_mut() {
-                    *last = na;
-                }
-            }
-        }
-    }
-    // Sample FRESH disjoint worlds for Phase 2 so selection from Phase 1 has zero bias!
-    let eval_seeds: Vec<u32> = world_seeds
-        .iter()
-        .enumerate()
-        .map(|(i, &sd)| {
-            let s = sd.wrapping_mul(2246822519) ^ ((i as u32 + 1).wrapping_mul(0x85eb_ca6b));
-            if s == 0 { 1 } else { s }
-        })
-        .collect();
-    let eval_worlds: Vec<Engine> = eval_seeds.iter().copied().map(make_world).collect();
-    let spent_ms = t0.elapsed().as_millis() as u64;
-    let rem_ms = budget_ms.saturating_sub(spent_ms).max(30);
-    // Keep Phase 2 unbiased (warm_policy = None) with strict world-major Paired CRN
-    // so Phase 1's top action does not bias continuation exploration of competing finalists.
-    let (scores, r, s) = eval_actions_across_worlds(
-        &eval_worlds,
-        &eval_seeds,
-        &finalists,
-        rem_ms,
-        threads,
-        level,
-        inner_iter,
-        false,
-        None,
-        None,
-    );
-    total_rollouts += r;
-    total_steps += s;
-
-    // For GKNN0002, use zero-cost calibrated counterfactual Advantage `A_nn(s, a)` directly!
-    // For legacy GKNN0001, fall back to 1-step post-action `V_nn(s')`.
-    let nn_v_after: Vec<f32> = if use_nn_hybrid {
-        let g = nn.unwrap();
-        if g.net.has_adv_head {
-            finalists
-                .iter()
-                .map(|a| nn_root_adv.get(a).copied().unwrap_or(-0.5))
-                .collect()
-        } else if g.val_weight.abs() > 1e-6 {
-            nn_eval_post_actions(&eval_worlds, &finalists, g, 8)
-        } else {
-            vec![0.0; finalists.len()]
-        }
-    } else {
-        Vec::new()
-    };
-
-    let mut best_action = finalists[0];
-    let mut best_metric = f64::NEG_INFINITY;
-    let mut expected = Vec::with_capacity(finalists.len());
-    for (i, &act) in finalists.iter().enumerate() {
-        let scs = &scores[i];
-        let (ln_geo, geo) = if scs.is_empty() {
-            (0.0, 0.0)
-        } else {
-            let mean_ln = scs.iter().map(|&x| (x.max(1) as f64).ln()).sum::<f64>() / scs.len() as f64;
-            (mean_ln, mean_ln.exp())
-        };
-        let metric = if use_nn_hybrid {
-            let g = nn.unwrap();
-            let v_term = (g.val_weight as f64) * (nn_v_after[i] as f64);
-            let p_term = (g.pol_weight as f64)
-                * (nn_root_logp.get(&act).copied().unwrap_or(-5.0) as f64);
-            ln_geo + v_term + p_term
-        } else {
-            ln_geo
-        };
-        if metric > best_metric {
-            best_metric = metric;
-            best_action = act;
-        }
-        if use_nn_hybrid {
-            expected.push(data!({
-                "action": act,
-                "geo": geo.round() as i64,
-                "n": scs.len() as i32,
-                "nnV": nn_v_after[i] as f64,
-                "nnLogP": nn_root_logp.get(&act).copied().unwrap_or(-5.0) as f64
-            }));
-        } else {
-            expected.push(data!({"action": act, "geo": geo.round() as i64, "n": scs.len() as i32}));
+        if sc > best_sc {
+            best_sc = sc;
+            best_i = i;
         }
     }
     Ok(data!({
-        "action": best_action,
-        "mode": if use_nn_hybrid { "nn-hybrid-eval" } else { "hybrid-eval" },
-        "earlyStop": false,
-        "worlds": eval_worlds.len() as i32,
-        "rollouts": total_rollouts as i64,
-        "steps": total_steps as i64,
-        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
-        "expected": Cell::array(expected)
-    }))
-}
-
-/// Information-Set Shared-Policy GNRPA (`mode = "is"`):
-///   Phase 1 (~28% budget): Multi-world screening + universal warm-start policy distillation.
-///   Phase 2 (~57% budget): Train ONE shared non-clairvoyant policy `P_a` per finalist across
-///                          a fresh bank of `W_eval` worlds using world-normalized advantage
-///                          (eliminates single-world Strategy Fusion!).
-///   Phase 3 (~15% budget): Paired Common-Random-Number low-temperature evaluation of all
-///                          finalists under their frozen non-clairvoyant policies `P_a`.
-#[allow(clippy::too_many_arguments)]
-fn pimc_is_search_on_board(
-    base: &Engine,
-    screen_worlds: &[Engine],
-    screen_seeds: &[u32],
-    legal_actions: &[i32],
-    budget_ms: u64,
-    threads: usize,
-    level: u8,
-    inner_iter: usize,
-    t0: Instant,
-) -> R<Cell> {
-    let mut total_rollouts = 0u64;
-    let mut total_steps = 0u64;
-    let overall_deadline = t0 + Duration::from_millis(budget_ms);
-
-    // Phase 1: Screening & Warm-Start Policy Distillation
-    let screen_ms = if legal_actions.len() <= 2 {
-        (budget_ms * 15 / 100).max(20)
-    } else {
-        (budget_ms * 28 / 100).max(35)
-    };
-    let screen_deadline = (t0 + Duration::from_millis(screen_ms)).min(overall_deadline);
-
-    let t_count = threads.clamp(1, 32).min(screen_worlds.len());
-    let chunk_size = screen_worlds.len().div_ceil(t_count);
-    let indices: Vec<usize> = (0..screen_worlds.len()).collect();
-    let screen_iter = inner_iter.min(16);
-    let screen_results: Vec<(Vec<(i32, i32, PolicySequence)>, u64, u64)> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(t_count);
-            for chunk in indices.chunks(chunk_size) {
-                let filter = legal_actions;
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    let mut r = 0u64;
-                    let mut s = 0u64;
-                    let n_chunk = chunk.len() as u64;
-                    for (ci, &wi) in chunk.iter().enumerate() {
-                        let now = Instant::now();
-                        if now >= screen_deadline {
-                            break;
-                        }
-                        let rem = screen_deadline.saturating_duration_since(now).as_millis() as u64;
-                        let left = (n_chunk - ci as u64).max(1);
-                        let slice_ms = (rem / left).max(8);
-                        let wd = (now + Duration::from_millis(slice_ms)).min(screen_deadline);
-                        let (best, st) = search_world_gnrpa(
-                            &screen_worlds[wi],
-                            screen_seeds[wi] ^ 0x1357_9bdf,
-                            wd,
-                            level,
-                            screen_iter,
-                            Some(filter),
-                        );
-                        r += st.rollouts;
-                        s += st.steps;
-                        if best.rank.score > i32::MIN && filter.contains(&best.first_action) {
-                            out.push((best.first_action, best.rank.score, best.seq));
-                        }
-                    }
-                    (out, r, s)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-
-    let mut vote_counts: HashMap<i32, (usize, f64)> = HashMap::new();
-    let mut distilled_seqs: Vec<PolicySequence> = Vec::new();
-    for (triples, r, s) in screen_results {
-        total_rollouts += r;
-        total_steps += s;
-        for (act, sc, seq) in triples {
-            let entry = vote_counts.entry(act).or_insert((0, 0.0));
-            entry.0 += 1;
-            entry.1 += (sc.max(1) as f64).ln();
-            if !seq.is_empty() {
-                distilled_seqs.push(seq);
-            }
-        }
-    }
-
-    let mut ranked: Vec<(i32, usize, f64)> = vote_counts
-        .iter()
-        .map(|(&act, &(cnt, sum_ln))| (act, cnt, if cnt > 0 { (sum_ln / cnt as f64).exp() } else { 0.0 }))
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let total_votes: usize = ranked.iter().map(|x| x.1).sum();
-    if legal_actions.len() > 2 && total_votes >= 12 && !ranked.is_empty() && ranked[0].1 * 100 >= total_votes * 92 {
-        let best_action = ranked[0].0;
-        let votes_json: Vec<Cell> = ranked
-            .iter()
-            .map(|&(a, c, m)| data!({"action": a, "votes": c as i32, "geo": m.round() as i64}))
-            .collect();
-        return Ok(data!({
-            "action": best_action,
-            "mode": "is-early",
-            "earlyStop": true,
-            "worlds": screen_worlds.len() as i32,
-            "rollouts": total_rollouts as i64,
-            "steps": total_steps as i64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
-            "votes": Cell::array(votes_json)
-        }));
-    }
-
-    // Distill a non-clairvoyant warm-start policy P_warm from Phase 1 best lines across all worlds.
-    let mut p_warm: PolicyMap = HashMap::with_hasher(BuildHasherDefault::default());
-    if !distilled_seqs.is_empty() {
-        let step_alpha = (0.35 / (distilled_seqs.len() as f32).sqrt()).clamp(0.05, 0.25);
-        for seq in &distilled_seqs {
-            adapt(&mut p_warm, seq, step_alpha);
-        }
-    }
-
-    // Build finalists list (up to 4 at <=500ms, up to 5 at >500ms).
-    let max_fin = if budget_ms >= 600 { 5 } else { 4 };
-    let mut finalists: Vec<i32> = Vec::with_capacity(max_fin);
-    if legal_actions.len() <= max_fin {
-        finalists.extend_from_slice(legal_actions);
-    } else {
-        for &(act, _, _) in ranked.iter().take(max_fin) {
-            finalists.push(act);
-        }
-        if finalists.len() < 2 {
-            for &act in legal_actions {
-                if !finalists.contains(&act) {
-                    finalists.push(act);
-                    if finalists.len() >= max_fin.min(3) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if finalists.len() == 1 {
-        return Ok(data!({
-            "action": finalists[0],
-            "mode": "is-single",
-            "earlyStop": true,
-            "worlds": screen_worlds.len() as i32,
-            "rollouts": total_rollouts as i64,
-            "steps": total_steps as i64,
-            "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
-        }));
-    }
-
-    // Phase 2: Fresh disjoint bank of W_eval worlds for Information-Set Shared-Policy optimization.
-    let w_eval = if budget_ms <= 250 {
-        32
-    } else if budget_ms <= 500 {
-        48
-    } else if budget_ms <= 1200 {
-        80
-    } else {
-        112
-    }
-    .max(screen_worlds.len());
-
-    let mut eval_seeds = Vec::with_capacity(w_eval);
-    let mut s_gen = screen_seeds
-        .first()
-        .copied()
-        .unwrap_or(0x574f_524c)
-        .wrapping_mul(0x9e37_79b9)
-        ^ 0x243f_6a88;
-    for _ in 0..w_eval {
-        let next = sample_u32(&mut s_gen);
-        eval_seeds.push(if next == 0 { 1 } else { next });
-    }
-    let eval_worlds: Vec<Engine> = eval_seeds.iter().map(|&sd| sample_world(base, sd)).collect();
-
-    let n_f = finalists.len();
-    let mut policies: Vec<PolicyMap> = (0..n_f).map(|_| p_warm.clone()).collect();
-    let mut world_baseline: Vec<f64> = vec![0.0; w_eval];
-    let mut baseline_init = vec![false; w_eval];
-
-    // Reserve ~16% of total budget (at least 18ms, capped at 260ms) for Phase 3 frozen paired evaluation.
-    let eval_reserve_ms = (budget_ms * 16 / 100).clamp(18, 260);
-    let opt_deadline = overall_deadline
-        .checked_sub(Duration::from_millis(eval_reserve_ms))
-        .unwrap_or(overall_deadline);
-
-    let tasks: Vec<(usize, usize)> = (0..n_f)
-        .flat_map(|fi| (0..w_eval).map(move |wi| (fi, wi)))
-        .collect();
-    let opt_threads = threads.clamp(1, 32).min(tasks.len());
-    let opt_chunk = tasks.len().div_ceil(opt_threads);
-    let mut round = 0u32;
-
-    while Instant::now() < opt_deadline {
-        let inv_temp = (0.95 + (round as f32) * 0.025).min(1.55);
-        let pol_ref: &[PolicyMap] = &policies;
-        let worlds_ref: &[Engine] = &eval_worlds;
-        let fin_ref: &[i32] = &finalists;
-        let seeds_ref: &[u32] = &eval_seeds;
-
-        let batch: Vec<(Vec<(usize, usize, i32, PolicySequence)>, u64, u64)> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(opt_threads);
-                for chunk in tasks.chunks(opt_chunk) {
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        let mut st = SearchStats { rollouts: 0, steps: 0 };
-                        for &(fi, wi) in chunk {
-                            if Instant::now() >= opt_deadline {
-                                break;
-                            }
-                            let mut prng = seeds_ref[wi]
-                                .wrapping_mul(2654435761)
-                                ^ ((fi as u32 + 1).wrapping_mul(0x9e37_79b9))
-                                ^ ((round + 1).wrapping_mul(0x85eb_ca6b));
-                            if prng == 0 {
-                                prng = 0x6d2b_79f5;
-                            }
-                            let forced = [fin_ref[fi]];
-                            let line = playout_with_temp::<false>(
-                                &worlds_ref[wi],
-                                &pol_ref[fi],
-                                &mut prng,
-                                Some(&forced),
-                                inv_temp,
-                                &mut st,
-                            );
-                            if line.rank.score > i32::MIN {
-                                out.push((fi, wi, line.rank.score, line.seq));
-                            }
-                        }
-                        (out, st.rollouts, st.steps)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-
-        let mut per_fin: Vec<Vec<(usize, f64, PolicySequence)>> =
-            (0..n_f).map(|_| Vec::with_capacity(w_eval)).collect();
-        let mut world_sum_ln = vec![0.0f64; w_eval];
-        let mut world_cnt = vec![0usize; w_eval];
-
-        for (items, r, s) in batch {
-            total_rollouts += r;
-            total_steps += s;
-            for (fi, wi, sc, seq) in items {
-                let ln_sc = (sc.max(1) as f64).ln();
-                world_sum_ln[wi] += ln_sc;
-                world_cnt[wi] += 1;
-                per_fin[fi].push((wi, ln_sc, seq));
-            }
-        }
-
-        // Update cross-action per-world baseline (difficulty normalizer).
-        for wi in 0..w_eval {
-            if world_cnt[wi] > 0 {
-                let mean_ln = world_sum_ln[wi] / world_cnt[wi] as f64;
-                if !baseline_init[wi] {
-                    world_baseline[wi] = mean_ln;
-                    baseline_init[wi] = true;
-                } else {
-                    world_baseline[wi] = 0.65 * world_baseline[wi] + 0.35 * mean_ln;
-                }
-            }
-        }
-
-        // Cross-world Information-Set Elite Adaptation per finalist!
-        for fi in 0..n_f {
-            let list = &mut per_fin[fi];
-            if list.len() < 4 {
-                continue;
-            }
-            // Gentle decay prevents any single world's trajectory from saturating the shared policy.
-            for v in policies[fi].values_mut() {
-                *v *= 0.985;
-            }
-            list.sort_by(|a, b| {
-                let adv_a = a.1 - world_baseline[a.0];
-                let adv_b = b.1 - world_baseline[b.0];
-                adv_b.partial_cmp(&adv_a).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let n_elite = (list.len() / 5).clamp(3, 16);
-            let alpha = (0.55 / (n_elite as f32).sqrt()).clamp(0.12, 0.35);
-            for &(_, _, ref seq) in list.iter().take(n_elite) {
-                adapt(&mut policies[fi], seq, alpha);
-            }
-        }
-        round += 1;
-        if round >= 160 {
-            break;
-        }
-    }
-
-    // Phase 3: Paired Common-Random-Number Final Evaluation under frozen non-clairvoyant P_a!
-    let r_eval: u32 = if budget_ms <= 400 { 2 } else { 4 };
-    let pol_ref: &[PolicyMap] = &policies;
-    let worlds_ref: &[Engine] = &eval_worlds;
-    let fin_ref: &[i32] = &finalists;
-    let seeds_ref: &[u32] = &eval_seeds;
-
-    let final_batch: Vec<(Vec<(usize, usize, f64)>, u64, u64)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(opt_threads);
-        for chunk in tasks.chunks(opt_chunk) {
-            handles.push(scope.spawn(move || {
-                let mut out = Vec::with_capacity(chunk.len());
-                let mut st = SearchStats { rollouts: 0, steps: 0 };
-                for &(fi, wi) in chunk {
-                    if Instant::now() >= overall_deadline {
-                        break;
-                    }
-                    let mut sum_ln = 0.0f64;
-                    let mut cnt = 0u32;
-                    let forced = [fin_ref[fi]];
-                    for rep in 0..r_eval {
-                        let mut prng = seeds_ref[wi]
-                            .wrapping_mul(2246822519)
-                            ^ ((fi as u32 + 17).wrapping_mul(0x9e37_79b9))
-                            ^ ((rep + 1).wrapping_mul(0x517c_c1b7));
-                        if prng == 0 {
-                            prng = 0x1357_9bdf;
-                        }
-                        let line = playout_with_temp::<false>(
-                            &worlds_ref[wi],
-                            &pol_ref[fi],
-                            &mut prng,
-                            Some(&forced),
-                            2.4,
-                            &mut st,
-                        );
-                        if line.rank.score > i32::MIN {
-                            sum_ln += (line.rank.score.max(1) as f64).ln();
-                            cnt += 1;
-                        }
-                    }
-                    if cnt > 0 {
-                        out.push((fi, wi, sum_ln / cnt as f64));
-                    }
-                }
-                (out, st.rollouts, st.steps)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-
-    let mut per_fin_lns: Vec<Vec<f64>> = (0..n_f).map(|_| Vec::with_capacity(w_eval)).collect();
-    for (items, r, s) in final_batch {
-        total_rollouts += r;
-        total_steps += s;
-        for (fi, _wi, avg_ln) in items {
-            per_fin_lns[fi].push(avg_ln);
-        }
-    }
-
-    let mut best_action = finalists[0];
-    let mut best_geo = f64::NEG_INFINITY;
-    let mut expected = Vec::with_capacity(n_f);
-    for (fi, &act) in finalists.iter().enumerate() {
-        let lns = &per_fin_lns[fi];
-        let geo = if lns.is_empty() {
-            0.0
-        } else {
-            (lns.iter().sum::<f64>() / lns.len() as f64).exp()
-        };
-        if geo > best_geo {
-            best_geo = geo;
-            best_action = act;
-        }
-        expected.push(data!({"action": act, "geo": geo.round() as i64, "n": lns.len() as i32}));
-    }
-
-    Ok(data!({
-        "action": best_action,
-        "mode": "is-eval",
-        "earlyStop": false,
-        "worlds": w_eval as i32,
-        "isRounds": round as i32,
-        "rollouts": total_rollouts as i64,
-        "steps": total_steps as i64,
-        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0,
-        "expected": Cell::array(expected)
+        "action": legal_actions[best_i],
+        "mode": if g.net.has_adv_head && g.val_weight.abs() > 1e-6 { "nn-adv" } else { "nn" },
+        "earlyStop": true,
+        "worlds": 0,
+        "rollouts": 0,
+        "steps": 0,
+        "rootVal": root_v as f64,
+        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
     }))
 }
 

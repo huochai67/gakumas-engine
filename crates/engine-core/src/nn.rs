@@ -10,18 +10,9 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub mod actor;
-mod actor_switch;
-mod advisor;
-mod cascade;
 mod packed_avx;
-mod quant;
-mod run_prior;
-pub mod search_premium;
-pub use run_prior::ReturnPrior;
-pub use advisor::ActionAdvisor;
 mod policy;
-pub use policy::{PolicyWorkspace, QuantDecision};
+pub use policy::PolicyWorkspace;
 
 pub const GLOBAL_DIM: usize = 64;
 pub const CARD_STATIC_DIM: usize = 20;
@@ -932,9 +923,6 @@ pub struct GkNet {
     drink_enc: LinearLayer,// (emb_dim + DRINK_AUX_DIM) -> card_hid
     end_emb: Vec<f32>,     // [card_hid]
     trunk: StateTrunk,
-    quant_trunk: Option<Box<quant::QuantTrunk>>,
-    cascade: Option<Box<cascade::Cascade>>,
-    actor_switch: Option<Box<actor_switch::ActorSwitch>>,
     val_fc1: LinearLayer,  // trunk_hid -> head_hid
     val_fc2: LinearLayer,  // head_hid -> 1
     pol_state: LinearLayer,// trunk_hid -> head_hid
@@ -996,18 +984,6 @@ fn read_ln(r: &mut impl Read, dim: usize) -> R<LayerNorm> {
 }
 
 impl GkNet {
-    /// Prepare the auxiliary rollout path without changing any default or
-    /// exact policy, including `forward_v2` and the two real root nominations.
-    pub fn enable_quant_rollout(&mut self) -> R<()> {
-        if !self.supports_actor() || self.actor_switch.is_some() {
-            return Err("quantized rollouts require an unmodified crossed GKNN0002 teacher".into());
-        }
-        if self.quant_trunk.is_none() {
-            self.quant_trunk = Some(Box::new(quant::QuantTrunk::new(&self.trunk)?));
-        }
-        Ok(())
-    }
-
     pub fn load(path: &Path, expected_vocab_hash: Option<u64>) -> R<Self> {
         let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         Self::from_reader(f, path, expected_vocab_hash)
@@ -1081,9 +1057,6 @@ impl GkNet {
             drink_enc,
             end_emb,
             trunk,
-            quant_trunk: None,
-            cascade: None,
-            actor_switch: None,
             val_fc1,
             val_fc2,
             pol_state,

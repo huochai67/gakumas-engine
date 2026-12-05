@@ -315,6 +315,7 @@ pub(super) fn solve(base: &Engine, deadline: Instant, root_filter: Option<&[i32]
 }
 
 /// Deterministic single-worker DFS. An incomplete forest supplies only a feasible lower bound.
+#[cfg(test)]
 pub(super) fn fixed(base: &Engine, cap: u64, root_filter: Option<&[i32]>) -> (BestLine, u64, bool) {
     forest(base, None, cap, root_filter, 1)
 }

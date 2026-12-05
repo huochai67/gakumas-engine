@@ -173,7 +173,7 @@ mod tests {
         let base = board(N);
         let mut squared = [[0.;3];2]; let mut bias = [[0.;3];2];
         for r in 0..REPS {
-            let mut rng = super::super::stream(0xa194_6b3f,r as u32);
+            let mut rng = 0xa194_6b3f_u32.wrapping_add((r as u32).wrapping_mul(0x9e37_79b9));
             let mut old_rng = rng;
             let mut sampler = DrawStrata::new(N);
             let mut ring: [usize;N] = std::array::from_fn(|i|i);

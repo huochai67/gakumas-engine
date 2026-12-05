@@ -256,16 +256,11 @@ pub fn run_hosted_eval(
         let sees_str = if pimc.uses_seed() { "seed" } else { "screen" };
         let (summary_str, detail_arr) = if pimc.mode == "ismcts" {
             (
-                "Screen-only SO-ISMCTS information-set tree search with Fan-Budget and exact endgame",
+                "Screen-only Dual-Track Fan-Budget ISMCTS with ExactTt endgame and optional GKNet-v3",
                 vec![
                     "Strictly consumes UIObs v1/v2 public observation and opening loadout only; zero seed or hidden deck access.".to_owned(),
-                    format!("2-wave root-parallel SO-ISMCTS with DrawStrata Latin-block determinization, online public-feature policy distillation, optional cached GKNet priors/leaf values, Paired-CRN finalist verification, and 128-bit ExactTt endgame ({} nominal ms, {} workers).", pimc.budget_ms, pimc.threads),
+                    format!("DrawStrata Latin-block determinization, 128-bit ExactTt endgame, parallel screening, unbiased deep Paired-CRN finalist verification, and optional GKNet-v3 neutral prior/tie-breaker ({} nominal ms, {} workers).", pimc.budget_ms, pimc.threads),
                 ],
-            )
-        } else if pimc.mode == "public-tree" {
-            (
-                "Screen-only planning on independently sampled public card pools",
-                vec![format!("Rebuilds the public board on every observation and compares legal actions across possible draws ({} workers). No game seed or hidden deck order.", pimc.threads)],
             )
         } else if pimc.mode == "seedlock-fast" {
             (
@@ -275,28 +270,12 @@ pub fn run_hosted_eval(
                     format!("Independent deals confirm public root choices; locked workers cross setup/conversion policies and retime individual drink uses. Only replayed terminal routes are kept. Wall-clock admission includes transport; nominal {} ms, {} workers.", pimc.budget_ms, pimc.threads),
                 ],
             )
-        } else if pimc.uses_seed() {
-            (
-                "Pure-Rust gakumas-engine two-phase Xorshift32 seed-locking + pure Open-Info GNRPA solver",
-                vec![
-                    "Strictly consumes UIObs v1 public observation and opening loadout only; recovers the exam Xorshift32 seed from the public turn schedule and opening draw stream (categorized under sees: seed).".to_owned(),
-                    format!("Uses GKNet-v2 + PIMC before lock (Turn 1), then switches off NN to run pure multi-threaded Open-Info GNRPA ({}ms/step, {} threads) with a state-verified monotonic plan cache and self-healing board re-anchoring.", pimc.budget_ms, pimc.threads),
-                ],
-            )
-        } else if pimc.nn.is_some() {
-            (
-                "Pure-Rust gakumas-engine GKNet-v2 (Counterfactual Advantage NN) + multi-threaded GNRPA+PIMC hybrid solver",
-                vec![
-                    "Strictly consumes UIObs v1 public observation and opening loadout only (trained strictly on non-core problems & PLv>=60 leaderboard captures with zero Core-120 overlap).".to_owned(),
-                    format!("Combines <0.1ms pure-Rust GKNet-v2 counterfactual advantage & policy priors (w_adv={}, w_pol={}) with {} reshuffled-world multi-threaded Rust GNRPA ({}, {}ms/step).", pimc.nn_val_weight, pimc.nn_pol_weight, pimc.worlds, pimc.mode, pimc.budget_ms),
-                ],
-            )
         } else {
             (
-                "Pure-Rust gakumas-engine multi-threaded GNRPA+PIMC blind-play solver",
+                "Pure-Rust GKNet single-pass screen-only policy/advantage network",
                 vec![
-                    "Strictly consumes UIObs v1 public observation and opening loadout only.".to_owned(),
-                    format!("Samples {} reshuffled worlds per step and solves via in-process multi-threaded Rust GNRPA ({}, {}ms/step).", pimc.worlds, pimc.mode, pimc.budget_ms),
+                    "Strictly consumes UIObs v1/v2 public observation and opening loadout only; zero seed or hidden deck access.".to_owned(),
+                    format!("Single-pass pure-Rust GKNet inference (w_val={}, w_pol={}).", pimc.nn_val_weight, pimc.nn_pol_weight),
                 ],
             )
         };
@@ -391,9 +370,6 @@ pub fn run_hosted_eval(
         // Public comparisons must not depend on an evaluation's slot number,
         // even as a source of artificial randomness. Match LocalJudge's tape.
         let mut world_rng = crate::policy::PUBLIC_TAPE_START;
-        if !matches!(pimc.mode.as_str(), "public-tree" | "ismcts" | "nn" | "seedlock-fast") {
-            world_rng ^= (slot_num as u32).wrapping_mul(0x9e37_79b9);
-        }
         let mut step_ms = Vec::new();
         let mut total_rollouts = 0u64;
         let mut final_score = 0i32;

@@ -22,7 +22,7 @@
 //!        distilled public policy (and optional `GKNet` policy/advantage model) that never
 //!        peek at hidden deck order, penalizing brittle clairvoyant illusions.
 
-use super::public_tree::DrawStrata;
+use super::strata::DrawStrata;
 use super::*;
 
 /// Base per-screen budget before contention fan-out ("Fan-Budget").
