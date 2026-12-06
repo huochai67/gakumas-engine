@@ -9,7 +9,7 @@
 //!   1. **Stage 0 — 128-bit `ExactTt` Endgame & Belief-Expectimax** on deterministic
 //!      or tiny-deck final turns (`rem <= 1`).
 //!   2. **Stage 1 — Parallel `DrawStrata` Screening & Cross-World Public Policy Distillation**:
-//!      Runs 16–24 Latin-block stratified worlds in one parallel wave, distills a strictly
+//!      Runs 12–24 Latin-block stratified worlds on a bounded worker pool, distills a strictly
 //!      public-feature `PolicyMap` (`move_code` only, zero deck order), and early-stops
 //!      unanimous screens in ~90–120 ms.
 //!   3. **Stage 2 — Fan-Budget Top-Two/Three Dual-Track Paired-CRN Duel**:
@@ -158,10 +158,10 @@ fn try_exact_endgame(
     let grave_len = base.pools.grave.len();
     let rem = (base.limit_turn - base.turn).max(0);
 
-    // 1. Fully deterministic endgame (`deck <= 1 && grave == 0`, or last turn with empty deck).
-    let deterministic = (deck_len <= 1 && grave_len == 0) || (rem == 0 && deck_len == 0);
-    if deterministic && rem <= 2 {
-        let (best, steps, proven) = endgame::solve(base, deadline, Some(actions), threads);
+    // Small initial pools are only candidates: later discards, recovery and random
+    // effects can still introduce uncertainty. The public DFS audits every transition.
+    if deck_len <= 1 && grave_len == 0 && rem <= 2 {
+        let (best, steps, proven) = endgame::solve_public(base, deadline, Some(actions), threads);
         if proven && !best.commands.is_empty() && actions.contains(&best.commands[0].action) {
             let winner = best.commands[0].action;
             let best_ln = (best.rank.score.max(1) as f32).ln();
@@ -270,6 +270,32 @@ fn try_exact_endgame(
     None
 }
 
+/// Evaluate every sampled world once, preserving sample order with bounded concurrency.
+fn bounded_world_map<T: Sync, R: Send>(
+    worlds: &[T],
+    workers: usize,
+    run: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = workers.max(1).min(worlds.len().max(1));
+    if workers == 1 {
+        return worlds.iter().map(run).collect();
+    }
+    std::thread::scope(|scope| {
+        let run = &run;
+        let mut handles = Vec::with_capacity(workers - 1);
+        for worker in 1..workers {
+            let chunk = &worlds[worker * worlds.len() / workers..(worker + 1) * worlds.len() / workers];
+            handles.push(scope.spawn(move || chunk.iter().map(run).collect::<Vec<R>>()));
+        }
+        let mut results = Vec::with_capacity(worlds.len());
+        results.extend(worlds[..worlds.len() / workers].iter().map(run));
+        for handle in handles {
+            results.append(&mut handle.join().unwrap());
+        }
+        results
+    })
+}
+
 /// Core solver returning `(chosen_action, per_action_ln_values, metadata_cell)`.
 fn solve_core(
     base: &Engine,
@@ -372,8 +398,8 @@ fn solve_core(
         finalists_idx.push(0);
         finalists_idx.push(1);
     } else {
-        // Run `w1` stratified worlds in ONE parallel wave (`w1 <= workers`), so every world
-        // gets the full Stage-1 slice simultaneously (~65–110 ms).
+        // Preserve the full stratified sample, but share its wall-clock slice across
+        // worker batches rather than spawning one thread per world.
         let w1 = workers.clamp(12, 24);
         let stage1_ms = ((base_budget_ms * 26) / 100).clamp(45, 115);
         let stage1_dl = start + Duration::from_millis(stage1_ms);
@@ -382,15 +408,11 @@ fn solve_core(
             .map(|_| (strata.world(base, &mut rng), sample_u32(&mut rng)))
             .collect();
 
-        let s1_res: Vec<(BestLine, SearchStats)> = std::thread::scope(|scope| {
-            let mut hs = Vec::with_capacity(w1);
-            for (w, sd) in &s1_worlds {
-                let acts = &actions;
-                hs.push(scope.spawn(move || {
-                    search_world_gnrpa(w, *sd ^ 0x2468_ace0, stage1_dl, 2, 14, Some(acts))
-                }));
-            }
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        let batches = w1.div_ceil(workers);
+        let world_slice = stage1_dl.saturating_duration_since(Instant::now()) / batches as u32;
+        let s1_res = bounded_world_map(&s1_worlds, workers, |(w, sd)| {
+            let world_dl = (Instant::now() + world_slice).min(stage1_dl);
+            search_world_gnrpa(w, *sd ^ 0x2468_ace0, world_dl, 2, 14, Some(&actions))
         });
 
         let mut votes = vec![0u32; na];
@@ -992,6 +1014,157 @@ mod tests {
             b.pools.deck.push(c_burst);
         }
         b
+    }
+
+    fn last_turn_draw_board(recover_lost: bool) -> Engine {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceExamEffect"] = data!([
+            {"id":"draw","effectType":"ExamCardDraw","effectValue1":1,"effectCount":1},
+            {"id":"recover","effectType":"ExamCardShuffleDeckLost","effectCount":1},
+            {"id":"win","effectType":"ExamAggressive","effectValue1":90,"effectCount":1}
+        ]);
+        tables["ProduceDrink"] = data!([{
+            "id":"draw",
+            "produceDrinkEffectIds": if recover_lost { data!(["recover", "draw"]) } else { data!(["draw"]) }
+        }]);
+        tables["ProduceCard"] = data!([
+            {"id":"blank"},
+            {"id":"winner","playEffects":[{"produceExamEffectId":"win"}]}
+        ]);
+        let master = Master::from_pack(data!({
+            "version":2,"rules":{"graveRecycle":true,"handLimit":5},"tables":tables
+        })).unwrap();
+        let mut b = Engine::empty(Arc::new(master), &mut data!({}));
+        b.turn = 1;
+        b.limit_turn = 1;
+        b.play_per_turn = 1;
+        b.drinks.push(Drink::new(data!("draw")).unwrap());
+        for id in ["blank", "winner"] {
+            let card = b.add_card(data!({"id":id}));
+            if recover_lost {
+                b.pools.lost.push(card);
+            } else {
+                b.pools.grave.push(card);
+            }
+        }
+        b
+    }
+
+    fn assert_draw_uses_belief(recover_lost: bool) {
+        let mut b = last_turn_draw_board(recover_lost);
+        let actions = [-1, -2];
+        let seed = 7;
+        let mut rng = seed ^ 0x51a7_33c1;
+        let mut strata = DrawStrata::new(0);
+        let mut sum_ln = [0.0f64; 2];
+        let mut losing_rng = None;
+        let mut wins = 0;
+        // Independent fixed-work reference over precisely the sampled public worlds.
+        // Drawing a winner scores 90; drawing a blank cannot improve the score.
+        for _ in 0..12 {
+            let world = strata.world(&b, &mut rng);
+            for (ai, &action) in actions.iter().enumerate() {
+                let (line, _, proven) = endgame::fixed(&world, 256, Some(&[action]));
+                assert!(proven);
+                sum_ln[ai] += (line.rank.score.max(1) as f64).ln();
+                if action == -2 {
+                    if line.rank.score == 0 {
+                        losing_rng = Some(world.rng);
+                    } else {
+                        assert_eq!(line.rank.score, 90);
+                        wins += 1;
+                    }
+                }
+            }
+        }
+        assert!(wins > 0 && wins < 12);
+        b.rng = losing_rng.unwrap();
+        let (clairvoyant, _, proven) = endgame::fixed(&b, 256, Some(&actions));
+        assert!(proven);
+        assert_eq!(clairvoyant.first_action, -1, "the losing hidden RNG favors saving the drink");
+        for threads in [1, 3] {
+            let (_, _, public_proof) = endgame::solve_public(
+                &b, Instant::now() + Duration::from_secs(5), Some(&actions), threads,
+            );
+            assert!(!public_proof, "random draw cannot certify a public deterministic optimum");
+            let (winner, vals, _, mode) = try_exact_endgame(
+                &b, &actions, seed, Instant::now() + Duration::from_secs(5), threads,
+            ).unwrap();
+            assert_eq!(winner, -2, "the public multi-world value favors drawing");
+            for (value, sum) in vals.iter().zip(sum_ln) {
+                assert!((*value as f64 - sum / 12.0).abs() < 1e-5);
+            }
+            assert_eq!(mode, "ismcts-exact-belief");
+        }
+    }
+
+    #[test]
+    fn last_turn_grave_recycle_draw_uses_multi_world_value() {
+        assert_draw_uses_belief(false);
+    }
+
+    #[test]
+    fn last_turn_lost_recovery_draw_uses_multi_world_value() {
+        assert_draw_uses_belief(true);
+    }
+
+    #[test]
+    fn singleton_known_draw_has_a_replayable_public_exact_optimum() {
+        let mut b = last_turn_draw_board(false);
+        let winner = b.pools.grave.pop().unwrap();
+        b.pools.grave.clear();
+        b.pools.deck.push(winner);
+        for threads in [1, 3] {
+            let (line, _, proven) = endgame::solve_public(
+                &b, Instant::now() + Duration::from_secs(5), Some(&[-1, -2]), threads,
+            );
+            assert!(proven);
+            assert_eq!(line.first_action, -2);
+            assert_eq!(line.rank.score, 90);
+            let mut replay = b.clone();
+            for command in &line.commands {
+                replay.step_with_selects(command.action, command.selects.clone()).unwrap();
+            }
+            assert_eq!(replay.score_of(), 90);
+            let (winner, _, _, mode) = try_exact_endgame(
+                &b, &[-1, -2], 7, Instant::now() + Duration::from_secs(5), threads,
+            ).unwrap();
+            assert_eq!(winner, -2);
+            assert_eq!(mode, "ismcts-exact-det");
+        }
+    }
+
+    #[test]
+    fn screening_worlds_obey_worker_limit_and_preserve_sample_order() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Barrier, Mutex};
+
+        let worlds: Vec<_> = (0..12).collect();
+        for workers in [1, 3, 4, 24] {
+            let concurrency = workers.min(worlds.len());
+            let barrier = Barrier::new(concurrency);
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let thread_ids = Mutex::new(HashSet::new());
+            let results = bounded_world_map(&worlds, workers, |&world| {
+                thread_ids.lock().unwrap().insert(std::thread::current().id());
+                let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(running, Ordering::SeqCst);
+                // Every worker must enter before any exits: no timing assumptions.
+                barrier.wait();
+                active.fetch_sub(1, Ordering::SeqCst);
+                barrier.wait();
+                world * world
+            });
+            assert_eq!(peak.load(Ordering::SeqCst), concurrency);
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(thread_ids.into_inner().unwrap().len(), concurrency);
+            assert_eq!(results, worlds.iter().map(|world| world * world).collect::<Vec<_>>());
+        }
     }
 
     #[test]

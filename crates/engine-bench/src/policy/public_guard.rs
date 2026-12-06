@@ -96,6 +96,38 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_episode_with_nonterminal_menu_does_not_sample_or_roll_out() {
+        use crate::policy::{decide_action, ObsTracker, PimcConfig};
+        use crate::problem::BenchMasterIndex;
+        use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES { tables[name] = data!([]); }
+        tables["ProduceDrink"] = data!([{"id":"juice","produceDrinkEffectIds":["gain"]}]);
+        tables["ProduceExamEffect"] = data!([{"id":"gain","effectType":"ExamLesson","effectValue1":75,"effectCount":1}]);
+        let idx = BenchMasterIndex::build(std::sync::Arc::new(
+            Master::from_pack(data!({"version":2,"tables":tables,"rules":{}})).unwrap()));
+        let obs = json!({"exam":{"turn":1,"limit":6,"types":[1,1,1,1,1,1],"permil":[1000,1000,1000],"plan":2},
+            "num":{"score":0,"stamina":20,"max_stamina":20,"block":0,"plays":0,"playable":1},
+            "hand":[],"deck":[],"grave":[],"lost":[],"hold":[],"status":[],"drinks":["juice"],
+            "legal":[["drink",0],["end"]]});
+        let cfg = PimcConfig { mode:"seedlock-fast".into(), budget_ms:200, threads:1, ..Default::default() };
+        let mut tracker = ObsTracker::for_episode(
+            std::time::Instant::now() - std::time::Duration::from_secs(31));
+        tracker.observe(&obs);
+        let mut rng = 77;
+        let decision = decide_action(&idx, &obs, &json!({}), &mut tracker, &mut rng, &cfg).unwrap();
+        assert!(obs["legal"].as_array().unwrap().contains(&decision.action));
+        assert_eq!(decision.rollouts, 0);
+        // The public random tape must not advance for sampling a world or starting a search.
+        assert_eq!(rng, 77);
+        assert_eq!(decision.meta["publicCause"], "episode-budget");
+        assert!(tracker.public_guard.public_parent);
+        assert!(tracker.public_guard.retired());
+        assert!(!tracker.seed_tracker.initialized);
+        assert!(tracker.shadow_engine.is_some());
+    }
+
+    #[test]
     fn reordered_visible_duplicates_match_but_replaced_or_upgraded_copies_do_not() {
         let hand = [json!({"id":"a"}), json!({"id":"b"}), json!({"id":"a","u":1})];
         assert!(same_faces(&hand, [("a",1), ("a",0), ("b",0)].into_iter()));

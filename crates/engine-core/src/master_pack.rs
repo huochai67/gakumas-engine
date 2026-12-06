@@ -218,39 +218,20 @@ fn normalize_value(val: &mut Value, effect_prefix: Option<&str>) {
         }
         Value::Object(map) => {
             // Normalize children first.
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for key in &keys {
-                if let Some(child) = map.get_mut(key) {
-                    normalize_value(child, effect_prefix);
-                }
+            for child in map.values_mut() {
+                normalize_value(child, effect_prefix);
             }
-            // Add missing camelCase aliases (matches master.js addShapeAliases).
-            let mut aliases = Vec::new();
-            for key in &keys {
-                if let Some(alias) = camel_alias(key) {
-                    if !map.contains_key(&alias) || map.get(&alias) == Some(&Value::Null) {
-                        if let Some(child) = map.get(key) {
-                            aliases.push((alias, child.clone()));
-                        }
-                    }
-                }
-            }
-            for (alias, child) in aliases {
-                map.insert(alias, child);
-            }
-            if let Some(prefix) = effect_prefix {
-                if let Some(et) = map.get_mut("effectType") {
-                    prefix_enum_value(et, prefix);
-                }
-            }
-            for (k, prefix) in [
-                ("phaseTypes", "ProduceExamPhaseType_"),
-                ("lessonType", "ProduceStepLessonType_"),
-                ("fieldStatusTypes", "ProduceExamFieldStatusType_"),
-                ("fieldStatusCheckTypes", "ProduceExamTriggerCheckType_"),
-            ] {
-                if let Some(v) = map.get_mut(k) {
-                    prefix_enum_value(v, prefix);
+            // Allocate aliases only for fields that actually need them.
+            let aliases: Vec<_> = map.iter().filter_map(|(key, child)| {
+                let alias = camel_alias(key)?;
+                (!map.contains_key(&alias) || map.get(&alias) == Some(&Value::Null))
+                    .then(|| (alias, child.clone()))
+            }).collect();
+            map.extend(aliases);
+            for (key, value) in map.iter_mut() {
+                let prefix = if key == "effectType" { effect_prefix } else { enum_prefix_for(key) };
+                if let Some(prefix) = prefix {
+                    prefix_enum_value(value, prefix);
                 }
             }
         }
@@ -258,12 +239,6 @@ fn normalize_value(val: &mut Value, effect_prefix: Option<&str>) {
     }
 }
 
-fn needs_shape_aliases(row: &Value) -> bool {
-    row.as_object().is_some_and(|m| {
-        m.keys()
-            .any(|k| k.ends_with('_') || k.as_bytes().first().is_some_and(u8::is_ascii_uppercase))
-    })
-}
 
 fn prune_row(row: &mut Value, is_enchant: bool) {
     let Some(map) = row.as_object_mut() else {
@@ -383,23 +358,10 @@ fn load_table_file(
         }
     };
 
-    let need_alias = rows.iter().any(needs_shape_aliases);
     let ep = effect_type_prefix(name);
     let is_enchant = name == "ProduceExamStatusEnchant" || name == "ProduceCardStatusEnchant";
     for row in &mut rows {
-        if need_alias {
-            normalize_value(row, ep);
-        } else if let Some(prefix) = ep {
-            if let Some(et) = row.as_object_mut().and_then(|m| m.get_mut("effectType")) {
-                prefix_enum_value(et, prefix);
-            }
-        }
-        // Normalize enum prefixes even on already-camelCase rows if needed.
-        if let Some(map) = row.as_object_mut() {
-            for (k, _) in map.iter() {
-                let _ = enum_prefix_for(k);
-            }
-        }
+        normalize_value(row, ep);
         prune_row(row, is_enchant);
     }
     Ok(rows)
@@ -534,4 +496,46 @@ pub fn decode_pack_bytes(bytes: &[u8]) -> R<Vec<u8>> {
         return Err("GKMP sha256 checksum mismatch".into());
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{data, Engine};
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+
+    #[test]
+    fn source_spellings_preserve_negated_trigger_semantics() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let dir = Scratch(std::env::temp_dir().join(format!("gkmp_enums_{}_{}",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
+        fs::create_dir(&dir.0).unwrap();
+        for &table in REQUIRED_TABLES {
+            fs::write(dir.0.join(format!("{table}.json")), b"[]").unwrap();
+        }
+        let variants = [
+            serde_json::json!({"id":"negated","phaseTypes":["ExamStartTurn"],"lessonType":"LessonVocal",
+                "fieldStatusTypes":["Stamina"],"fieldStatusValues":[10],"fieldStatusCheckTypes":["Not"]}),
+            serde_json::json!({"Id":"negated","PhaseTypes":["ExamStartTurn"],"LessonType":"LessonVocal",
+                "FieldStatusTypes":["Stamina"],"FieldStatusValues":[10],"FieldStatusCheckTypes":["Not"]}),
+            serde_json::json!({"id":"negated","phaseTypes":["ProduceExamPhaseType_ExamStartTurn"],
+                "lessonType":"ProduceStepLessonType_LessonVocal","fieldStatusTypes":["ProduceExamFieldStatusType_Stamina"],
+                "fieldStatusValues":[10],"fieldStatusCheckTypes":["ProduceExamTriggerCheckType_Not"]}),
+        ];
+        for row in variants {
+            fs::write(dir.0.join("ProduceExamTrigger.json"), serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+            let (bytes, _) = build_pack_bytes(&dir.0, 1).unwrap();
+            let master = Arc::new(Master::from_bytes(&bytes).unwrap());
+            let trigger = master.trigger("negated").clone();
+            let mut engine = Engine::empty(master, &mut data!({}));
+            engine.stamina = 5;
+            assert_eq!(engine.trigger_condition_met(&trigger, None), Ok(true));
+            engine.stamina = 20;
+            assert_eq!(engine.trigger_condition_met(&trigger, None), Ok(false));
+        }
+    }
 }

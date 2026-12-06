@@ -16,11 +16,12 @@
 //!   file_count: u16
 //!   repeat file_count:
 //!     name_len: u16, name: [u8; name_len], data_len: u32, data: [u8; data_len]
+use cap_std::fs::{Dir, OpenOptions};
 use crossbeam_channel::bounded;
 use engine_core::R;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ use std::thread;
 pub const GKC_MAGIC: &[u8; 4] = b"GKC1";
 pub const GKC_HEADER_LEN: usize = 32;
 pub const FLAG_COMPACT: u32 = 1;
+// Bound both the compressed index and its decoded JSON independently of file size.
+const MAX_INDEX_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EntryMeta {
@@ -495,6 +498,60 @@ pub fn pack_directory(
     })
 }
 
+fn decode_index(compressed: impl Read, limit: usize) -> R<Vec<ArchiveEntry>> {
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| format!("decompress index: {e}"))?;
+    let mut json = Vec::new();
+    decoder.take(limit as u64 + 1).read_to_end(&mut json)
+        .map_err(|e| format!("decompress index: {e}"))?;
+    if json.len() > limit {
+        return Err(format!("archive index exceeds {limit} decoded bytes"));
+    }
+    serde_json::from_slice(&json).map_err(|e| format!("parse index: {e}"))
+}
+
+fn unpack_name(name: &str) -> R<()> {
+    // Archives are portable: reject Windows separators, ADS and device names on Unix too.
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|&prefix| stem.strip_prefix(prefix)
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")));
+    if name.is_empty() || name == "." || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.ends_with(['.', ' ']) || device
+    {
+        return Err(format!("unsafe archive path component {name:?}"));
+    }
+    Ok(())
+}
+
+fn unpack_file(dir: &Dir, name: &str, data: &[u8]) -> R<()> {
+    match dir.symlink_metadata(name) {
+        Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() =>
+            return Err(format!("refusing non-regular unpack target {name:?}")),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect unpack target {name:?}: {e}")),
+    }
+    // Replace the directory entry rather than truncating an existing hard link.
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = format!(".gkc-unpack-{}-{}.tmp", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed));
+        match dir.open_with(&tmp, OpenOptions::new().write(true).create_new(true)) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create unpack file {name:?}: {e}")),
+        }
+    };
+    let written = file.write_all(data);
+    drop(file);
+    let result = written.and_then(|_| dir.rename(&tmp, dir, name));
+    if result.is_err() {
+        let _ = dir.remove_file(&tmp);
+    }
+    result.map_err(|e| format!("write unpack file {name:?}: {e}"))
+}
+
 /// Reader handle for a `.gkc` archive. Index is loaded once into RAM.
 pub struct GkcArchive {
     path: PathBuf,
@@ -513,31 +570,40 @@ impl GkcArchive {
             return Err(format!("{} is not a GKC1 archive", path.display()));
         }
         let flags = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        let entry_count = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+        let entry_count = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
         let index_offset = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-        let index_len = u64::from_le_bytes(hdr[24..32].try_into().unwrap()) as usize;
+        let index_len = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let file_len = file.metadata().map_err(|e| format!("archive metadata: {e}"))?.len();
+        let index_end = index_offset.checked_add(index_len).ok_or("archive index range overflow")?;
+        if index_offset < GKC_HEADER_LEN as u64 || index_len == 0
+            || index_len > MAX_INDEX_BYTES as u64 || index_end > file_len
+        {
+            return Err("archive index is outside file bounds or exceeds the size limit".into());
+        }
 
         file.seek(SeekFrom::Start(index_offset))
             .map_err(|e| format!("seek index: {e}"))?;
-        let mut index_zst = vec![0u8; index_len];
-        file.read_exact(&mut index_zst)
-            .map_err(|e| format!("read index: {e}"))?;
-        let index_json = zstd::stream::decode_all(index_zst.as_slice())
-            .map_err(|e| format!("decompress index: {e}"))?;
-        let entries: Vec<ArchiveEntry> =
-            serde_json::from_slice(&index_json).map_err(|e| format!("parse index: {e}"))?;
-        if entries.len() != entry_count {
+        let entries = decode_index(file.take(index_len), MAX_INDEX_BYTES)?;
+        if entries.len() as u64 != entry_count {
             return Err(format!(
                 "index count mismatch: header={}, index={}",
                 entry_count,
                 entries.len()
             ));
         }
-        let by_id = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.id.clone(), i))
-            .collect();
+        let mut by_id = HashMap::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            let end = entry.offset.checked_add(u64::from(entry.compressed_len))
+                .ok_or_else(|| format!("frame range overflow for {}", entry.id))?;
+            if entry.offset < GKC_HEADER_LEN as u64 || entry.compressed_len == 0
+                || end > index_offset || entry.raw_len < 2
+            {
+                return Err(format!("frame {} is outside archive data bounds", entry.id));
+            }
+            if by_id.insert(entry.id.clone(), i).is_some() {
+                return Err(format!("duplicate capture id {:?}", entry.id));
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
             flags,
@@ -683,8 +749,6 @@ impl GkcArchive {
     }
 
     pub fn unpack(&self, dst_root: &Path, filter_id: Option<&str>, workers: usize) -> R<usize> {
-        fs::create_dir_all(dst_root)
-            .map_err(|e| format!("mkdir {}: {e}", dst_root.display()))?;
         let indices: Option<Vec<usize>> = if let Some(id) = filter_id {
             let idx = *self
                 .by_id
@@ -694,14 +758,37 @@ impl GkcArchive {
         } else {
             None
         };
+        for &i in indices.as_deref().unwrap_or(&[]) {
+            unpack_name(&self.entries[i].id)?;
+        }
+        if indices.is_none() {
+            for entry in &self.entries {
+                unpack_name(&entry.id)?;
+            }
+        }
+        fs::create_dir_all(dst_root)
+            .map_err(|e| format!("mkdir {}: {e}", dst_root.display()))?;
+        // Every subsequent lookup is relative to this directory capability, including
+        // through pre-existing symlinks/junctions or paths changed during extraction.
+        let root = Dir::open_ambient_dir(dst_root, cap_std::ambient_authority())
+            .map_err(|e| format!("open unpack directory {}: {e}", dst_root.display()))?;
         let done = AtomicUsize::new(0);
         let bytes = AtomicU64::new(0);
         let errs = self.par_for_each(workers, indices.as_deref(), |entry, bundle| -> R<()> {
-            let dir = dst_root.join(&entry.id);
-            fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            let mut names = HashSet::with_capacity(bundle.files.len());
+            for (name, _) in &bundle.files {
+                unpack_name(name)?;
+                if !names.insert(name.as_str()) {
+                    return Err(format!("duplicate filename {name:?} in {}", entry.id));
+                }
+            }
+            if root.symlink_metadata(&entry.id).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("refusing linked capture directory {:?}", entry.id));
+            }
+            root.create_dir_all(&entry.id).map_err(|e| format!("mkdir {}: {e}", entry.id))?;
+            let dir = root.open_dir(&entry.id).map_err(|e| format!("open capture {}: {e}", entry.id))?;
             for (name, data) in bundle.files {
-                let p = dir.join(&name);
-                fs::write(&p, &data).map_err(|e| format!("write {}: {e}", p.display()))?;
+                unpack_file(&dir, &name, &data)?;
                 bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
             }
             done.fetch_add(1, Ordering::Relaxed);
@@ -735,6 +822,142 @@ pub fn decompress_and_verify(entry: &ArchiveEntry, compressed: &[u8]) -> R<Captu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!("gkc_edges_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+    fn archive_fixture(path: &Path, bundle: &CaptureBundle, alter: impl FnOnce(&mut Vec<ArchiveEntry>)) {
+        let raw = bundle.encode().unwrap();
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        let mut entries = vec![ArchiveEntry {
+            id: bundle.id.clone(), offset: GKC_HEADER_LEN as u64,
+            compressed_len: compressed.len() as u32, raw_len: raw.len() as u32,
+            sha256: Sha256::digest(&raw).into(), meta: EntryMeta::default(),
+        }];
+        alter(&mut entries);
+        let index = zstd::bulk::compress(&serde_json::to_vec(&entries).unwrap(), 1).unwrap();
+        let mut bytes = Vec::from(*GKC_MAGIC);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(GKC_HEADER_LEN as u64 + compressed.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+        bytes.extend_from_slice(&index);
+        fs::write(path, bytes).unwrap();
+    }
+    fn bundle(id: &str, name: &str) -> CaptureBundle {
+        CaptureBundle { id: id.into(), files: vec![(name.into(), b"new".to_vec())] }
+    }
+
+    #[test]
+    fn unpack_rejects_path_escape_and_windows_aliases() {
+        let temp = Scratch::new();
+        let archive = temp.0.join("input.gkc");
+        let out = temp.0.join("out");
+        let sentinel = temp.0.join("sentinel");
+        fs::write(&sentinel, b"original").unwrap();
+        let absolute = sentinel.to_str().unwrap();
+        for bad in ["..", "../sentinel", "..\\sentinel", "/sentinel", "C:\\sentinel",
+            "C:sentinel", "\\\\host\\share", "file:stream", "NUL", "COM1.txt", "name.", absolute]
+        {
+            archive_fixture(&archive, &bundle(bad, "file"), |_| {});
+            assert!(GkcArchive::open(&archive).unwrap().unpack(&out, None, 1).is_err(), "id={bad}");
+            archive_fixture(&archive, &bundle("capture", bad), |_| {});
+            assert!(GkcArchive::open(&archive).unwrap().unpack(&out, None, 1).is_err(), "file={bad}");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn unpack_replaces_regular_files_without_writing_through_hard_links() {
+        let temp = Scratch::new();
+        let archive = temp.0.join("input.gkc");
+        let out = temp.0.join("out");
+        fs::create_dir_all(out.join("capture")).unwrap();
+        let external = temp.0.join("external");
+        fs::write(&external, b"original").unwrap();
+        fs::hard_link(&external, out.join("capture/file")).unwrap();
+        archive_fixture(&archive, &bundle("capture", "file"), |_| {});
+        let arc = GkcArchive::open(&archive).unwrap();
+        assert_eq!(arc.unpack(&out, None, 1).unwrap(), 1);
+        assert_eq!(fs::read(&external).unwrap(), b"original");
+        assert_eq!(fs::read(out.join("capture/file")).unwrap(), b"new");
+        assert_eq!(arc.unpack(&out, None, 1).unwrap(), 1);
+        assert_eq!(fs::read_dir(out.join("capture")).unwrap().count(), 1);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn unpack_refuses_existing_linked_directories() {
+        let temp = Scratch::new();
+        let out = temp.0.join("out");
+        let external = temp.0.join("external");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("file"), b"original").unwrap();
+        let link = out.join("capture");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+                .arg(&link).arg(&external).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        let archive = temp.0.join("input.gkc");
+        archive_fixture(&archive, &bundle("capture", "file"), |_| {});
+        assert!(GkcArchive::open(&archive).unwrap().unpack(&out, None, 1).is_err());
+        assert_eq!(fs::read(external.join("file")).unwrap(), b"original");
+        #[cfg(windows)]
+        fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&link).unwrap();
+    }
+
+    #[test]
+    fn archive_rejects_invalid_index_and_frame_ranges() {
+        let temp = Scratch::new();
+        let path = temp.0.join("input.gkc");
+        archive_fixture(&path, &bundle("capture", "file"), |_| {});
+        let valid = fs::read(&path).unwrap();
+        for (offset, len) in [(u64::MAX, 1), (32, u64::MAX), (0, 1),
+            (valid.len() as u64, 1), (32, MAX_INDEX_BYTES as u64 + 1), (32, 0)]
+        {
+            let mut bad = valid.clone();
+            bad[16..24].copy_from_slice(&offset.to_le_bytes());
+            bad[24..32].copy_from_slice(&len.to_le_bytes());
+            fs::write(&path, bad).unwrap();
+            assert!(GkcArchive::open(&path).is_err(), "offset={offset}, len={len}");
+        }
+        for (offset, len) in [(0, 1), (u64::MAX, 1), (32, u32::MAX), (32, 0)] {
+            archive_fixture(&path, &bundle("capture", "file"), |entries| {
+                entries[0].offset = offset;
+                entries[0].compressed_len = len;
+            });
+            assert!(GkcArchive::open(&path).is_err(), "frame {offset}+{len}");
+        }
+        archive_fixture(&path, &bundle("capture", "file"), |entries| entries.push(entries[0].clone()));
+        assert!(GkcArchive::open(&path).is_err());
+    }
+
+    #[test]
+    fn decoded_index_limit_is_enforced_at_the_boundary() {
+        let entries = vec![ArchiveEntry { id: "capture".into(), offset: 32, compressed_len: 10,
+            raw_len: 20, sha256: [0; 32], meta: EntryMeta::default() }];
+        let raw = serde_json::to_vec(&entries).unwrap();
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        assert_eq!(decode_index(compressed.as_slice(), raw.len()).unwrap()[0].id, "capture");
+        assert!(decode_index(compressed.as_slice(), raw.len() - 1).unwrap_err().contains("exceeds"));
+    }
 
     #[test]
     fn pack_open_and_unpack_roundtrip_is_byte_exact() {

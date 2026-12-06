@@ -219,7 +219,12 @@ fn matches_form(
     let cache_key = if let Some(sidx) = master.search_row_index(row) {
         let dyn_empty = physical.is_none_or(|c| c.dynamic_ids().is_empty());
         let status_safe = !filter.has(CardFilter::STATUS)
-            || physical.is_none_or(|c| c.customize_count() == 0 && c.captured_ids().is_none_or(|a| a.is_empty()));
+            || physical.is_none_or(|c| {
+                c.customize_count() == 0
+                    && c.captured_ids().is_none_or(|a| a.is_empty())
+                    && (!norm_ends(&scalar(&row["cardStatusType"]), b"INITIAL")
+                        || c.added_grows().is_empty())
+            });
         if dyn_empty && status_safe {
             let cust_gt0 = filter.has(CardFilter::CUSTOMIZED)
                 && physical.is_some_and(|c| c.customize_count() > 0);
@@ -807,8 +812,8 @@ impl Engine {
             let pool: Vec<_> = hits.iter().map(|&h| h.materialize(self)).collect();
             let mut min = n(&effect["pickCountMin"]).max(0);
             let mut max = n(&effect["pickCountMax"]).max(min);
-            // Recorded history supplies indexes directly. The solver's external selector,
-            // by contrast, runs choiceBounds at Select time (after search ordering).
+            // Native history carries authoritative indexes, not interactive count
+            // bounds. Only the external selector runs choiceBounds at Select time.
             if self.x.history_actions.is_null() && s(&effect["pickCountType"]).ends_with("Shortage")
             {
                 let reference =
@@ -816,17 +821,16 @@ impl Engine {
                 min = (min - reference).max(0);
                 max = (max - reference).max(0);
             }
-            if let Some(indexes) = self.select_indexes(
+            if let Some(mut indexes) = self.select_indexes(
                 &pool,
                 min.min(pool.len() as i32),
                 max.min(pool.len() as i32),
                 effect,
             )? {
-                return Ok(pool
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| indexes.contains(&i).then_some(c))
-                    .collect());
+                // Validation has rejected duplicate/out-of-range indexes. Preserve
+                // native candidate order without silently discarding bad indexes.
+                indexes.sort_unstable();
+                return Ok(indexes.into_iter().map(|i| pool[i]).collect());
             }
         }
         if hits.is_empty() {
@@ -1830,5 +1834,137 @@ mod filter_tests {
         let unresolved = Card::from_cell(data!({"id":"x","customizeCount":1}));
         assert!(m.search_view("initial").matches(&m, &unresolved).unwrap_err().contains("ambiguous"));
         assert_eq!(m.search_view("excluded").matches(&m, &unresolved), Ok(false));
+    }
+
+    #[test]
+    fn added_initial_growth_does_not_poison_form_cache_or_tickets() {
+        for grown_first in [false, true] {
+            // A dedicated thread owns and drops the cache, including on assertion
+            // failure; this regression cannot seed another test's TLS cache.
+            std::thread::spawn(move || {
+                let m = master(data!([
+                    {"id":"initial","cardStatusType":"Initial"},
+                    {"id":"ordinary","produceCardIds":["x"]}
+                ]));
+                let plain = Card::fresh("x".into(), 0);
+                let grown = Card::from_cell(data!({"id":"x","addedGrows":[{"growType":"InitialAdd"}]}));
+                let copies = if grown_first { [(&grown, true), (&plain, false)] }
+                    else { [(&plain, false), (&grown, true)] };
+                for _ in 0..2 {
+                    for (card, expected) in copies {
+                        assert_eq!(m.search_view("initial").matches(&m, card), Ok(expected));
+                        assert_eq!(matches_form(&m, m.search_view("initial"), "x", 0, None), Ok(false));
+                        assert_eq!(m.search_view("ordinary").matches(&m, card), Ok(true));
+                        assert_eq!(matches_form(&m, m.search_view("ordinary"), "x", 0, None), Ok(true));
+                    }
+                }
+            }).join().unwrap();
+        }
+    }
+
+    fn selection_board() -> Engine {
+        let mut board = Engine::empty(Arc::new(master(data!([
+            {"id":"deck","cardPositionType":"Deck"},
+            {"id":"hand","cardPositionType":"Hand"}
+        ]))), &mut data!({}));
+        for _ in 0..3 {
+            let card = board.add_physical_card(Card::fresh("x".into(), 0));
+            board.pools.deck.push(card);
+        }
+        for _ in 0..2 {
+            let card = board.add_physical_card(Card::fresh("x".into(), 0));
+            board.pools.hand.push(card);
+        }
+        board
+    }
+
+    fn install_selection(board: &mut Engine, recorded: bool, indexes: Vec<usize>) {
+        if recorded {
+            board.x.history_actions = crate::replay::History::capture(&data!([{"type":4,"indexes":indexes}]));
+        } else {
+            board.set_choices(vec![indexes]);
+        }
+    }
+
+    #[test]
+    fn recorded_select_preserves_native_counts_and_candidate_order() {
+        let effect = data!({"pickRangeType":"Select","pickCountMin":2,"pickCountMax":2});
+        // Replay payloads are authoritative, including explicit empty and short
+        // selections; the native simulator does not re-run interactive bounds.
+        for indexes in [vec![], vec![2], vec![2, 0], vec![2, 0, 1]] {
+            let mut board = selection_board();
+            let mut expected = indexes.iter().map(|&i| board.pools.deck[i]).collect::<Vec<_>>();
+            expected.sort_unstable();
+            install_selection(&mut board, true, indexes);
+            assert_eq!(board.pick_cards("deck", 2, &effect).unwrap(), expected);
+            assert_eq!(board.x.native_history_cursor, 1);
+        }
+    }
+
+    #[test]
+    fn recorded_and_explicit_select_reject_duplicate_and_out_of_range_indexes() {
+        let effect = data!({"pickRangeType":"Select","pickCountMin":0,"pickCountMax":3});
+        for recorded in [false, true] {
+            for indexes in [vec![0, 0], vec![3], vec![0, usize::MAX]] {
+                let mut board = selection_board();
+                install_selection(&mut board, recorded, indexes);
+                assert!(board.pick_cards("deck", 3, &effect).unwrap_err().contains("invalid Select"));
+            }
+        }
+        for indexes in [data!([-1, 0]), data!([0.5]), data!(["0"])] {
+            let mut board = selection_board();
+            board.x.history_actions = crate::replay::History::capture(&data!([{"type":4,"indexes":indexes}]));
+            assert!(board.pick_cards("deck", 3, &effect).unwrap_err().contains("invalid Select"));
+        }
+    }
+
+    #[test]
+    fn explicit_select_enforces_minimum_and_maximum() {
+        let effect = data!({"pickRangeType":"Select","pickCountMin":2,"pickCountMax":2});
+        for indexes in [vec![], vec![1], vec![2, 0, 1]] {
+            let mut board = selection_board();
+            install_selection(&mut board, false, indexes);
+            assert!(board.pick_cards("deck", 2, &effect).unwrap_err().contains("invalid Select"));
+        }
+        let mut board = selection_board();
+        let expected = vec![board.pools.deck[0], board.pools.deck[2]];
+        install_selection(&mut board, false, vec![2, 0]);
+        assert_eq!(board.pick_cards("deck", 2, &effect).unwrap(), expected);
+    }
+
+    #[test]
+    fn shortage_select_distinguishes_recorded_indexes_from_interactive_bounds() {
+        for wanted in [2, 3, 4] {
+            let effect = data!({"pickRangeType":"Select","pickCountType":"Shortage",
+                "pickCountMin":wanted,"pickCountMax":wanted,"pickCountReferenceProduceCardSearchId":"hand"});
+            let needed = (wanted - 2) as usize;
+            for recorded in [false, true] {
+                let mut board = selection_board();
+                let expected = board.pools.deck[..needed].to_vec();
+                install_selection(&mut board, recorded, (0..needed).collect());
+                assert_eq!(board.pick_cards("deck", wanted, &effect).unwrap(), expected);
+            }
+            let mut board = selection_board();
+            let expected = board.pools.deck.clone();
+            install_selection(&mut board, true, vec![2, 0, 1]);
+            assert_eq!(board.pick_cards("deck", wanted, &effect).unwrap(), expected);
+            let mut board = selection_board();
+            install_selection(&mut board, false, vec![2, 0, 1]);
+            assert!(board.pick_cards("deck", wanted, &effect).unwrap_err().contains("invalid Select"));
+        }
+    }
+
+    #[test]
+    fn ended_recorded_history_keeps_empty_select_without_consuming_next_action() {
+        let effect = data!({"pickRangeType":"Select","pickCountMin":2,"pickCountMax":2});
+        for actions in [data!([]), data!([{"type":1},{"type":4,"indexes":[0,1]}])] {
+            let mut board = selection_board();
+            board.x.history_actions = crate::replay::History::capture(&actions);
+            assert_eq!(board.pick_cards("deck", 2, &effect).unwrap(), Vec::<C>::new());
+            assert!(board.x.native_history_ended);
+            assert_eq!(board.x.native_history_cursor, 0);
+            assert_eq!(board.pick_cards("deck", 2, &effect).unwrap(), Vec::<C>::new());
+            assert_eq!(board.x.native_history_cursor, 0);
+        }
     }
 }

@@ -230,6 +230,7 @@ pub fn run_offline_eval(
     trace_path: Option<&Path>,
     resume: bool,
 ) -> R<Vec<EpisodeRow>> {
+    cfg.validate()?;
     if trace_path.is_some() && resume {
         return Err("--trace cannot be combined with --resume; trace a fresh run".into());
     }
@@ -644,6 +645,36 @@ pub fn print_comparison_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_policy_preserves_output_and_does_not_create_trace() {
+        use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES { tables[name] = data!([]); }
+        let idx = BenchMasterIndex::build(std::sync::Arc::new(
+            Master::from_pack(data!({"version":2,"tables":tables,"rules":{}})).unwrap()));
+        let dir = std::env::temp_dir().join(format!("bench-preflight-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let out = dir.join("out.jsonl");
+        let trace = dir.join("trace.jsonl");
+        fs::write(&out, b"existing evaluation\n").unwrap();
+        for (mode, message) in [("hybrid", "unsupported mode"), ("ismct", "unsupported mode"),
+            ("nn", "requires --nn-model")] {
+            let cfg = PimcConfig { mode: mode.into(), ..Default::default() };
+            // Empty case sets must still reject configuration before clearing old output.
+            let err = run_offline_eval(&idx, &HashMap::new(), &[], &cfg, 0, None,
+                Some(&out), Some(&trace), false).unwrap_err();
+            assert!(err.contains(message), "{err}");
+            assert_eq!(fs::read(&out).unwrap(), b"existing evaluation\n");
+            assert!(!trace.exists());
+            let err = decide_action(&idx, &serde_json::json!({"legal":[["end"]]}),
+                &Value::Null, &mut ObsTracker::default(), &mut 77, &cfg).unwrap_err();
+            assert!(err.contains(message), "{err}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn trace_identifies_public_choices_without_episode_secrets() {
         use serde_json::json;

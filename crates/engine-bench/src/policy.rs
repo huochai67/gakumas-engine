@@ -92,6 +92,20 @@ impl Default for PimcConfig {
 }
 
 impl PimcConfig {
+    /// Check policy prerequisites before starting an evaluation or touching its output.
+    pub fn validate(&self) -> R<()> {
+        if !matches!(self.mode.as_str(), "seedlock-fast" | "ismcts" | "nn") {
+            return Err(format!(
+                "unsupported mode `{}`; expected `seedlock-fast`, `ismcts`, or `nn`",
+                self.mode
+            ));
+        }
+        if self.mode == "nn" && self.nn.is_none() {
+            return Err("mode `nn` requires --nn-model".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn uses_seed(&self) -> bool {
         self.mode == "seedlock-fast"
     }
@@ -1240,6 +1254,7 @@ pub fn decide_action(
     world_rng: &mut u32,
     cfg: &PimcConfig,
 ) -> R<Decision> {
+    cfg.validate()?;
     let t0 = Instant::now();
     let res = decide_action_inner(idx, obs, loadout, tracked, world_rng, cfg, t0);
     tracked.compute_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -1255,12 +1270,6 @@ fn decide_action_inner(
     cfg: &PimcConfig,
     t0: Instant,
 ) -> R<Decision> {
-    if !matches!(cfg.mode.as_str(), "seedlock-fast" | "ismcts" | "nn") {
-        return Err(format!(
-            "unsupported mode `{}`; expected `seedlock-fast`, `ismcts`, or `nn`",
-            cfg.mode
-        ));
-    }
     let Some(legal) = obs.get("legal").and_then(Value::as_array) else {
         return Err("obs missing legal actions".into());
     };
@@ -1334,15 +1343,17 @@ fn decide_action_inner(
         if tracked.public_guard.retired() && tracked.seed_tracker.initialized { tracked.seed_tracker = Default::default(); }
         tracked.public_guard.public_parent = true;
         tracked.sync_shadow(&base);
-        let (action, rollouts) = if legal.len() == 1 || legal_int.is_empty() { (legal[0].clone(), 0) } else {
-            let res = if let Some(g) = nn.as_ref() {
-                engine_core::search::nn_choose_action(&base, &legal_int, g, t0)?
-            } else {
-                engine_core::search::ismcts::choose(&base, &legal_int, next_world_seed(world_rng),
-                    10, 1, 2, None)?
-            };
+        let (action, rollouts) = if legal.len() == 1 || legal_int.is_empty() {
+            (legal[0].clone(), 0)
+        } else if let Some(g) = nn.as_ref() {
+            let res = engine_core::search::nn_choose_action(&base, &legal_int, g, t0)?;
             (int_to_obs.get(&n(&res["action"])).ok_or("budget policy returned unavailable action")?.clone(),
                 res["rollouts"].as_u64().unwrap_or(0))
+        } else {
+            // Rank the public menu once. No sampled world, rollout, or minimum search budget.
+            let code = engine_core::search::heuristic_choose_action(&base, &legal_int)
+                .ok_or("budget policy has no available action")?;
+            (int_to_obs.get(&code).ok_or("budget policy returned unavailable action")?.clone(), 0)
         };
         return Ok(Decision { action, meta: serde_json::json!({"mode":"budget-screen","publicCause":tracked.public_guard.reason().unwrap_or("episode-budget")}),
             elapsed_ms: t0.elapsed().as_secs_f64()*1000.0, rollouts, early_stop: true });

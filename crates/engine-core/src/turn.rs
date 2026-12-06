@@ -401,7 +401,6 @@ impl Engine {
         let saved_limit = self.x.defer_score_limit;
         self.x.defer_score_limit = true;
         let command = self.play_command(
-            index,
             card,
             search_card,
             &stats,
@@ -479,7 +478,6 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn play_command(
         &mut self,
-        index: usize,
         card: C,
         search_card: C,
         stats: &CardCosts,
@@ -549,7 +547,12 @@ impl Engine {
                 self.reduce_status_turns(kind, cost);
             }
         }
-        self.pools.hand.remove(index);
+        // Payment callbacks may move any hand card, including this one. The paid
+        // play still resolves; a callback-selected destination is kept by the
+        // post-play placement below rather than removing or placing it twice.
+        if let Some(index) = self.pools.hand.iter().position(|&c| c == card) {
+            self.pools.hand.remove(index);
+        }
         self.play_count += 1;
         let played_at = self.played.len();
         self.played.push(Played {
@@ -1178,4 +1181,72 @@ fn unresolved_middle_effect_preserves_neighbor_trigger_and_strict_error() {
     assert_eq!(run("combo", 5, false), Ok(3));
     assert!(run("combo", 0, true).unwrap_err().contains("missing"));
     assert_eq!(run("plain", 5, true), Ok(6));
+}
+
+#[cfg(test)]
+fn payment_move_case(target: Option<&str>, last: bool) {
+    use crate::enchant_state::{EffectBinding, Enchant, EnchantEffect, EnchantRule};
+
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+    tables["ProduceCard"] = data!([
+        {"id":"prior"}, {"id":"after"},
+        {"id":"paid","stamina":2,"playEffects":[{"produceExamEffectId":"score"}]}
+    ]);
+    tables["ProduceExamEffect"] = data!([{"id":"score","effectType":"ExamAggressive","effectValue1":3,"effectCount":1}]);
+    tables["ProduceCardSearch"] = data!([{"id":"move","cardPositionType":"Hand","produceCardIds":[target.unwrap_or("prior")]}]);
+    let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+    let hand = if last { data!([{"id":"prior"},{"id":"paid"}]) }
+        else { data!([{"id":"prior"},{"id":"paid"},{"id":"after"}]) };
+    let mut board = Engine::new(master, data!({"startTurn":1,"limitTurn":3,"skipInitialTurnStart":true,
+        "stamina":20,"maxStamina":20,"initialHand":hand})).unwrap();
+    board.auto_end_turn = false;
+    let before = board.pools.hand.clone();
+    let played = before[1];
+    if target.is_some() {
+        board.enchantments.push(Enchant::new(EnchantRule {
+            phase: "ProduceExamPhaseType_ExamStaminaReduceCard".into(),
+            effects: vec![EnchantEffect::Bound(EffectBinding::inline(data!({
+                "effectType":"ExamCardMove","produceCardSearchId":"move",
+                "pickRangeType":"All","movePositionType":"ProduceCardMovePositionType_Lost"
+            })))].into_boxed_slice(),
+            ..EnchantRule::default()
+        }, 1, Some(1)));
+    }
+    board.play_card(1, &Cell::Null).unwrap();
+    assert_eq!((board.stamina, board.total_consume_stamina), (18, 2));
+    assert_eq!((board.play_count, board.played.len(), board.score_of()), (1, 1, 3));
+    assert_eq!(board.played[0].card, played);
+    let moved = target.map(|id| *before.iter().find(|&&c| board.card(c).id() == id).unwrap());
+    let remaining: Vec<_> = before.iter().copied().filter(|&c| c != played && Some(c) != moved).collect();
+    assert_eq!(board.pools.hand, remaining);
+    assert_eq!(board.pools.lost, moved.into_iter().collect::<Vec<_>>());
+    assert_eq!(board.pools.grave, if moved == Some(played) { vec![] } else { vec![played] });
+    for c in before {
+        assert_eq!(POOLS.iter().flat_map(|p| board.pools.get(p)).filter(|&&entry| entry == c).count(), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn payment_callback_moving_preceding_card_keeps_played_identity() {
+    payment_move_case(Some("prior"), false);
+}
+
+#[cfg(test)]
+#[test]
+fn payment_callback_moving_preceding_card_allows_original_last_card() {
+    payment_move_case(Some("prior"), true);
+}
+
+#[cfg(test)]
+#[test]
+fn payment_callback_moving_played_card_preserves_destination() {
+    payment_move_case(Some("paid"), false);
+}
+
+#[cfg(test)]
+#[test]
+fn paid_play_without_movement_keeps_normal_placement() {
+    payment_move_case(None, false);
 }

@@ -48,7 +48,9 @@ impl History {
                 indexes.extend(
                     arr(&action["indexes"])
                         .iter()
-                        .filter_map(|v| v.as_u64().map(|n| n as usize)),
+                        // Preserve malformed indexes as out-of-range entries so
+                        // Select validation rejects them instead of dropping them.
+                        .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX)),
                 );
                 (tag, indexes.len())
             })

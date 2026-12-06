@@ -124,6 +124,7 @@ pub fn run_hosted_eval(
     cfg: &HostedConfig,
     out_path: Option<&Path>,
 ) -> R<Vec<EpisodeRow>> {
+    cfg.pimc.validate()?;
     let token = read_token()?;
     let is_dev = cfg.mode == "dev";
     if !is_dev && !cfg.confirm_formal {
@@ -475,4 +476,49 @@ pub fn run_hosted_eval(
     }
 
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_hosted_policy_precedes_token_network_and_output() {
+        const CHILD: &str = "GAKUMAS_PREFLIGHT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hosted::tests::invalid_hosted_policy_precedes_token_network_and_output",
+                    "--nocapture"])
+                .env(CHILD, "1").env_remove("GKBENCH_TOKEN").output().unwrap();
+            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        assert!(std::env::var_os("GKBENCH_TOKEN").is_none());
+        use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES { tables[name] = data!([]); }
+        let idx = BenchMasterIndex::build(std::sync::Arc::new(
+            Master::from_pack(data!({"version":2,"tables":tables,"rules":{}})).unwrap()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dir = std::env::temp_dir().join(format!("hosted-preflight-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let out = dir.join("out.jsonl");
+        fs::write(&out, b"existing evaluation\n").unwrap();
+        for (mode, message) in [("hybrid", "unsupported mode"), ("nn", "requires --nn-model")] {
+            let cfg = HostedConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                mode: "dev".into(), confirm_formal: false, set: "test".into(),
+                label: String::new(), family: String::new(), seeds: 1, step_seconds: 5.0,
+                max_episodes: 1, only: Vec::new(), resume_eval_id: None,
+                pimc: PimcConfig { mode: mode.into(), ..Default::default() },
+            };
+            let err = run_hosted_eval(&idx, &cfg, Some(&out)).unwrap_err();
+            assert!(err.contains(message), "{err}");
+            assert_eq!(fs::read(&out).unwrap(), b"existing evaluation\n");
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

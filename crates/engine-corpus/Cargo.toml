@@ -13,3 +13,4 @@ zstd.workspace = true
 sha2.workspace = true
 rayon.workspace = true
 crossbeam-channel.workspace = true
+cap-std.workspace = true

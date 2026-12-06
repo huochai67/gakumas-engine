@@ -160,6 +160,7 @@ struct Walk {
     cap: u64,
     steps: u64,
     complete: bool,
+    public: bool,
     stopped: bool,
     path: Vec<RecordedCommand>,
     best: BestLine,
@@ -221,6 +222,12 @@ impl Walk {
         );
         child.select_live = false;
         let result = child.step_with_selects(action, picks.clone());
+        if self.public && !random_free(&child, parent.rng) {
+            self.complete = false;
+            self.stopped = true;
+            self.boards.push(child);
+            return;
+        }
         match (result, REQUEST.replace(Prompt::Armed)) {
             (Ok(()), Prompt::Armed) => {
                 if child.unsupported.len() != parent.unsupported.len() {
@@ -299,7 +306,14 @@ impl Walk {
         let depth = self.path.len() - 1;
         if self.menus.len() <= depth { self.menus.resize_with(depth + 1, Vec::new); }
         let mut actions = std::mem::take(&mut self.menus[depth]);
+        let rng = b.rng;
         self.complete &= legal_menu(b, &mut actions).1;
+        if self.public && !random_free(b, rng) {
+            self.complete = false;
+            self.stopped = true;
+            self.menus[depth] = actions;
+            return;
+        }
         dedup_equivalent_actions(b, &mut actions);
         let mut picks = Vec::new();
         for &a in &actions {
@@ -311,18 +325,39 @@ impl Walk {
 }
 
 pub(super) fn solve(base: &Engine, deadline: Instant, root_filter: Option<&[i32]>, threads: usize) -> (BestLine, u64, bool) {
-    forest(base, Some(deadline), 8_000_000, root_filter, threads)
+    forest(base, Some(deadline), 8_000_000, root_filter, threads, false)
+}
+
+// Audit the transitions actually explored, including legal-menu probes. This catches
+// later recycling, random searches/creation and support upgrades without scanning
+// every master effect. The RNG comparison also covers support rolls, which are
+// deliberately excluded from DECK_AUDIT_RNG.
+fn random_free(b: &Engine, rng: u32) -> bool {
+    b.deck_audit_flags() & crate::DECK_AUDIT_RNG == 0 && b.rng == rng
+}
+
+/// Prove a public endgame only when the entire forest is independent of randomness.
+/// At most one initial deck card is known; future deck layers and the RNG are hidden.
+pub(super) fn solve_public(base: &Engine, deadline: Instant, root_filter: Option<&[i32]>, threads: usize) -> (BestLine, u64, bool) {
+    if base.pools.deck.len() > 1 {
+        return (BestLine::empty(-1), 0, false);
+    }
+    let mut public = base.clone();
+    public.future_deck.clear();
+    public.rng = 1;
+    public.clear_deck_audit();
+    forest(&public, Some(deadline), 8_000_000, root_filter, threads, true)
 }
 
 /// Deterministic single-worker DFS. An incomplete forest supplies only a feasible lower bound.
 #[cfg(test)]
 pub(super) fn fixed(base: &Engine, cap: u64, root_filter: Option<&[i32]>) -> (BestLine, u64, bool) {
-    forest(base, None, cap, root_filter, 1)
+    forest(base, None, cap, root_filter, 1, false)
 }
 
 /// Bounded single-worker DFS honoring both a step cap and a wall-clock deadline.
 pub(super) fn fixed_before(base: &Engine, cap: u64, deadline: Instant, root_filter: Option<&[i32]>) -> (BestLine, u64, bool) {
-    forest(base, Some(deadline), cap, root_filter, 1)
+    forest(base, Some(deadline), cap, root_filter, 1, false)
 }
 
 struct Task {
@@ -332,7 +367,7 @@ struct Task {
 
 fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &mut Vec<Vec<usize>>,
               deadline: Option<Instant>, steps: &mut u64, cap: u64, complete: &mut bool,
-              tasks: &mut Vec<Task>, best: &mut BestLine) {
+              tasks: &mut Vec<Task>, best: &mut BestLine, public: bool) {
     if *steps >= cap || deadline.is_some_and(|d| Instant::now() >= d) {
         *complete = false;
         return;
@@ -345,6 +380,10 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
     let mut child = parent.clone();
     child.select_live = false;
     let result = child.step_with_selects(action, picks.clone());
+    if public && !random_free(&child, parent.rng) {
+        *complete = false;
+        return;
+    }
     match (result, REQUEST.replace(Prompt::Armed)) {
         (Ok(()), Prompt::Armed) => {
             if child.unsupported.len() != parent.unsupported.len() {
@@ -369,7 +408,7 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
         }
         (Err(_), Prompt::Fixed(pick)) => {
             picks.push(pick);
-            expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best);
+            expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best, public);
             picks.pop();
         }
         (Err(_), Prompt::Menu(n, lo, hi)) => {
@@ -387,7 +426,7 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
                     }
                     tried += 1;
                     picks.push(pick);
-                    expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best);
+                    expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best, public);
                     pick = picks.pop().unwrap();
                     let Some(i) = (0..k).rfind(|&i| pick[i] < n - k + i) else { break; };
                     pick[i] += 1;
@@ -399,10 +438,15 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
     }
 }
 
-fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Option<&[i32]>, threads: usize)
+fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Option<&[i32]>, threads: usize, public: bool)
     -> (BestLine, u64, bool) {
     let mut roots = Vec::new();
-    let mut checked = legal_menu(&mut base.clone(), &mut roots).1 && base.unsupported.is_empty();
+    let mut probe = base.clone();
+    let mut checked = legal_menu(&mut probe, &mut roots).1 && base.unsupported.is_empty();
+    if public && !random_free(&probe, base.rng) {
+        return (BestLine::empty(-1), 0, false);
+    }
+    drop(probe);
     if let Some(public) = root_filter {
         checked &= public.iter().all(|a| roots.contains(a));
         roots.retain(|a| public.contains(a));
@@ -413,7 +457,7 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
     if threads <= 1 {
         let _hosted = AutoDeckHoldGuard::set(hosted);
         let _scope = Scope::enter();
-        let mut w = Walk { deadline, cap, steps: 0, complete: true,
+        let mut w = Walk { deadline, cap, steps: 0, complete: true, public,
             stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new(),
             tt: ExactTt::default() };
         let mut picks = Vec::new();
@@ -437,7 +481,10 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
         let _scope = Scope::enter();
         let mut picks = Vec::new();
         for &a in &roots {
-            expand_one(base, &[], a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut frontier, &mut prep_best);
+            expand_one(base, &[], a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut frontier, &mut prep_best, public);
+            if public && !prep_complete {
+                return (prep_best, prep_steps, false);
+            }
         }
         let target_tasks = threads.clamp(2, 32) * 3;
         for _ in 0..2 {
@@ -446,12 +493,19 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
             let mut layer_tt: ExactTt = ExactTt::default();
             let mut menu = Vec::with_capacity(12);
             for mut task in frontier {
+                let rng = task.board.rng;
                 prep_complete &= legal_menu(&mut task.board, &mut menu).1;
+                if public && !random_free(&task.board, rng) {
+                    return (prep_best, prep_steps, false);
+                }
                 dedup_equivalent_actions(&task.board, &mut menu);
                 for &a in &menu {
                     picks.clear();
                     let before = next_layer.len();
-                    expand_one(&task.board, &task.prefix, a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut next_layer, &mut prep_best);
+                    expand_one(&task.board, &task.prefix, a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut next_layer, &mut prep_best, public);
+                    if public && !prep_complete {
+                        return (prep_best, prep_steps, false);
+                    }
                     let mut w_idx = before;
                     for r_idx in before..next_layer.len() {
                         let keep = if let Some(key) = exact_tt_key(&next_layer[r_idx].board) {
@@ -489,7 +543,7 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
     let run = || {
         let _hosted = AutoDeckHoldGuard::set(hosted);
         let _scope = Scope::enter();
-        let mut w = Walk { deadline, cap: rem_cap.div_ceil(workers as u64).max(1), steps: 0, complete: true,
+        let mut w = Walk { deadline, cap: rem_cap.div_ceil(workers as u64).max(1), steps: 0, complete: true, public,
             stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new(),
             tt: ExactTt::default() };
         while !w.stopped {

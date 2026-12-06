@@ -677,7 +677,7 @@ fn run() -> R<i32> {
                         Err(_) => err += 1,
                     }
                 }
-                enc.finish().map_err(|e| format!("finish zstd: {e}"))?;
+                finish_openings(enc)?;
                 let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
                 println!(
                     "Extracted {ok} clean openings ({err} skipped) -> {} ({:.2} MiB) in {:.2}s",
@@ -861,6 +861,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 nn,
                 step_cap_ms: step_seconds.map_or(0, |s| ((s * 1000.0) - 500.0).clamp(500.0, 6400.0) as u64),
             };
+            cfg.validate()?;
             let rows = run_offline_eval(
                 &idx,
                 &prob_map,
@@ -1024,6 +1025,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                     step_cap_ms: 0,
                 },
             };
+            cfg.pimc.validate()?;
             let rows = run_hosted_eval(&idx, &cfg, out.as_deref())?;
             print_comparison_report("hosted", &rows, None, None);
             Ok(0)
@@ -1140,51 +1142,80 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             let net = engine_core::nn::GkNet::load(&model, Some(vocab.vocab_hash))?;
             let ref_text = fs::read_to_string(&ref_json)
                 .map_err(|e| format!("read {}: {e}", ref_json.display()))?;
-            let ref_rows: Vec<serde_json::Value> =
+            let ref_rows: Vec<ParityReference> =
                 serde_json::from_str(&ref_text).map_err(|e| format!("parse ref_json: {e}"))?;
             let samples = engine_core::nn::read_gkds_samples(&data, ref_rows.len())?;
-            let mut max_logit_diff = 0.0f32;
-            let mut max_adv_diff = 0.0f32;
-            let mut max_val_diff = 0.0f32;
-            for (i, (st, rrow)) in samples.iter().zip(ref_rows.iter()).enumerate() {
-                let (logits, advs, val) = net.forward_v2(st);
-                let py_val = rrow["value"].as_f64().unwrap_or(0.0) as f32;
-                max_val_diff = max_val_diff.max((val - py_val).abs());
-                let py_logits = rrow["logits"].as_array().ok_or("missing logits")?;
-                if py_logits.len() != logits.len() {
-                    return Err(format!(
-                        "sample {i}: logits len mismatch rust={} py={}",
-                        logits.len(),
-                        py_logits.len()
-                    ));
-                }
-                for (&rl, plv) in logits.iter().zip(py_logits.iter()) {
-                    let pl = plv.as_f64().unwrap_or(0.0) as f32;
-                    max_logit_diff = max_logit_diff.max((rl - pl).abs());
-                }
-                if let Some(py_advs) = rrow.get("advs").and_then(|v| v.as_array()) {
-                    for (&ra, pav) in advs.iter().zip(py_advs.iter()) {
-                        let pa = pav.as_f64().unwrap_or(0.0) as f32;
-                        max_adv_diff = max_adv_diff.max((ra - pa).abs());
-                    }
-                }
-            }
+            let diffs = compare_parity(samples.iter().map(|st| net.forward_v2(st)), &ref_rows, net.has_adv_head)?;
             println!(
                 "PyTorch <-> Rust GKNet parity ({} samples, has_adv={}): max_val={:.2e} | max_logit={:.2e} | max_adv={:.2e} -> {}",
                 samples.len(),
                 net.has_adv_head,
-                max_val_diff,
-                max_logit_diff,
-                max_adv_diff,
-                if max_val_diff < 1e-4 && max_logit_diff < 1e-4 && max_adv_diff < 1e-4 {
-                    "EXACT PASS"
-                } else {
-                    "MISMATCH"
-                }
+                diffs.value,
+                diffs.logits,
+                diffs.advs,
+                if diffs.matches() { "EXACT PASS" } else { "MISMATCH" }
             );
-            Ok(if max_val_diff < 1e-4 && max_logit_diff < 1e-4 && max_adv_diff < 1e-4 { 0 } else { 1 })
+            Ok(if diffs.matches() { 0 } else { 1 })
         }
     }
+}
+
+fn finish_openings<W: Write>(enc: zstd::stream::Encoder<'_, BufWriter<W>>) -> R<()> {
+    let mut writer = enc.finish().map_err(|e| format!("finish zstd: {e}"))?;
+    writer.flush().map_err(|e| format!("flush openings: {e}"))
+}
+
+#[derive(serde::Deserialize)]
+struct ParityReference {
+    value: f32,
+    logits: Vec<f32>,
+    advs: Option<Vec<f32>>,
+}
+
+#[derive(Default)]
+struct ParityDiff {
+    value: f64,
+    logits: f64,
+    advs: f64,
+}
+impl ParityDiff {
+    fn matches(&self) -> bool {
+        self.value < 1e-4 && self.logits < 1e-4 && self.advs < 1e-4
+    }
+}
+
+fn compare_parity(
+    outputs: impl ExactSizeIterator<Item = (Vec<f32>, Vec<f32>, f32)>,
+    references: &[ParityReference],
+    has_adv: bool,
+) -> R<ParityDiff> {
+    if references.is_empty() || outputs.len() != references.len() {
+        return Err(format!("parity requires matching nonempty samples: rust={}, reference={}",
+            outputs.len(), references.len()));
+    }
+    let mut diffs = ParityDiff::default();
+    for (i, ((logits, advs, value), reference)) in outputs.zip(references).enumerate() {
+        let difference = |a: f32, b: f32| -> R<f64> {
+            if !a.is_finite() || !b.is_finite() {
+                return Err(format!("sample {i}: parity output must be finite"));
+            }
+            Ok((f64::from(a) - f64::from(b)).abs())
+        };
+        diffs.value = diffs.value.max(difference(value, reference.value)?);
+        let compare_head = |name: &str, actual: &[f32], expected: &[f32]| -> R<f64> {
+            if actual.len() != expected.len() {
+                return Err(format!("sample {i}: {name} len mismatch rust={} py={}", actual.len(), expected.len()));
+            }
+            actual.iter().zip(expected).try_fold(0.0_f64, |max, (&a, &b)| Ok(max.max(difference(a, b)?)))
+        };
+        diffs.logits = diffs.logits.max(compare_head("logits", &logits, &reference.logits)?);
+        match &reference.advs {
+            Some(expected) => diffs.advs = diffs.advs.max(compare_head("advs", &advs, expected)?),
+            None if has_adv => return Err(format!("sample {i}: missing advs for advantage-head model")),
+            None => {}
+        }
+    }
+    Ok(diffs)
 }
 
 fn load_opening_input(input: &Path, id: Option<&str>, master: &Master) -> R<engine_core::Cell> {
@@ -1344,5 +1375,89 @@ fn main() {
             eprintln!("error: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference() -> ParityReference {
+        ParityReference { value: 3.0, logits: vec![1.0, 2.0], advs: Some(vec![-0.5, 0.0]) }
+    }
+    fn output() -> (Vec<f32>, Vec<f32>, f32) {
+        (vec![1.0, 2.0], vec![-0.5, 0.0], 3.0)
+    }
+
+    #[test]
+    fn parity_rejects_empty_and_incomplete_comparisons() {
+        assert!(compare_parity(Vec::new().into_iter(), &[], true).is_err());
+        assert!(compare_parity(Vec::new().into_iter(), &[reference()], true).is_err());
+        assert!(compare_parity(vec![output()].into_iter(), &[reference(), reference()], true).is_err());
+        assert!(compare_parity(vec![output(), output()].into_iter(), &[reference()], true).is_err());
+    }
+
+    #[test]
+    fn parity_requires_complete_heads_and_numeric_fields() {
+        let missing = [r#"{"logits":[1,2],"advs":[0,0]}"#, r#"{"value":3,"advs":[0,0]}"#,
+            r#"{"value":"3","logits":[1,2],"advs":[0,0]}"#];
+        for row in missing { assert!(serde_json::from_str::<ParityReference>(row).is_err()); }
+        for field in ["logits", "advs", "missing-advs"] {
+            let mut row = reference();
+            match field {
+                "logits" => row.logits.pop().map(|_| ()).unwrap(),
+                "advs" => row.advs = Some(vec![]),
+                _ => row.advs = None,
+            }
+            assert!(compare_parity(vec![output()].into_iter(), &[row], true).is_err());
+        }
+        let mut row = reference();
+        row.advs = None;
+        assert!(compare_parity(vec![output()].into_iter(), &[row], false).unwrap().matches());
+    }
+
+    #[test]
+    fn parity_rejects_nonfinite_values_and_detects_numeric_mismatch() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for head in 0..3 {
+                let (mut logits, mut advs, mut value) = output();
+                match head { 0 => value = bad, 1 => logits[0] = bad, _ => advs[0] = bad }
+                assert!(compare_parity(vec![(logits, advs, value)].into_iter(), &[reference()], true).is_err());
+            }
+        }
+        assert!(compare_parity(vec![output()].into_iter(), &[reference()], true).unwrap().matches());
+        let mut wrong = reference();
+        wrong.advs.as_mut().unwrap()[1] = 0.25;
+        let diffs = compare_parity(vec![output()].into_iter(), &[wrong], true).unwrap();
+        assert!(!diffs.matches());
+        assert_eq!(diffs.advs, 0.25);
+    }
+
+    struct FailingWriter { on_flush: bool }
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.on_flush { Ok(bytes.len()) } else { Err(std::io::Error::other("disk full")) }
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Err(std::io::Error::other("flush failed")) }
+    }
+
+    #[test]
+    fn openings_propagate_buffered_write_and_flush_failures() {
+        for on_flush in [false, true] {
+            let writer = BufWriter::with_capacity(1 << 20, FailingWriter { on_flush });
+            let mut encoder = zstd::stream::Encoder::new(writer, 1).unwrap();
+            encoder.write_all(b"{\"id\":\"capture\",\"opening\":{}}\n").unwrap();
+            assert!(finish_openings(encoder).unwrap_err().contains("flush openings"));
+        }
+    }
+
+    #[test]
+    fn openings_finish_produces_a_complete_compressed_stream() {
+        let mut bytes = Vec::new();
+        let mut encoder = zstd::stream::Encoder::new(BufWriter::new(&mut bytes), 1).unwrap();
+        let raw = b"{\"id\":\"capture\",\"opening\":{\"limitTurn\":1}}\n";
+        encoder.write_all(raw).unwrap();
+        finish_openings(encoder).unwrap();
+        assert_eq!(zstd::stream::decode_all(bytes.as_slice()).unwrap(), raw);
     }
 }

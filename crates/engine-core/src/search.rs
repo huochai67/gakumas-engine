@@ -180,6 +180,23 @@ fn move_bias(e: &Engine, action: i32, has_playable_card: bool) -> f32 {
     }
 }
 
+/// Rank an already-legal public menu using the rollout policy's static preference.
+/// Performs no simulation or sampling; ties retain menu order.
+pub fn heuristic_choose_action(base: &Engine, legal_actions: &[i32]) -> Option<i32> {
+    let (&first, rest) = legal_actions.split_first()?;
+    let has_card = legal_actions.iter().any(|&action| action >= 0);
+    let mut best = first;
+    let mut best_bias = move_bias(base, first, has_card);
+    for &action in rest {
+        let bias = move_bias(base, action, has_card);
+        if bias > best_bias {
+            best = action;
+            best_bias = bias;
+        }
+    }
+    Some(best)
+}
+
 #[inline]
 fn legal_actions_into(e: &mut Engine, out: &mut Vec<i32>) -> bool {
     legal_menu(e, out).0

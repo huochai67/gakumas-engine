@@ -570,20 +570,48 @@ impl Engine {
         max: i32,
         effect: &Cell,
     ) -> R<Option<Vec<usize>>> {
-        if self.x.history_actions.recorded() {
-            return Ok(Some(self.consume_history(4)?.to_vec()));
+        let recorded = self.x.history_actions.recorded();
+        // Native replay records the selected indexes, not an interactive choice
+        // request. Preserve its empty/short selections and Shortage semantics;
+        // effect bounds constrain caller choices, not recorded action payloads.
+        let (min_count, max_count) = if recorded {
+            (0, candidates.len())
+        } else {
+            let max = (max.max(0) as usize).min(candidates.len());
+            ((min.max(0) as usize).min(max), max)
+        };
+        let ordinal = if recorded { self.x.native_history_cursor as usize } else { self.select_cursor };
+        let validate = |choice: &[usize]| -> R {
+            if choice.len() < min_count
+                || choice.len() > max_count
+                || choice.iter().enumerate().any(|(i, k)| {
+                    *k >= candidates.len() || choice[..i].contains(k)
+                })
+            {
+                return Err(format!(
+                    "invalid Select {ordinal}: {choice:?}, {min_count}..={max_count} of {}",
+                    candidates.len()
+                ));
+            }
+            Ok(())
+        };
+        if recorded {
+            let choice = self.consume_history(4)?;
+            validate(choice)?;
+            return Ok(Some(choice.to_vec()));
         }
         if self.selectors.is_none() && self.select_live {
             self.select_fired = true;
-            return Ok(Some(crate::search::sample_select_live(
-                self, candidates, min, max, effect,
-            )));
+            let choice = crate::search::sample_select_live(self, candidates, min, max, effect);
+            validate(&choice)?;
+            return Ok(Some(choice));
         }
         let Some(choices) = &self.selectors else {
             return Ok(None);
         };
         let Some(choice) = choices.get(self.select_cursor) else {
             if let Some(pick) = crate::search::implicit_hosted_pick(self, candidates, min, max, effect) {
+                validate(&pick)?;
                 return Ok(Some(pick));
             }
             if crate::search::endgame::capture(self, candidates, min, max, effect) {
@@ -597,21 +625,7 @@ impl Engine {
                 data!({"ordinal":self.select_cursor,"candidates":options,"min":min,"max":max})
             ));
         };
-        let max = (max.max(0) as usize).min(candidates.len());
-        let min = (min.max(0) as usize).min(max);
-        if choice.len() < min
-            || choice.len() > max
-            || choice
-                .iter()
-                .enumerate()
-                .any(|(i, k)| *k >= candidates.len() || choice[..i].contains(k))
-        {
-            return Err(format!(
-                "invalid Select {}: {choice:?}, {min}..={max} of {}",
-                self.select_cursor,
-                candidates.len()
-            ));
-        }
+        validate(choice)?;
         self.select_cursor += 1;
         Ok(Some(choice.clone()))
     }
