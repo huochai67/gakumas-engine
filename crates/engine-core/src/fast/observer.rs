@@ -212,7 +212,17 @@ pub trait SimObserver: Clone + Default {
     }
 
     #[inline(always)]
-    fn on_card_played(&mut self, _turn: i32, _card: u16, _forced: bool) {}
+    fn on_card_played(
+        &mut self,
+        _turn: i32,
+        _card: u16,
+        _up: i32,
+        _stamina_cost: i32,
+        _review_cost: i32,
+        _free: bool,
+        _forced: bool,
+    ) {
+    }
 
     #[inline(always)]
     fn current_turn_ordinal(&self, _turn: i32) -> usize {
@@ -281,6 +291,29 @@ pub trait SimObserver: Clone + Default {
     fn take_error(&mut self) -> Option<String> {
         None
     }
+
+    #[inline(always)]
+    fn on_deck_audit(&mut self, _flag: u8) {}
+
+    #[inline(always)]
+    fn deck_audit_flags(&self) -> u8 {
+        0
+    }
+
+    #[inline(always)]
+    fn clear_deck_audit(&mut self) {}
+
+    #[inline(always)]
+    fn set_in_support_upgrade_roll(&mut self, _v: bool) {}
+
+    #[inline(always)]
+    fn on_rng_draw(&mut self) {}
+
+    #[inline(always)]
+    fn on_grow_applied(&mut self, _card: u16, _gid: u16) {}
+
+    #[inline(always)]
+    fn on_grow_granted(&mut self, _card: u16, _gid: u16) {}
 }
 
 /// Zero-sized no-op observer used by `FastEngine` and all hot search/rollout engines.
@@ -309,10 +342,16 @@ pub struct AuditObserver {
     pub require_native_created_identity: bool,
     pub native_created_missing: Vec<(String, i32, String)>,
     pub played: Vec<(i32, u16, bool)>,
+    pub played_detail: Vec<crate::Played>,
     pub probes: Vec<AuditProbe>,
     pub unsupported: Vec<String>,
     pub last_error: Option<String>,
     pub setup_dynamic_grows_from_initial: bool,
+    pub deck_audit: u8,
+    pub in_support_upgrade_roll: bool,
+    pub applied_grows: Vec<(u16, u16)>,
+    pub granted_grows: Vec<(u16, u16)>,
+    pub dup_sources: Vec<(u16, u16)>,
 
     // Active play probe state (saved/restored across nested forced plays via AuditPlayGuard)
     active_post_pop: Option<AuditFrame>,
@@ -433,6 +472,7 @@ impl SimObserver for AuditObserver {
         m.dynamic_grow_ids = dyn_ids;
         m.entry_grows = entry_grows;
         self.stamp_card(dst);
+        self.dup_sources.push((src, dst));
     }
 
     fn on_card_create_single(
@@ -528,8 +568,26 @@ impl SimObserver for AuditObserver {
         }
     }
 
-    fn on_card_played(&mut self, turn: i32, card: u16, forced: bool) {
+    fn on_card_played(
+        &mut self,
+        turn: i32,
+        card: u16,
+        up: i32,
+        stamina_cost: i32,
+        review_cost: i32,
+        free: bool,
+        forced: bool,
+    ) {
         self.played.push((turn, card, forced));
+        self.played_detail.push(crate::Played {
+            turn,
+            card: card as usize,
+            upgrade_count: up,
+            stamina_cost,
+            review_cost,
+            free,
+            forced,
+        });
     }
 
     fn current_turn_ordinal(&self, turn: i32) -> usize {
@@ -661,5 +719,42 @@ impl SimObserver for AuditObserver {
 
     fn take_error(&mut self) -> Option<String> {
         self.last_error.take()
+    }
+
+    #[inline]
+    fn on_deck_audit(&mut self, flag: u8) {
+        self.deck_audit |= flag;
+    }
+
+    #[inline]
+    fn deck_audit_flags(&self) -> u8 {
+        self.deck_audit
+    }
+
+    #[inline]
+    fn clear_deck_audit(&mut self) {
+        self.deck_audit = 0;
+    }
+
+    #[inline]
+    fn set_in_support_upgrade_roll(&mut self, v: bool) {
+        self.in_support_upgrade_roll = v;
+    }
+
+    #[inline]
+    fn on_rng_draw(&mut self) {
+        if !self.in_support_upgrade_roll {
+            self.deck_audit |= crate::DECK_AUDIT_RNG;
+        }
+    }
+
+    #[inline]
+    fn on_grow_applied(&mut self, card: u16, gid: u16) {
+        self.applied_grows.push((card, gid));
+    }
+
+    #[inline]
+    fn on_grow_granted(&mut self, card: u16, gid: u16) {
+        self.granted_grows.push((card, gid));
     }
 }

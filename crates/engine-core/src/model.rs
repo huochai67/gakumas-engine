@@ -140,6 +140,22 @@ impl StanceCounts {
     pub(crate) fn exact_values(&self) -> Option<&[i32; 6]> {
         self.wire_extras.is_empty().then_some(&self.values)
     }
+    pub(crate) fn sync_from_array(&mut self, next: [i32; 6]) {
+        const KEYS: [&str; 6] = [
+            "concentration",
+            "preservation",
+            "fullPower",
+            "overPreservation",
+            "total",
+            "cardDriven",
+        ];
+        for i in 0..6 {
+            if self.values[i] != next[i] {
+                self.values[i] = next[i];
+                self.wire_extras.remove(KEYS[i]);
+            }
+        }
+    }
     fn to_cell(&self) -> Cell {
         let mut out = data!({"concentration":self.values[0], "preservation":self.values[1], "fullPower":self.values[2],
             "overPreservation":self.values[3], "total":self.values[4], "cardDriven":self.values[5]});
@@ -150,7 +166,7 @@ impl StanceCounts {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Played {
     pub turn: i32,
     /// The physical identity is stable; the level at play can differ after a support reversion.
@@ -631,6 +647,26 @@ impl Engine {
         self.select_cursor += 1;
         Ok(Some(choice.clone()))
     }
+    pub(crate) fn take_selectors(&mut self) -> Option<Vec<Vec<usize>>> {
+        self.select_cursor = 0;
+        self.selectors.take()
+    }
+    pub(crate) fn verify_strict_warnings(&self) -> R {
+        if self.strict && !self.audit {
+            for (key, values) in [
+                ("unsupportedGrows", &self.x.unsupported_grows),
+                ("unsupportedItems", &self.x.unsupported_items),
+                ("unsupportedDrinks", &self.x.unsupported_drinks),
+                ("customizationWarnings", &self.x.customization_warnings),
+            ] {
+                if !values.is_empty() {
+                    return Err(format!("{key}: {}", data!(values)));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
     fn verify_choices(&mut self) -> R {
         if let Some(choices) = self.selectors.take() {
             if self.select_cursor != choices.len() {
@@ -728,52 +764,7 @@ impl Engine {
     /// Run audition exam-entry pipeline: ExamStartExam enchants -> Initial-aware opening deal
     /// -> support-card upgrades -> ExamStartTurn / ExamTurnTimer / StartExamPlay enchants.
     pub fn fire_opening_audition_entry(&mut self) -> R {
-        self.x.in_turn_start = true;
-        let res = (|| -> R {
-            self.fire_phase_enchants(&["ProduceExamPhaseType_ExamStartExam"], &Cell::Null)?;
-            let count = self.draw_per_turn.max(1) as usize;
-            let mut initials = Vec::new();
-            let mut rest = Vec::new();
-            let deck_copy = std::mem::take(&mut self.pools.deck);
-            for c in deck_copy {
-                if self.is_initial_card(c)? {
-                    initials.push(c);
-                } else {
-                    rest.push(c);
-                }
-            }
-            initials.reverse();
-            let take_init = initials.len().min(count);
-            let fill = (count - take_init).min(rest.len());
-            let mut hand = Vec::with_capacity(take_init + fill);
-            hand.extend_from_slice(&initials[..take_init]);
-            hand.extend_from_slice(&rest[..fill]);
-            let mut new_deck = Vec::with_capacity(initials.len() - take_init + rest.len() - fill);
-            new_deck.extend_from_slice(&initials[take_init..]);
-            new_deck.extend_from_slice(&rest[fill..]);
-            self.pools.hand = hand;
-            self.pools.deck = new_deck;
-            if !self.pools.hand.is_empty() && !self.config.support_cards.is_empty() {
-                let dealt = self.pools.hand.clone();
-                self.check_support_card_upgrades(&dealt)?;
-            }
-            // Hosted pays ordinary StartPlay gates on the first dealt hand too.
-            // Like subsequent turn draws, resolve these before the timer batch.
-            if self.config.hosted_audition {
-                self.tick_triggers("ProduceExamPhaseType_StartPlay", &Cell::Null)?;
-            }
-            self.fire_phase_enchants(
-                &[
-                    "ProduceExamPhaseType_ExamStartTurn",
-                    "ProduceExamPhaseType_ExamTurnTimer",
-                    "ProduceExamPhaseType_StartExamPlay",
-                ],
-                &Cell::Null,
-            )?;
-            Ok(())
-        })();
-        self.x.in_turn_start = false;
-        res
+        crate::wire::exec_fire_opening_via_sim(self)
     }
     /// Execute a command with explicit `Select` choices (`selects: []` probes whether a Select
     /// prompt is required, returning `Err("SELECT_REQUIRED {...}")`).
@@ -782,70 +773,10 @@ impl Engine {
         self.step(action)
     }
     pub fn step(&mut self, action: i32) -> R {
-        match action {
-            -1 => self.end_turn_inner(false, true)?,
-            i if i >= 0 => self.play_card_inner(i as usize, false, false, false)?,
-            i => {
-                let slot = (-2_i64 - i as i64) as usize;
-                let drink = self.drinks.get(slot).ok_or("invalid drink slot")?;
-                let id = drink.id.clone();
-                self.consume_drink(id.as_deref().unwrap_or(""), Some(slot))?;
-            }
-        }
-        self.verify_choices()
+        crate::wire::exec_step_via_sim(self, action)
     }
 
     pub fn apply_command(&mut self, command: &Cell) -> R {
-        if self.audit {
-            self.audit_log.clear();
-            self.probes.clear();
-            if let Some(v) = command.get("moveTargets") {
-                self.x.move_targets = crate::context::MoveTargets::capture(v);
-            }
-            if let Some(v) = command.get("holdReleaseTargets") {
-                self.x.hold_release_targets = crate::context::MoveTargets::capture(v);
-            }
-            if let Some(v) = command.get("choicesByPlay") {
-                self.x.choices_by_play = crate::replay::ChoicesByPlay::capture(v);
-            }
-            if let Some(v) = command.get("historyActions") {
-                self.x.history_actions = crate::replay::History::capture(v);
-            }
-            if let Some(v) = command.get("historyCursor") {
-                self.x.native_history_cursor = n(v);
-            }
-            if b(&command["resetBoundaryScore"]) {
-                self.boundary_card_score = 0;
-            }
-            if self.x.history_actions.recorded() {
-                if let Some(ty) = command["historyType"].as_i64() {
-                    self.consume_history(ty as i32)?;
-                }
-            }
-        }
-        if let Some(choices) = command.get("selects") {
-            self.set_choices(crate::replay::selects(choices)?);
-        }
-        match s(&command["op"]) {
-            "play" => {
-                let index = command["index"].as_u64().ok_or("play needs a hand index")? as usize;
-                if b(&command["free"]) || b(&command["forced"]) {
-                    return Err("forced plays are engine-internal".into());
-                }
-                if b(&command["recorded"]) && !self.audit {
-                    return Err("recorded replay requires an audit board".into());
-                }
-                self.play_card(index, command)?;
-            }
-            "end" if !self.audit => return self.step(-1),
-            "end" => self.end_turn(command)?,
-            "drink" => self.use_drink(s(&command["id"]))?,
-            "item" if self.audit => self.use_item(s(&command["id"]), command)?,
-            "finalize" if self.audit => {
-                self.finalize_native_created_identity();
-            }
-            other => return Err(format!("invalid engine command: {other}")),
-        }
-        self.verify_choices()
+        crate::wire::exec_apply_command_via_sim(self, command)
     }
 }

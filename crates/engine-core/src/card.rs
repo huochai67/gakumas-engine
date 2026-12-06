@@ -423,6 +423,38 @@ impl Card {
         self.upgrade_count = v;
         self.form_master = 0;
     }
+    pub(crate) fn set_customize_count(&mut self, v: i32) {
+        self.mark(Key::CustomizeCount);
+        self.customize_count = v;
+    }
+    pub(crate) fn set_effect_levels(&mut self, v: i32) {
+        self.mark(Key::EffectLevels);
+        self.effect_levels = v;
+    }
+    pub(crate) fn set_guid_arc(&mut self, g: Arc<str>) {
+        self.mark(Key::Guid);
+        self.guid = Some(g);
+    }
+    pub(crate) fn set_fixed_deck_order(&mut self, v: i32) {
+        self.residual["fixedDeckOrder"] = crate::data!(v);
+    }
+    pub(crate) fn uid_val(&self) -> i32 {
+        self.uid
+    }
+    pub(crate) fn set_hold_release(&mut self, v: bool) {
+        if v {
+            self.mark(Key::HoldRelease);
+            self.hold_release = true;
+        } else {
+            self.clear_hold_release();
+        }
+    }
+    pub(crate) fn set_dynamic_ids(&mut self, ids: Vec<Cell>) {
+        if !ids.is_empty() {
+            self.mark(Key::Dynamic);
+            self.dynamic = Some(Arc::new(ids));
+        }
+    }
     #[inline(always)]
     pub(crate) fn cached_form(&self, master_id: u64) -> Option<usize> {
         if self.form_master == master_id && self.form_idx != u32::MAX {

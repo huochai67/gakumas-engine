@@ -418,7 +418,7 @@ struct BootstrapCtx<'a> {
 }
 
 impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
-    fn fast_err_to_string(&mut self, err: FastErr) -> String {
+    pub(crate) fn fast_err_to_string(&mut self, err: FastErr) -> String {
         if let Some(msg) = self.take_last_error() {
             return msg;
         }

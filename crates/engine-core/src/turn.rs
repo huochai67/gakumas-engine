@@ -248,16 +248,10 @@ impl Engine {
     }
 
     pub fn can_play_card(&mut self, index: usize) -> R<bool> {
-        // A CardSearchCountUp predicate may enumerate a random-order search.
-        // Inspecting a candidate must not advance its parent's future draw stream.
-        let rng = self.rng;
-        let size = self.cards.len();
-        let result = self.check_card_admission(index);
-        self.rng = rng;
-        self.cards.truncate(size);
-        result
+        crate::wire::exec_can_play_card_via_sim(self, index)
     }
 
+    #[allow(dead_code)]
     fn check_card_admission(&mut self, index: usize) -> R<bool> {
         let Some(&card) = self.pools.hand.get(index) else {
             return Ok(false);

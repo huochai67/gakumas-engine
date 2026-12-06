@@ -695,3 +695,245 @@ impl SelectDriver for EndgameCaptureSelect {
         Ok(())
     }
 }
+
+// ============================================================================
+// 6. WireSelectMode (single cold enum driver for Engine / wire sessions)
+// ============================================================================
+
+/// Silent hosted replay driver (used by `search::replay_hosted_command` without TLS hooks).
+#[derive(Clone, Default, Debug)]
+pub struct SilentHostedSelect {
+    pub deck_len: usize,
+    pub remaining: Option<Vec<Vec<usize>>>,
+    pub rem_cursor: usize,
+    pub facts: crate::search::HostedPicks,
+    pub last_error: Option<String>,
+}
+
+impl SilentHostedSelect {
+    pub fn new(deck_len: usize, issued: Option<Vec<Vec<usize>>>) -> Self {
+        Self {
+            deck_len,
+            remaining: issued,
+            rem_cursor: 0,
+            facts: crate::search::HostedPicks::default(),
+            last_error: None,
+        }
+    }
+
+    pub fn finish_facts(&self) -> crate::search::HostedPicks {
+        let matched = self.facts.prompts != 0
+            && self
+                .remaining
+                .as_ref()
+                .is_some_and(|v| self.rem_cursor == v.len());
+        crate::search::HostedPicks {
+            matched_issued: matched,
+            ..self.facts
+        }
+    }
+}
+
+/// Cold enum-dispatched `SelectDriver` for `Engine` / wire sessions.
+/// Keeps `SimCore<AuditObserver, WireSelectMode>` to a single cold monomorphization.
+#[derive(Clone, Default)]
+pub enum WireSelectMode {
+    #[default]
+    Auto,
+    History(HistoryReplaySelect),
+    Explicit(ExplicitQueueSelect),
+    SilentHosted(SilentHostedSelect),
+}
+
+impl WireSelectMode {
+    pub fn as_history_mut(&mut self) -> &mut HistoryReplaySelect {
+        if !matches!(self, Self::History(_)) {
+            *self = Self::History(HistoryReplaySelect::default());
+        }
+        match self {
+            Self::History(h) => h,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn as_history(&self) -> Option<&HistoryReplaySelect> {
+        match self {
+            Self::History(h) => Some(h),
+            _ => None,
+        }
+    }
+}
+
+impl SelectDriver for WireSelectMode {
+    const HAS_HOOK: bool = true;
+    const HAS_MOVE_TARGETS: bool = true;
+    type SavedTargets = SavedMoveTargets;
+
+    fn init_opening(&mut self, opts: &Cell) {
+        let has_hist = !opts["historyActions"].is_null()
+            || !opts["choicesByPlay"].is_null()
+            || !opts["moveTargets"].is_null()
+            || !opts["holdReleaseTargets"].is_null();
+        if has_hist {
+            let mut h = HistoryReplaySelect::default();
+            h.init_opening(opts);
+            *self = Self::History(h);
+        }
+    }
+
+    #[inline]
+    fn has_active_hook(&self) -> bool {
+        match self {
+            Self::Auto => false,
+            Self::History(h) => h.has_active_hook(),
+            Self::Explicit(e) => e.has_active_hook(),
+            Self::SilentHosted(_) => true,
+        }
+    }
+
+    #[inline]
+    fn is_recorded_history(&self) -> bool {
+        match self {
+            Self::History(h) => h.is_recorded_history(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn on_play_input(&mut self, turn: i32, ordinal: usize) {
+        if let Self::History(h) = self {
+            h.on_play_input(turn, ordinal);
+        }
+    }
+
+    #[inline]
+    fn swap_in_hold_release_targets(&mut self) -> SavedMoveTargets {
+        match self {
+            Self::History(h) => h.swap_in_hold_release_targets(),
+            _ => SavedMoveTargets(None),
+        }
+    }
+
+    #[inline]
+    fn restore_move_targets(&mut self, saved: SavedMoveTargets) {
+        if let Self::History(h) = self {
+            h.restore_move_targets(saved);
+        }
+    }
+
+    #[inline]
+    fn move_targets_present(&self) -> bool {
+        match self {
+            Self::History(h) => h.move_targets_present(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn move_targets_len(&self) -> usize {
+        match self {
+            Self::History(h) => h.move_targets_len(),
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn move_target_at(&self, index: usize) -> (&str, i32) {
+        match self {
+            Self::History(h) => h.move_target_at(index),
+            _ => ("", 0),
+        }
+    }
+
+    #[inline]
+    fn consume_move_targets(&mut self, n: usize) {
+        if let Self::History(h) = self {
+            h.consume_move_targets(n);
+        }
+    }
+
+    fn select_indexes(
+        &mut self,
+        cands: &[SelectCand],
+        min: i32,
+        max: i32,
+        meta: SelectMeta,
+        form_ids: &[Arc<str>],
+    ) -> Result<SelectOutcome, FastErr> {
+        match self {
+            Self::Auto => Ok(SelectOutcome::Fallthrough),
+            Self::History(h) => h.select_indexes(cands, min, max, meta, form_ids),
+            Self::Explicit(e) => e.select_indexes(cands, min, max, meta, form_ids),
+            Self::SilentHosted(sh) => {
+                let hi = (max.max(0) as usize).min(cands.len());
+                let lo = (min.max(0) as usize).min(hi);
+                let fixed: Option<&[usize]> = if hi == 0 {
+                    Some(&[])
+                } else if lo == 1 && cands.len() == 1 {
+                    Some(&[0])
+                } else {
+                    None
+                };
+                let pick = if let Some(answer) = fixed {
+                    sh.facts.forced = true;
+                    answer.to_vec()
+                } else if meta.is_deck_hold {
+                    sh.facts.ranked_hold = true;
+                    pick_auto_deck_hold(cands, lo, hi, sh.deck_len)
+                } else {
+                    let options: Vec<Cell> = cands
+                        .iter()
+                        .map(|c| {
+                            let id = form_ids
+                                .get(c.form_idx as usize)
+                                .map_or("", |s| s.as_ref());
+                            data!({
+                                "id": id,
+                                "upgradeCount": c.up as i32,
+                                "customizeCount": c.cust_count as i32,
+                            })
+                        })
+                        .collect();
+                    sh.last_error = Some(format!(
+                        "SELECT_REQUIRED {}",
+                        data!({"ordinal": sh.facts.prompts, "candidates": options, "min": min, "max": max})
+                    ));
+                    return Err(FastErr::SelectRequired);
+                };
+                sh.facts.prompts += 1;
+                if let Some(ref rem) = sh.remaining {
+                    if rem.get(sh.rem_cursor).map(Vec::as_slice) != Some(pick.as_slice()) {
+                        sh.remaining = None;
+                    } else {
+                        sh.rem_cursor += 1;
+                    }
+                }
+                Ok(SelectOutcome::Picked(pick))
+            }
+        }
+    }
+
+    fn consume_command_history(&mut self, expected: i32) -> Result<(), FastErr> {
+        match self {
+            Self::History(h) => h.consume_command_history(expected),
+            _ => Ok(()),
+        }
+    }
+
+    fn verify_choices(&mut self) -> Result<(), FastErr> {
+        match self {
+            Self::Explicit(e) => e.verify_choices(),
+            Self::History(h) => h.verify_choices(),
+            _ => Ok(()),
+        }
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        match self {
+            Self::Auto => None,
+            Self::History(h) => h.take_error(),
+            Self::Explicit(e) => e.take_error(),
+            Self::SilentHosted(sh) => sh.last_error.take(),
+        }
+    }
+}

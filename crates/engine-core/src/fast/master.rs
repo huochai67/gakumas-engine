@@ -742,6 +742,7 @@ pub(crate) struct FastMaster {
     pub grow_ids: Box<[u16]>,
     pub create_forms: Box<[u16]>,
     pub grows: Box<[FastGrow]>,
+    pub grow_id_strs: Box<[std::sync::Arc<str>]>,
     pub groups: Box<[u16]>,
     pub triggers: Box<[FastTrigger]>,
     pub clauses: Box<[FastClause]>,
@@ -1286,6 +1287,11 @@ fn compile_effect_row(
         s(&row["ProduceCardSearchId"])
     };
     let search_idx = master.search_index(sid).map_or(NONE16, |i| i as u16);
+    let op = if op == EffectOp::ExamCardMove && !sid.is_empty() && search_idx == NONE16 {
+        EffectOp::Unsupported
+    } else {
+        op
+    };
     let eid = if !s(&row["produceExamStatusEnchantId"]).is_empty() {
         s(&row["produceExamStatusEnchantId"])
     } else {
@@ -1434,9 +1440,11 @@ impl FastMaster {
 
         // 1. Compile Grows
         let mut grows = Vec::with_capacity(grow_rows.len());
+        let mut grow_id_strs: Vec<std::sync::Arc<str>> = Vec::with_capacity(grow_rows.len());
         let mut grow_by_id = HashMap::with_capacity(grow_rows.len());
         for (gi, row) in grow_rows.iter().enumerate() {
             let id = s(&row["id"]);
+            grow_id_strs.push(std::sync::Arc::from(id));
             if !id.is_empty() && gi < NONE16 as usize {
                 grow_by_id.insert(Box::from(id), gi as u16);
             }
@@ -1903,6 +1911,7 @@ impl FastMaster {
             grow_ids: grow_ids.into_boxed_slice(),
             create_forms: create_forms.into_boxed_slice(),
             grows: grows.into_boxed_slice(),
+            grow_id_strs: grow_id_strs.into_boxed_slice(),
             groups: groups.into_boxed_slice(),
             triggers: triggers.into_boxed_slice(),
             clauses: clauses.into_boxed_slice(),

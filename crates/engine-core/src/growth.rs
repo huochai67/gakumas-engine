@@ -885,11 +885,7 @@ impl Engine {
     }
     /// Observe a cost without spending the random draws a real coupon lookup may require.
     pub fn card_stats(&mut self, c: C) -> R<CardCosts> {
-        let custom = self.custom_operands(c)?;
-        let rng = self.rng;
-        let result = self.card_stats_with(c, &custom);
-        self.rng = rng;
-        result.map(|(debit, _)| debit)
+        crate::wire::exec_card_stats_via_sim(self, c)
     }
     /// Debit and minimum HP needed to *choose* this card on the current board.
     /// Hosted checks the listed price against HP/block before a payment coupon or stance surcharge.

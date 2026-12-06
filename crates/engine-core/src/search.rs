@@ -643,7 +643,7 @@ fn pick_online_auto_deck_hold(
     picks
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct HostedPicks {
     pub ranked_hold: bool,
     pub forced: bool,
@@ -662,19 +662,7 @@ struct SilentReplay {
 /// observation or choose among multiple answers except for the known hold rule.
 pub fn replay_hosted_command(e: &mut Engine, action: i32, initial_deck_len: usize,
                              issued: Option<Vec<Vec<usize>>>) -> R<HostedPicks> {
-    struct Restore(Option<SilentReplay>);
-    impl Drop for Restore {
-        fn drop(&mut self) { SILENT_REPLAY.set(self.0.take()); }
-    }
-    let _guard = Restore(SILENT_REPLAY.replace(Some(SilentReplay {
-        deck_len: initial_deck_len, remaining: issued.map(Vec::into_iter), facts: HostedPicks::default(),
-    })));
-    e.step_with_selects(action, Vec::new())?;
-    Ok(SILENT_REPLAY.with_borrow(|slot| {
-        let ctx = slot.as_ref().unwrap();
-        HostedPicks { matched_issued: ctx.facts.prompts != 0 && ctx.remaining.as_ref().is_some_and(|p| p.len() == 0),
-                      ..ctx.facts }
-    }))
+    crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, issued)
 }
 
 pub(crate) fn implicit_hosted_pick(e: &Engine, candidates: &[C], min: i32, max: i32, effect: &Cell) -> Option<Vec<usize>> {

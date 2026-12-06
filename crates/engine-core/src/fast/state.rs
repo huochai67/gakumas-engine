@@ -1635,7 +1635,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             suppress_boundary_fp_exit: false,
             turn_start_stance_trans: false,
             scheduled_src: 0,
-            turn_start_limit_turn: -1,
+            turn_start_limit_turn: e.x.turn_start_limit_turn.map_or(-1, |t| t as i16),
             fp_payout_paid_turn: e.x.full_power_payout_additive_paid_turn.map_or(-1, |t| t as i16),
             pending_conc: i32::MIN,
             effect_stance_ty: -1,
@@ -2086,7 +2086,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         // Import statuses
         for row in e.statuses.iter() {
             let Some(kind) = StatusKind::parse(row.kind()) else {
-                return Err(format!("status kind {}", row.kind()));
+                continue;
             };
             match kind {
                 StatusKind::concentration => {

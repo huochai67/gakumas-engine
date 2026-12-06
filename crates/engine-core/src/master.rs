@@ -791,6 +791,13 @@ impl Master {
         self.search_filters[idx].bind(&self.search_table.rows[idx])
     }
     #[inline]
+    pub(crate) fn search_id_arc(&self, idx: usize) -> Option<Arc<str>> {
+        match &self.search_table.rows.get(idx)?["id"] {
+            Cell::String(s) if !s.is_empty() => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
+    #[inline]
     pub(crate) fn search_row_index(&self, row: &Cell) -> Option<usize> {
         let len = self.search_table.rows.len();
         if len == 0 {
@@ -871,6 +878,10 @@ impl Master {
     }
     pub(crate) fn effect_index(&self, id: &str) -> Option<usize> {
         self.effect_table.by_id.get(id).copied()
+    }
+    #[inline]
+    pub(crate) fn effects_len(&self) -> usize {
+        self.effect_table.rows.len()
     }
     pub(crate) fn effect_at(&self, index: usize) -> EffectView<'_> {
         self.programs[index].bind(&self.effect_table.rows[index])

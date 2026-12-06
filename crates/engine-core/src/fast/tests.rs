@@ -1374,3 +1374,91 @@ fn nn_extract_sim_parity_within_1e5() {
         }
     }
 }
+
+/// Phase 4: verify `Engine` executing 100% through `SimCore<AuditObserver, WireSelectMode>`
+/// preserves lossless `Card::residual`, `Status::wire_extras`, `StanceCounts::wire_extras`,
+/// `apply_command`, and every `snapshot(true)` JSON wire key.
+#[test]
+fn p4_wire_facade_lossless_residual_and_snapshot_keys() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ef_les", "effectType": "ProduceExamEffectType_ExamLesson", "effectValue1": 12, "effectCount": 1},
+        {"id": "ef_rev", "effectType": "ProduceExamEffectType_ExamReview", "effectValue1": 3}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_act", "stamina": 2, "playEffects": [{"produceExamEffectId": "ef_les"}]},
+        {"id": "c_men", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_rev"}]}
+    ]);
+    tables["ProduceDrink"] = data!([
+        {"id": "d_rev", "produceDrinkEffectIds": ["ef_rev"]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5}));
+    let opening = data!({
+        "startTurn": 1,
+        "limitTurn": 3,
+        "playPerTurn": 2,
+        "stamina": 20,
+        "maxStamina": 20,
+        "noDraw": true,
+        "turnScoring": true,
+        "turnTargets": ["vocal", "vocal", "vocal"],
+        "turnPermils": [1000, 1000, 1000],
+        "attributePermils": {"vocal": 1000, "dance": 1000, "visual": 1000},
+        "stanceChangeCount": {"concentration": 0, "customWireTag": "keep-me"},
+        "initialHand": [
+            {"id": "c_act", "customMeta": "preserved-card-residual", "fixedDeckOrder": 7},
+            {"id": "c_men", "customMeta": "second-residual"}
+        ],
+        "drinks": [{"id": "d_rev", "customDrinkTag": 42}]
+    });
+    let mut eng = Engine::new(master, opening).unwrap();
+    eng.statuses.push(crate::Status::from_cell(&data!({
+        "id": "customWireStatus",
+        "kind": "customWireStatus",
+        "value": 9,
+        "turns": 5,
+        "wireExtraField": "retained"
+    })));
+
+    assert!(eng.can_play_card(0).unwrap());
+    let costs = eng.card_stats(eng.pools.hand[0]).unwrap();
+    assert_eq!(costs.stamina, 2);
+
+    eng.apply_command(&data!({"op": "drink", "id": "d_rev"})).unwrap();
+    eng.apply_command(&data!({"op": "play", "index": 0})).unwrap();
+    eng.apply_command(&data!({"op": "end"})).unwrap();
+
+    let snap = eng.snapshot(true);
+    for key in [
+        "turn", "limitTurn", "playCount", "block", "stamina", "maxStamina",
+        "score", "judgeParameter", "scoreByAttr", "finished", "rng", "stance",
+        "stanceChangeCount", "fullPowerPoint", "fullPowerPointSum", "gimmickEnthusiastic",
+        "statuses", "status", "parameterMultiplier", "boundaryCardScore",
+        "unsupported", "played", "pools", "drinks",
+    ] {
+        assert!(!snap[key].is_null(), "missing snapshot(true) key: {key}");
+    }
+    assert_eq!(snap["turn"], data!(2));
+    assert_eq!(snap["score"], data!(15)); // 12 lesson + 3 review at turn end
+    assert_eq!(snap["stanceChangeCount"]["customWireTag"], data!("keep-me"));
+    assert_eq!(snap["drinks"][0]["customDrinkTag"], data!(42));
+    assert_eq!(snap["drinks"][0]["uses"], data!(0));
+    assert_eq!(snap["played"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["played"][0]["staminaCost"], data!(2));
+
+    // Card residual metadata survives SimCore round-trip
+    let grave = snap["pools"]["grave"].as_array().unwrap();
+    assert_eq!(grave.len(), 2);
+    assert_eq!(grave[0]["customMeta"], data!("preserved-card-residual"));
+    assert_eq!(grave[0]["fixedDeckOrder"], data!(7));
+    assert_eq!(grave[1]["customMeta"], data!("second-residual"));
+
+    // Unknown status with wire_extras survives SimCore round-trip untouched
+    let statuses = snap["statuses"].as_array().unwrap();
+    let custom_st = statuses
+        .iter()
+        .find(|s| s["kind"] == data!("customWireStatus"))
+        .expect("customWireStatus must be preserved");
+    assert_eq!(custom_st["wireExtraField"], data!("retained"));
+    assert_eq!(custom_st["value"], data!(9));
+}

@@ -31,6 +31,7 @@ pub mod search;
 mod selection;
 mod status;
 mod turn;
+mod wire;
 
 pub use card::Card;
 pub use config::Config;

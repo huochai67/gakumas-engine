@@ -22,6 +22,15 @@ macro_rules! status_kinds {
             pub(crate) fn name(self) -> &'static str {
                 match self { $(Self::$name => stringify!($name),)+ Self::End => unreachable!() }
             }
+            #[inline]
+            pub(crate) fn from_u8(v: u8) -> Option<Self> {
+                if v < Self::End as u8 {
+                    // SAFETY: `Kind` is `#[repr(u8)]` contiguous 0..End.
+                    Some(unsafe { std::mem::transmute::<u8, Self>(v) })
+                } else {
+                    None
+                }
+            }
             #[inline(always)]
             pub(crate) const fn bit(self) -> u64 {
                 1u64 << (self as u8)
@@ -510,6 +519,46 @@ impl Status {
     pub(crate) fn mark_turn_start(&mut self) {
         self.canonical(Slot::TurnStartGrant);
         self.set_flag(Slot::TurnStartGrant, true);
+    }
+    pub(crate) fn set_used(&mut self, v: i32) {
+        self.canonical(Slot::Used);
+        self.used = v;
+    }
+    pub(crate) fn set_granted_turn_i64(&mut self, v: i64) {
+        self.canonical(Slot::GrantedTurn);
+        self.granted_turn = v;
+    }
+    pub(crate) fn from_fast_layer(
+        kind: Kind,
+        value: i32,
+        turns: i32,
+        grant_turn: i32,
+        tick_on_grant: bool,
+        uses: i32,
+        used: i32,
+        uses_truthy: bool,
+        search_id: Option<Arc<str>>,
+    ) -> Self {
+        let mut s = Self::new_k(
+            kind,
+            value,
+            turns,
+            (grant_turn > 0).then_some(i64::from(grant_turn)),
+        );
+        if tick_on_grant {
+            s.mark_turn_start();
+        }
+        if uses != 0 || uses_truthy {
+            s.set_uses(i64::from(uses));
+        }
+        if used != 0 {
+            s.set_used(used);
+        }
+        if let Some(sid) = search_id {
+            s.canonical(Slot::SearchId);
+            s.search_id = SearchId::Text(sid);
+        }
+        s
     }
     /// Public reconstruction only: an individually witnessed direct grant does
     /// not spend a turn immediately. Never change its amount, duration, or uses.

@@ -189,6 +189,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // ------------------------------------------------------------------
     #[inline(always)]
     fn next_rand(&mut self, bound: u32) -> u32 {
+        if O::ENABLED {
+            self.observer.on_rng_draw();
+        }
         let mut s = self.st.rng;
         let result = ((s as u64 * bound as u64) >> 32) as u32;
         s ^= s << 13;
@@ -199,6 +202,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
     #[inline(always)]
     fn next_key(&mut self) -> u32 {
+        if O::ENABLED {
+            self.observer.on_rng_draw();
+        }
         let r = self.st.rng ^ 0x8000_0000;
         let mut s = self.st.rng;
         s ^= s << 13;
@@ -1365,6 +1371,23 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let sr = self.fm().searches[sidx as usize];
         if sr.is_fresh_pool {
             return self.collect_fresh_pool_candidates(sidx, upgrade_only, out);
+        }
+        if O::ENABLED
+            && matches!(
+                sr.pos,
+                SearchPos::Deck | SearchPos::DeckGrave | SearchPos::DeckHand | SearchPos::DeckAll | SearchPos::NotLost
+            )
+        {
+            self.observer.on_deck_audit(crate::DECK_AUDIT_NONTOP);
+        }
+        if O::ENABLED
+            && matches!(
+                sr.pos,
+                SearchPos::Hand | SearchPos::HandGrave | SearchPos::DeckHand | SearchPos::DeckAll | SearchPos::NotLost
+            )
+            && (self.observer.deck_audit_flags() & crate::DECK_AUDIT_DREW) != 0
+        {
+            self.observer.on_deck_audit(crate::DECK_AUDIT_HAND_AFTER_DRAW);
         }
         if self.has_pool_overflow() {
             return self.collect_search_candidates_overflow(sidx, upgrade_only, out);
@@ -3069,6 +3092,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     fn shuffle_deck(&mut self) {
+        if O::ENABLED {
+            self.observer.on_deck_audit(crate::DECK_AUDIT_NONTOP);
+        }
         if self.has_pool_overflow() {
             self.shuffle_deck_overflow();
             return;
@@ -3203,6 +3229,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             self.st.deck_len = rem as u8;
             dn += take;
         }
+        if O::ENABLED && dn > 0 {
+            self.observer.on_deck_audit(crate::DECK_AUDIT_DREW);
+        }
         for k in 0..dn {
             self.st.hand[h + k] = drawn[k] as u8;
         }
@@ -3241,6 +3270,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if drawn.is_empty() {
             return Ok(());
         }
+        if O::ENABLED {
+            self.observer.on_deck_audit(crate::DECK_AUDIT_DREW);
+        }
         self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand.extend_from_slice(&drawn);
         if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
             self.check_support_upgrades(&drawn)?;
@@ -3259,6 +3291,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let form = self.fm().forms[card.form_idx as usize];
         if form.move_trigger_type != want_trig || form.moves_len == 0 {
             return Ok(());
+        }
+        if O::ENABLED
+            && want_trig == crate::master::MOVE_TRIG_HAND
+            && (self.observer.deck_audit_flags() & crate::DECK_AUDIT_DREW) != 0
+        {
+            self.observer.on_deck_audit(crate::DECK_AUDIT_HAND_AFTER_DRAW);
         }
         let mut effs = [0u16; 8];
         let mut en = 0usize;
@@ -3465,7 +3503,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             for k in 0..elig_len {
                 let si = if elig_vec.is_empty() { elig_buf[k] } else { elig_vec[k] };
                 let sc = self.round.supports[si];
+                if O::ENABLED {
+                    self.observer.set_in_support_upgrade_roll(true);
+                }
                 let roll = self.next_rand(1000) as i32;
+                if O::ENABLED {
+                    self.observer.set_in_support_upgrade_roll(false);
+                }
                 if roll >= sc.permil as i32 { continue; }
                 if sc.id_idx < 16 {
                     self.st.turn_used_supports |= 1u16 << sc.id_idx;
@@ -3619,6 +3663,22 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     fn move_cards_body(&mut self, cards: &[u16], dest: MovePos, roll_upgrades: bool) -> FR {
+        if O::ENABLED {
+            for &c in cards {
+                if self.card_pile_kind(c) == 1 {
+                    self.observer.on_deck_audit(crate::DECK_AUDIT_NONTOP);
+                    break;
+                }
+            }
+            if matches!(dest, MovePos::Deck | MovePos::DeckTop | MovePos::DeckRandom) {
+                self.observer.on_deck_audit(crate::DECK_AUDIT_NONTOP);
+            }
+            if dest == MovePos::Hand
+                && (self.observer.deck_audit_flags() & crate::DECK_AUDIT_DREW) != 0
+            {
+                self.observer.on_deck_audit(crate::DECK_AUDIT_HAND_AFTER_DRAW);
+            }
+        }
         for &c in cards {
             self.remove_from_all_piles(c);
             self.revert_support_upgrades(c);
@@ -3965,14 +4025,24 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let needs_block_target = matches!(g.kind, GrowKind::BlockAdd | GrowKind::BlockReduce);
         // Engine records runtime dynamic_ids (checked by pools.rs) when hosted_audition is true.
         // Lesson/count/cost grants label even cards with no applicable operand; Block grants require a target.
-        if self.round.hosted_audition && !needs_block_target && (g.groups_len > 0 || g.play_effect_idx != NONE16) {
-            self.record_dyn_search_grow(c, gid, g);
+        if self.round.hosted_audition && !needs_block_target {
+            if O::ENABLED {
+                self.observer.on_grow_granted(c, gid);
+            }
+            if g.groups_len > 0 || g.play_effect_idx != NONE16 {
+                self.record_dyn_search_grow(c, gid, g);
+            }
         }
         if !self.card_accepts_grow(c, g.kind) {
             return Ok(());
         }
-        if self.round.hosted_audition && needs_block_target && (g.groups_len > 0 || g.play_effect_idx != NONE16) {
-            self.record_dyn_search_grow(c, gid, g);
+        if self.round.hosted_audition && needs_block_target {
+            if O::ENABLED {
+                self.observer.on_grow_granted(c, gid);
+            }
+            if g.groups_len > 0 || g.play_effect_idx != NONE16 {
+                self.record_dyn_search_grow(c, gid, g);
+            }
         }
         {
             let cm = self.card_mut(c);
@@ -3980,6 +4050,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 .saturating_add(1)
                 .min(GROW_COUNT_MASK);
             cm.added_grow_count = (cm.added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED) | cnt;
+        }
+        if O::ENABLED {
+            self.observer.on_grow_applied(c, gid);
         }
         match g.kind {
             GrowKind::LessonAdd => {
@@ -5160,6 +5233,32 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         }
         let hooked = eff.pick_is_select && S::HAS_HOOK && self.selector.has_active_hook();
+        let shortage_bounds = if eff.pick_shortage {
+            let mut smin = (eff.pick_min as i32).max(0);
+            let mut smax = if eff.pick_max != 0 {
+                eff.pick_max as i32
+            } else {
+                smin
+            };
+            let found = if eff.pick_ref_search != NONE16 {
+                self.search_count_idx(eff.pick_ref_search)?
+            } else {
+                0
+            };
+            smin = (smin - found).max(0);
+            smax = (smax - found).max(0);
+            Some((smin, smax))
+        } else {
+            None
+        };
+        if shortage_bounds.is_some_and(|(_, smax)| smax <= 0) && !hooked {
+            if sr.order == SearchOrder::Random {
+                for _ in 0..forms.len() {
+                    self.next_key();
+                }
+            }
+            return Ok(());
+        }
         if hooked {
             let n = forms.len();
             if sr.order == SearchOrder::Random && n > 0 {
@@ -5337,22 +5436,41 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let lim = if sr.limit > 0 { sr.limit as usize } else { n };
             desired.min(lim).min(n)
         } else {
+            let last = sr.order == SearchOrder::Last;
+            let mut ranked: Vec<(u16, usize)> = forms
+                .iter()
+                .enumerate()
+                .map(|(i, &f)| (f, if last { n - i - 1 } else { i }))
+                .collect();
             if sr.order == SearchOrder::Random {
-                for _ in 0..n { self.next_key(); }
+                for _ in 0..n {
+                    self.next_key();
+                }
+                Self::order_ranked_forms_random(self, &mut ranked);
             }
-            Self::order_forms_with(self, &mut forms, sr.order);
-            let mut cur_n = n;
-            if sr.limit > 0 && (sr.limit as usize) < cur_n {
-                cur_n = sr.limit as usize;
-                forms.truncate(cur_n);
+            if sr.limit > 0 && (sr.limit as usize) < ranked.len() {
+                ranked.truncate(sr.limit as usize);
             }
-            let rmin = eff.pick_min as i32;
-            let rmax = if eff.pick_max != 0 { eff.pick_max as i32 } else { rmin };
+            let (rmin, rmax) = if let Some(b) = shortage_bounds {
+                b
+            } else {
+                let mn = eff.pick_min as i32;
+                let mx = if eff.pick_max != 0 { eff.pick_max as i32 } else { mn };
+                (mn, mx)
+            };
             let sampled = self
                 .next_rand((rmax.wrapping_add(1).wrapping_sub(rmin)) as u32)
                 .wrapping_add(rmin as u32) as usize;
-            Self::order_forms_with(self, &mut forms[..cur_n], SearchOrder::Random);
-            cur_n.min(sampled)
+            Self::order_ranked_forms_random(self, &mut ranked);
+            ranked.truncate(sampled);
+            if ranked.len() > 1 {
+                ranked.sort_by_key(|&(_, rank)| rank);
+            }
+            let out_len = ranked.len();
+            for (dst, (f, _)) in forms.iter_mut().zip(ranked) {
+                *dst = f;
+            }
+            out_len
         };
         if take_n == 0 {
             return Ok(());
@@ -5371,6 +5489,18 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             created.push(nc);
         }
         self.move_cards(created.as_slice(), dest, dest == MovePos::Hand)
+    }
+
+    fn order_ranked_forms_random(&mut self, arr: &mut [(u16, usize)]) {
+        let mut keyed: Vec<(i32, usize, (u16, usize))> = arr
+            .iter()
+            .enumerate()
+            .map(|(i, &item)| (self.next_key() as i32, i, item))
+            .collect();
+        keyed.sort_unstable_by_key(|&(k, i, _)| (k, i));
+        for (dst, (_, _, item)) in arr.iter_mut().zip(keyed) {
+            *dst = item;
+        }
     }
 
     fn order_forms_with(&mut self, arr: &mut [u16], ord: SearchOrder) {
@@ -6174,7 +6304,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.play_count += 1;
         self.st.played_len += 1;
         if O::ENABLED {
-            self.observer.on_card_played(self.st.turn, card, forced);
+            let up = self.card_ref(card).up as i32;
+            self.observer.on_card_played(
+                self.st.turn,
+                card,
+                up,
+                stats.stamina,
+                stats.review,
+                free,
+                forced,
+            );
         }
         self.set_playing_card(card);
 
@@ -7669,6 +7808,166 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         let next_r = crate::model::next_rand(&mut rng_state, u32::MAX);
         self.st.rng = if next_r == 0 { 1 } else { next_r };
+    }
+
+    /// Run audition exam-entry pipeline: ExamStartExam enchants -> Initial-aware opening deal
+    /// -> support-card upgrades -> StartPlay (if hosted) -> ExamStartTurn / ExamTurnTimer / StartExamPlay.
+    pub fn fire_opening_audition_entry(&mut self) -> FR {
+        self.st.in_turn_start = true;
+        let res = (|| -> FR {
+            self.fire_phase(PhaseKind::ExamStartExam, EVT_NONE)?;
+            let count = self.st.draw_per_turn.max(1) as usize;
+            let deck_len = self.deck_len();
+            let mut initials: Vec<u16> = Vec::with_capacity(deck_len);
+            let mut rest: Vec<u16> = Vec::with_capacity(deck_len);
+            for i in 0..deck_len {
+                let c = self.pool_card_at(1, i);
+                let fc = self.card_ref(c);
+                let form = self.fm().forms[fc.form_idx as usize];
+                let is_init = (form.flags & FORM_IS_INITIAL) != 0
+                    || (fc.flags & CARD_INITIAL_GROW) != 0;
+                if is_init {
+                    initials.push(c);
+                } else {
+                    rest.push(c);
+                }
+            }
+            initials.reverse();
+            let take_init = initials.len().min(count);
+            let fill = (count - take_init).min(rest.len());
+            let mut hand = Vec::with_capacity(take_init + fill);
+            hand.extend_from_slice(&initials[..take_init]);
+            hand.extend_from_slice(&rest[..fill]);
+            let mut new_deck = Vec::with_capacity(initials.len() - take_init + rest.len() - fill);
+            new_deck.extend_from_slice(&initials[take_init..]);
+            new_deck.extend_from_slice(&rest[fill..]);
+            if self.has_pool_overflow()
+                || hand.len() > self.st.hand.len()
+                || new_deck.len() > self.st.deck.len()
+                || hand.iter().any(|&c| c >= NONE8 as u16)
+                || new_deck.iter().any(|&c| c >= NONE8 as u16)
+            {
+                self.promote_pools_to_overflow();
+                let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
+                p.hand = hand.clone();
+                p.deck = new_deck;
+            } else {
+                for (i, &c) in hand.iter().enumerate() {
+                    self.st.hand[i] = c as u8;
+                }
+                self.st.hand_len = hand.len() as u8;
+                for (i, &c) in new_deck.iter().enumerate() {
+                    self.st.deck[i] = c as u8;
+                }
+                self.st.deck_len = new_deck.len() as u8;
+            }
+            if !hand.is_empty() && !self.round.supports.is_empty() {
+                self.check_support_upgrades(&hand)?;
+            }
+            if self.round.hosted_audition {
+                self.fire_phase(PhaseKind::StartPlay, EVT_NONE)?;
+            }
+            self.fire_phase(PhaseKind::ExamStartTurn, EVT_NONE)?;
+            self.fire_phase(PhaseKind::ExamTurnTimer, EVT_NONE)?;
+            self.fire_phase(PhaseKind::StartExamPlay, EVT_NONE)?;
+            Ok(())
+        })();
+        self.st.in_turn_start = false;
+        res
+    }
+
+    #[inline(always)]
+    pub fn deck_audit_flags(&self) -> u8 {
+        self.observer.deck_audit_flags()
+    }
+
+    #[inline(always)]
+    pub fn clear_deck_audit(&mut self) {
+        self.observer.clear_deck_audit();
+    }
+
+    #[inline(always)]
+    pub fn set_boundary_card_score(&mut self, v: i32) {
+        self.st.boundary_card_score = v;
+    }
+
+    #[inline]
+    pub(crate) fn card_stats_wire(&mut self, c: u16) -> Result<crate::CardCosts, FastErr> {
+        let saved_rng = self.st.rng;
+        let res = self.card_stats(c);
+        self.st.rng = saved_rng;
+        let (st, _) = res?;
+        Ok(crate::CardCosts {
+            stamina: st.stamina,
+            blockable: st.blockable,
+            force: st.stamina - st.blockable,
+            review: st.review,
+            concentration: st.concentration,
+            full_power: st.full_power,
+            aggressive: st.aggressive,
+            good: st.good,
+            excellent: st.excellent,
+            fixed_by: (st.fixed_by != NONE16).then_some(st.fixed_by as usize),
+        })
+    }
+
+    pub(crate) fn play_card_wire(&mut self, index: usize, recorded: bool) -> FR {
+        self.play_card_inner(index, false, false, recorded)
+    }
+
+    pub(crate) fn end_turn_wire(&mut self, automatic: bool, user_initiated: bool) -> FR {
+        self.end_turn(automatic, user_initiated)
+    }
+
+    pub(crate) fn use_drink_wire(&mut self, slot: usize) -> FR {
+        self.use_drink(slot)
+    }
+
+    /// Execute an item's master exam effects directly on `SimCore` (for audit `op: "item"`).
+    pub(crate) fn use_item_wire(&mut self, id: &str) -> FR {
+        let master = std::sync::Arc::clone(&self.master);
+        let effs: Vec<u16> = master
+            .item_effects(id)
+            .into_iter()
+            .filter_map(|row| master.effect_index(s(&row["id"])).map(|i| i as u16))
+            .collect();
+        for eidx in effs {
+            self.apply_effect_idx(eidx, NONE16)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn parameter_multiplier(&self) -> f32 {
+        let mut mul = 1.0f32;
+        if self.has_layer(StatusKind::parameterBuff) {
+            mul += p(self.round.settings.parameter_buff_permil)
+                + p(self.layer_val(StatusKind::parameterBuffAdditive));
+        }
+        if self.has_layer(StatusKind::parameterBuffPerTurn) {
+            mul += self.layer_turns(StatusKind::parameterBuffPerTurn) as f32 * 0.1;
+        }
+        let debuff = if self.has_layer(StatusKind::parameterDebuff) {
+            (1.0 - p(self.round.settings.gimmick_parameter_debuff_permil)).max(0.0)
+        } else {
+            1.0
+        };
+        let stance = match self.st.stance_ty {
+            1 => 1.0 + p(if self.st.stance_step >= 2 {
+                self.round.settings.concentration_lesson_value_multiple_permil2
+            } else {
+                self.round.settings.concentration_lesson_value_multiple_permil1
+            }),
+            2 => 1.0 - p(if self.st.stance_step >= 2 {
+                self.round.settings.preservation_lesson_value_multiple_permil2
+            } else {
+                self.round.settings.preservation_lesson_value_multiple_permil1
+            }),
+            3 => 1.0 + p(self.round.settings.full_power_lesson_value_multiple_permil),
+            4 => 1.0 - p(self.round.settings.over_preservation_lesson_value_multiple_permil),
+            _ => 1.0,
+        };
+        mul * debuff * stance
     }
 
     #[inline]

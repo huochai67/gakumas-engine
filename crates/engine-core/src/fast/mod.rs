@@ -20,6 +20,6 @@ pub use observer::{
 pub use select::{
     pick_auto_deck_hold, AutoSelect, CapturedSelect, EndgameCaptureSelect, ExplicitQueueSelect,
     HistoryReplaySelect, LiveSamplingSelect, LiveSelectFn, SelectCand, SelectDriver, SelectMeta,
-    SelectOutcome,
+    SelectOutcome, SilentHostedSelect, WireSelectMode,
 };
 pub use state::{FastEngine, SimCore};
