@@ -518,6 +518,11 @@ impl FastEngine {
         self.st.unsupported
     }
 
+    #[inline(always)]
+    pub fn set_strict_select_replay(&mut self, v: bool) {
+        self.st.strict_select_replay = v;
+    }
+
     /// Attempt to compile & import an existing `Engine` snapshot into a zero-alloc `FastEngine`.
     /// Returns `None` if the board uses audit mode, custom selectors, future_deck, or exotic features.
     pub fn try_from_engine(e: &Engine) -> Option<Self> {
@@ -724,6 +729,10 @@ impl FastEngine {
         // Import physical cards + pre-resolve static customizes into FastCard & FastRound::custom_play_links!
         for (ci, card_arc) in e.cards.iter().enumerate() {
             let card = card_arc.as_ref();
+            if card.id().is_empty() && e.x.spare_search_cards.contains(&ci) {
+                st.cards[ci] = FastCard::default();
+                continue;
+            }
             let fidx = e.master.form_of(card).ok_or_else(|| format!("card form {}", card.id()))?;
             let form = &fm_ref.forms[fidx];
             if (form.flags & FORM_HAS_UNRESOLVED) != 0 {
@@ -1071,7 +1080,6 @@ impl FastEngine {
                 grows_start,
                 grows_len,
                 default_charges: -1,
-                default_turns: 0,
                 per_turn_limit: r.per_turn_limit as i8,
                 clauses_start: cl_start,
                 clauses_len: cl_len,

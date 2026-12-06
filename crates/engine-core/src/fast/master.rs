@@ -653,7 +653,6 @@ pub(crate) struct FastEnchantDef {
     pub grows_start: u32,
     pub grows_len: u16,
     pub default_charges: i16, // -1 = unlimited
-    pub default_turns: i16,   // 0 = none
     pub per_turn_limit: i8,
     pub clauses_start: u32,
     pub clauses_len: u16,
@@ -994,7 +993,6 @@ impl FastMaster {
             let grows_len = (enchant_grows.len() as u32 - grows_start) as u16;
             let limit_raw = n(&row["triggerCount"]);
             let default_charges = if limit_raw > 0 { limit_raw as i16 } else { -1 };
-            let default_turns = n(&row["effectTurn"]) as i16;
             let (watch, watch_attr) = infer_watch(tid, id);
             enchants.push(FastEnchantDef {
                 trigger_idx,
@@ -1010,7 +1008,6 @@ impl FastMaster {
                 grows_start,
                 grows_len,
                 default_charges,
-                default_turns,
                 per_turn_limit: 0,
                 clauses_start: c_start,
                 clauses_len: c_len,

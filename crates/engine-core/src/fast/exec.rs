@@ -2132,7 +2132,7 @@ impl FastEngine {
         if encore { flags |= ENC_ENCORE; }
         if card != NONE8 { flags |= ENC_CARD_PROVIDED; }
         let charges = if charges_override != 0 { charges_override } else { def.default_charges };
-        let turns = if effect_turn > 0 { effect_turn } else { def.default_turns };
+        let turns = effect_turn;
         let expires = if turns > 0 {
             let early = !self.st.in_turn_end
                 && (self.st.in_turn_boundary || self.st.in_turn_start || self.st.turn_start_stance_trans);

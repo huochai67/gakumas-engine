@@ -2249,6 +2249,13 @@ pub fn gnrpa_solve_board(
     gnrpa_solve_board_filtered(base, budget_ms, threads, level, inner_iter, seed, None)
 }
 
+/// Direct bounded exhaustive endgame DFS entry point (returns `(best_score, visited_nodes, proven)`).
+pub fn endgame_solve_board(base: &Engine, budget_ms: u64, threads: usize) -> (i32, u64, bool) {
+    let deadline = Instant::now() + Duration::from_millis(budget_ms.max(10));
+    let (line, nodes, proven) = endgame::solve(base, deadline, None, threads.clamp(1, 32));
+    (line.rank.score, nodes, proven)
+}
+
 /// Same as `gnrpa_solve_board`, restricting the root move to `root_filter` when provided.
 pub fn gnrpa_solve_board_filtered(
     base: &Engine,

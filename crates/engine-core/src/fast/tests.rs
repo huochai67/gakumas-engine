@@ -2,10 +2,13 @@
 //! and review items R1–R12.
 use super::exec::FastErr;
 use super::gnrpa::{gnrpa_solve_fast_engine, FastRank};
-use super::state::{FastEngine, MAX_CARDS};
+use super::state::{FastEngine, FastState, MAX_CARDS};
 use crate::search::gnrpa_solve_board_filtered;
 use crate::{data, Cell, Drink, Engine, Master};
 use std::sync::Arc;
+
+// Phase 0 guardrail: lock `FastState` stack footprint to stay L1-resident (<= 7 KiB).
+const _: () = assert!(std::mem::size_of::<FastState>() <= 7168);
 
 fn empty_tables() -> Cell {
     let mut tables = data!({});
@@ -587,4 +590,125 @@ fn r12_engine_set_status_value_matches_between_audit_and_non_audit() {
         e_audit.status_turns("parameterBuff"),
         "non-audit Engine must preserve total parameterBuff turns identically to audit mode"
     );
+}
+
+/// Phase 0 synthetic differential fuzz: exercises stances, buffs, drinks, enchants, timers,
+/// card creation, random search, growth, and Select prompts across multiple seeds, asserting
+/// step-by-step exact parity between `FastEngine` and `Engine`.
+#[test]
+fn p0_synthetic_differential_fuzz_matches_engine_step_by_step() {
+    let mut tables = empty_tables();
+    tables["ProduceExamTrigger"] = data!([
+        {"id": "t_end", "phaseTypes": ["ProduceExamPhaseType_ExamEndTurn"]},
+        {"id": "t_play", "phaseTypes": ["ProduceExamPhaseType_ExamCardPlayAfter"]}
+    ]);
+    tables["ProduceCardSearch"] = data!([
+        {"id": "s_deck_rnd", "cardPositionType": "ProduceCardPositionType_Deck", "orderType": "ProduceCardSearchOrderType_Random", "limitCount": 2},
+        {"id": "s_hand", "cardPositionType": "ProduceCardPositionType_Hand"},
+        {"id": "s_deck_all", "cardPositionType": "ProduceCardPositionType_DeckAll"}
+    ]);
+    tables["ProduceCardGrowEffect"] = data!([
+        {"id": "g_les", "effectType": "LessonAdd", "value": 4}
+    ]);
+    tables["ProduceExamStatusEnchant"] = data!([
+        {"id": "enc_end", "produceExamTriggerId": "t_end", "produceExamEffectIds": ["ef_blk"], "triggerCount": 0, "effectTurn": 3},
+        {"id": "enc_play", "produceExamTriggerId": "t_play", "produceExamEffectIds": ["ef_rev"], "triggerCount": 2, "effectTurn": -1}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ef_les", "effectType": "ProduceExamEffectType_ExamLesson", "effectValue1": 12, "effectCount": 1},
+        {"id": "ef_blk", "effectType": "ProduceExamEffectType_ExamBlock", "effectValue1": 5},
+        {"id": "ef_rev", "effectType": "ProduceExamEffectType_ExamReview", "effectValue1": 3},
+        {"id": "ef_conc", "effectType": "ProduceExamEffectType_ExamLessonBuff", "effectValue1": 4},
+        {"id": "ef_aggr", "effectType": "ProduceExamEffectType_ExamCardPlayAggressive", "effectValue1": 3},
+        {"id": "ef_pb", "effectType": "ProduceExamEffectType_ExamParameterBuff", "effectValue1": 1, "effectTurn": 2},
+        {"id": "ef_draw", "effectType": "ProduceExamEffectType_ExamCardDraw", "effectValue1": 1},
+        {"id": "ef_stance_c", "effectType": "ProduceExamEffectType_ExamConcentration", "effectValue1": 1},
+        {"id": "ef_stance_p", "effectType": "ProduceExamEffectType_ExamPreservation", "effectValue1": 1},
+        {"id": "ef_fpp", "effectType": "ProduceExamEffectType_ExamFullPowerPoint", "effectValue1": 5},
+        {"id": "ef_enc_end", "effectType": "ProduceExamEffectType_ExamStatusEnchant", "produceExamStatusEnchantId": "enc_end"},
+        {"id": "ef_enc_play", "effectType": "ProduceExamEffectType_ExamStatusEnchant", "produceExamStatusEnchantId": "enc_play"},
+        {"id": "ef_grow", "effectType": "ProduceExamEffectType_ExamAddGrowEffect", "produceCardSearchId": "s_deck_all", "produceCardGrowEffectIds": ["g_les"]},
+        {"id": "ef_create", "effectType": "ProduceExamEffectType_ExamCardCreateId", "targetProduceCardId": "c_hit", "pickCountMin": 1, "pickCountMax": 1, "movePositionType": "ProduceCardMovePositionType_Hand"},
+        {"id": "ef_sel_hold", "effectType": "ProduceExamEffectType_ExamCardMove", "produceCardSearchId": "s_deck_rnd", "movePositionType": "ProduceCardMovePositionType_Hold", "pickRangeType": "Select", "pickCountMin": 0, "pickCountMax": 1, "effectCount": 1},
+        {"id": "ef_timer", "effectType": "ProduceExamEffectType_ExamEffectTimer", "effectTurn": 2, "chainProduceExamEffectIds": ["ef_les"]}
+    ]);
+    tables["ProduceDrink"] = data!([
+        {"id": "dr_draw_sel", "produceDrinkEffectIds": ["ef_draw", "ef_sel_hold"]},
+        {"id": "dr_buff", "produceDrinkEffectIds": ["ef_pb", "ef_fpp"]}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_hit", "category": "ActiveSkill", "stamina": 2, "playEffects": [{"produceExamEffectId": "ef_les"}, {"produceExamEffectId": "ef_aggr"}]},
+        {"id": "c_buf", "category": "MentalSkill", "stamina": 1, "playEffects": [{"produceExamEffectId": "ef_conc"}, {"produceExamEffectId": "ef_blk"}, {"produceExamEffectId": "ef_enc_end"}]},
+        {"id": "c_stance", "category": "MentalSkill", "stamina": 1, "playEffects": [{"produceExamEffectId": "ef_stance_c"}, {"produceExamEffectId": "ef_fpp"}, {"produceExamEffectId": "ef_grow"}]},
+        {"id": "c_pres", "category": "MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_stance_p"}, {"produceExamEffectId": "ef_enc_play"}, {"produceExamEffectId": "ef_timer"}]},
+        {"id": "c_mk", "category": "ActiveSkill", "stamina": 1, "playEffects": [{"produceExamEffectId": "ef_create"}, {"produceExamEffectId": "ef_les"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "holdLimit": 2, "fullPowerAutoEntry": 10}));
+
+    let mut prng = 0x5eed_c0de_1234_5678u64;
+    let next_u64 = |s: &mut u64| {
+        let mut x = *s;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *s = x;
+        x
+    };
+
+    for trial in 0..16u32 {
+        let mut cfg = data!({
+            "randomState": 1000u32 + trial * 7919,
+            "turnTargets": ["vocal", "dance", "visual", "vocal", "dance", "visual"],
+            "turnPermils": [1000, 1200, 1500, 1000, 1300, 2000],
+            "attributePermils": {"vocal": 1500, "dance": 1200, "visual": 1000},
+            "turnEndStaminaRecovery": 2
+        });
+        let mut eng = Engine::empty(master.clone(), &mut cfg);
+        eng.turn = 1;
+        eng.limit_turn = 6;
+        eng.play_per_turn = 1;
+        eng.draw_per_turn = 3;
+        eng.stamina = 20;
+        eng.max_stamina = 20;
+        eng.drinks.push(Drink::new(data!("dr_draw_sel")).unwrap());
+        eng.drinks.push(Drink::new(data!("dr_buff")).unwrap());
+        let ids = ["c_hit", "c_buf", "c_stance", "c_pres", "c_mk", "c_hit", "c_buf", "c_stance", "c_hit"];
+        for (idx, cid) in ids.iter().enumerate() {
+            let c = eng.add_card(data!({"id": *cid}));
+            if idx < 3 { eng.pools.hand.push(c); } else { eng.pools.deck.push(c); }
+        }
+
+        let mut fast = FastEngine::try_from_engine(&eng).expect("synthetic board must import");
+        fast.set_strict_select_replay(true);
+
+        let mut acts_buf = [0i32; 28];
+        let mut sels = Vec::new();
+        for step_idx in 0..64 {
+            assert_eq!(fast.is_finished(), eng.is_finished(), "trial={trial} step={step_idx} finished");
+            if fast.is_finished() { break; }
+            let (n_act, _) = fast.legal_actions(&mut acts_buf, None);
+            assert!(n_act > 0);
+            let act = acts_buf[(next_u64(&mut prng) as usize) % n_act];
+            let f_res = fast.step_recording_selects(act, &mut sels);
+            let e_res = eng.step_with_selects(act, sels.clone());
+            match (&f_res, &e_res) {
+                (Ok(()), Ok(())) => {}
+                (Err(FastErr::ScoreLimit), Err(msg)) if msg == crate::SCORE_LIMIT => {}
+                _ => panic!("trial={trial} step={step_idx} act={act} res mismatch: fast={f_res:?} eng={e_res:?}"),
+            }
+            assert_eq!(fast.score_of(), eng.score_of(), "trial={trial} step={step_idx} score");
+            assert_eq!(fast.stamina(), eng.stamina, "trial={trial} step={step_idx} stamina");
+            assert_eq!(fast.block(), eng.block, "trial={trial} step={step_idx} block");
+            assert_eq!(fast.stance(), (eng.stance.ty as i8, eng.stance.step as i8), "trial={trial} step={step_idx} stance");
+            assert_eq!(fast.turn(), eng.turn, "trial={trial} step={step_idx} turn");
+            assert_eq!(fast.rng(), eng.rng, "trial={trial} step={step_idx} rng");
+            assert_eq!(fast.hand_len(), eng.pools.hand.len(), "trial={trial} step={step_idx} hand_len");
+            assert_eq!(fast.deck_len(), eng.pools.deck.len(), "trial={trial} step={step_idx} deck_len");
+            assert_eq!(fast.grave_len(), eng.pools.grave.len(), "trial={trial} step={step_idx} grave_len");
+            assert_eq!(fast.lost_len(), eng.pools.lost.len(), "trial={trial} step={step_idx} lost_len");
+            assert_eq!(fast.hold_len(), eng.pools.hold.len(), "trial={trial} step={step_idx} hold_len");
+        }
+        assert!(fast.is_finished() && eng.is_finished(), "trial={trial} should finish");
+        assert_eq!(fast.score_of(), eng.score_of(), "trial={trial} terminal score");
+    }
 }
