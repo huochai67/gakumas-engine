@@ -468,6 +468,7 @@ impl Status {
             ""
         }
     }
+    #[cfg(test)]
     pub(crate) fn matches_search_id(&self, v: &Cell) -> bool {
         match &self.search_id {
             SearchId::Null => v.is_null(),
@@ -475,6 +476,7 @@ impl Status {
             SearchId::Other(raw) => raw == v,
         }
     }
+    #[cfg(test)]
     pub(crate) fn turns_non_null(&self) -> bool {
         self.turns_non_null
     }
@@ -570,11 +572,6 @@ impl Status {
         self.canonical(Slot::TurnStartGrant);
         self.set_flag(Slot::TurnStartGrant, false);
         true
-    }
-    pub(crate) fn metamorphose(&mut self) {
-        self.canonical(Slot::Kind);
-        self.kind = Name::Known(Kind::metamorphoseAfter);
-        self.set_turns(999);
     }
 }
 
@@ -695,101 +692,6 @@ impl StatusList {
         } else {
             f(self.deref_mut())
         }
-    }
-    #[inline]
-    pub(crate) fn update_first_k(
-        &mut self,
-        kind: Kind,
-        pred: impl FnMut(&Status) -> bool,
-        edit: impl FnOnce(&mut Status),
-    ) -> bool {
-        if !self.has_k(kind) {
-            return false;
-        }
-        let Some(i) = self.0.rows.iter().position(pred) else {
-            return false;
-        };
-        self.update_k(kind, |rows| edit(&mut rows[i]));
-        true
-    }
-    #[inline]
-    pub(crate) fn update_last_k(
-        &mut self,
-        kind: Kind,
-        pred: impl FnMut(&Status) -> bool,
-        edit: impl FnOnce(&mut Status),
-    ) -> bool {
-        if !self.has_k(kind) {
-            return false;
-        }
-        let Some(i) = self.0.rows.iter().rposition(pred) else {
-            return false;
-        };
-        self.update_k(kind, |rows| edit(&mut rows[i]));
-        true
-    }
-    pub(crate) fn update_first_of_kind(
-        &mut self,
-        key: &str,
-        pred: impl FnMut(&Status) -> bool,
-        edit: impl FnOnce(&mut Status),
-    ) -> bool {
-        let Some(i) = self.0.rows.iter().position(pred) else {
-            return false;
-        };
-        self.update_kind(key, |rows| edit(&mut rows[i]));
-        true
-    }
-    pub(crate) fn update_last_of_kind(
-        &mut self,
-        key: &str,
-        pred: impl FnMut(&Status) -> bool,
-        edit: impl FnOnce(&mut Status),
-    ) -> bool {
-        let Some(i) = self.0.rows.iter().rposition(pred) else {
-            return false;
-        };
-        self.update_kind(key, |rows| edit(&mut rows[i]));
-        true
-    }
-    pub(crate) fn retain_kind(&mut self, key: &str, mut keep: impl FnMut(&Status) -> bool) {
-        let Some(first) = self.0.rows.iter().position(|s| !keep(s)) else {
-            return;
-        };
-        let mut i = 0;
-        self.update_kind(key, |rows| {
-            rows.retain(|s| {
-                let retain = i < first || (i > first && keep(s));
-                i += 1;
-                retain
-            });
-        });
-    }
-    pub(crate) fn tick_and_retain(&mut self, turn: i32) {
-        let ticks = |x: &Status| x.ticks_on_grant() || x.granted_turn() != turn;
-        let morphs = |x: &Status| x.is_k(Kind::metamorphoseBefore) && x.turns() <= 0;
-        let any_change = self.0.rows.iter().any(|x| ticks(x) || morphs(x) || x.turns() <= 0);
-        if !any_change {
-            return;
-        }
-        let store = Arc::make_mut(&mut self.0);
-        for x in &mut store.rows {
-            if ticks(x) {
-                x.set_turns(x.turns() - 1);
-            }
-            if morphs(x) {
-                x.metamorphose();
-            }
-        }
-        store.rows.retain(|x| x.turns() > 0);
-        let mut mask = MASK_VALID;
-        for row in &store.rows {
-            if let Name::Known(k) = row.kind {
-                mask |= k.bit();
-            }
-        }
-        store.present_mask = mask;
-        store.index.take();
     }
     pub(crate) fn reset_from(&mut self, src: &Self) {
         if Arc::ptr_eq(&self.0, &src.0) {
@@ -935,12 +837,6 @@ impl StatusList {
     pub(crate) fn find_mut(&mut self, f: impl FnMut(&Status) -> bool) -> Option<&mut Status> {
         let i = self.iter().position(f)?;
         Some(&mut self[i])
-    }
-    pub(crate) fn through_last_mut(&mut self, f: impl FnMut(&Status) -> bool) -> &mut [Status] {
-        match self.iter().rposition(f) {
-            Some(i) => &mut self[..=i],
-            None => &mut [],
-        }
     }
     pub fn retain(&mut self, mut keep: impl FnMut(&Status) -> bool) {
         let Some(first) = self.iter().position(|s| !keep(s)) else {

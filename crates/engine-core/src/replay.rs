@@ -60,9 +60,6 @@ impl History {
             indexes: indexes.into_boxed_slice(),
         }))
     }
-    pub(crate) fn is_null(&self) -> bool {
-        matches!(self, Self::Absent)
-    }
     pub(crate) fn recorded(&self) -> bool {
         matches!(self, Self::Actions(_))
     }
@@ -87,34 +84,6 @@ impl History {
                 .map_or_else(|| "null".to_owned(), |(tag, _)| tag.to_string()),
             _ => "null".to_owned(),
         }
-    }
-}
-impl Engine {
-    pub(crate) fn consume_history(&mut self, expected: i32) -> R<&[usize]> {
-        let cursor = self.x.native_history_cursor as usize;
-        let row = match &self.x.history_actions {
-            History::Actions(actions) => actions.rows.get(cursor).map(|(tag, end)| {
-                let start = cursor.checked_sub(1).map_or(0, |i| actions.rows[i].1);
-                (tag, &actions.indexes[start..*end])
-            }),
-            _ => None,
-        };
-        if !self.x.native_history_ended {
-            if let Some((Tag::Number(n), indexes)) = row {
-                if *n == i64::from(expected) {
-                    self.x.native_history_cursor = self.x.native_history_cursor.wrapping_add(1);
-                    return Ok(indexes);
-                }
-            }
-        }
-        self.x.native_history_ended = true;
-        if expected == 4 {
-            return Ok(&[]);
-        }
-        let actual = row.map_or_else(|| "null".to_owned(), |(tag, _)| tag.to_string());
-        Err(format!(
-            "native replay action {cursor}: expected {expected}, got {actual}"
-        ))
     }
 }
 

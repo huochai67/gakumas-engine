@@ -2,7 +2,7 @@
 //! Split the public roots, not the clock: every worker has the same deadline. Only a completed
 //! forest is a proof.
 use super::*;
-use crate::fast::{CapturedSelect, EndgameCaptureSelect, NoopObserver, SimCore};
+use crate::sim::{CapturedSelect, EndgameCaptureSelect, NoopObserver, SimCore};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,11 +28,6 @@ impl Hasher for PairHasher {
 }
 type ExactTt = HashMap<(u64, u64), (i32, u8), BuildHasherDefault<PairHasher>>;
 
-// Retained as a no-op hook for legacy `Engine::pick_cards` until Phase 5 retires it.
-pub(crate) fn capture(_e: &Engine, _candidates: &[C], _min: i32, _max: i32, _effect: &Cell) -> bool {
-    false
-}
-
 struct Walk {
     deadline: Option<Instant>,
     cap: u64,
@@ -48,7 +43,7 @@ struct Walk {
     tt: ExactTt,
 }
 /// Soundly prune duplicate legal actions at a single decision node on `SimCore`.
-pub(super) fn dedup_equivalent_actions_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+pub(super) fn dedup_equivalent_actions_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
     b: &SimCore<O, S>,
     actions: &mut Vec<i32>,
 ) {
@@ -252,7 +247,7 @@ pub(super) fn solve(base: &Engine, deadline: Instant, root_filter: Option<&[i32]
     forest(base, Some(deadline), 8_000_000, root_filter, threads, false)
 }
 
-pub(super) fn solve_sim<S: crate::fast::SelectDriver>(
+pub(super) fn solve_sim<S: crate::sim::SelectDriver>(
     base: &SimCore<NoopObserver, S>,
     deadline: Instant,
     root_filter: Option<&[i32]>,
@@ -286,7 +281,7 @@ pub(super) fn fixed_before(base: &Engine, cap: u64, deadline: Instant, root_filt
 }
 
 /// Bounded single-worker DFS directly on a `SimCore` (avoids `Engine -> SimCore` conversion).
-pub(super) fn fixed_before_sim<S: crate::fast::SelectDriver>(
+pub(super) fn fixed_before_sim<S: crate::sim::SelectDriver>(
     base: &SimCore<NoopObserver, S>,
     cap: u64,
     deadline: Instant,
@@ -298,7 +293,7 @@ pub(super) fn fixed_before_sim<S: crate::fast::SelectDriver>(
 }
 
 /// Prove a public endgame directly on a `SimCore`.
-pub(super) fn solve_public_sim<S: crate::fast::SelectDriver>(
+pub(super) fn solve_public_sim<S: crate::sim::SelectDriver>(
     base: &SimCore<NoopObserver, S>,
     deadline: Instant,
     root_filter: Option<&[i32]>,

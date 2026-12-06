@@ -1612,6 +1612,41 @@ impl FastMaster {
             effect_meta.push(meta);
         }
 
+        // Reserve one trailing Unsupported effect slot for unresolved card playEffect links.
+        let unresolved_effect_idx = effects.len() as u16;
+        effects.push(FastEffect {
+            op: EffectOp::Unsupported,
+            v1: 0,
+            v2: 0,
+            count: 0,
+            lesson_count: 1,
+            turns: 0,
+            non_lesson_source: true,
+            search_idx: NONE16,
+            enchant_idx: NONE16,
+            status_val_fallback: 0,
+            status_turn_fallback: 0,
+            move_pos: MovePos::Default,
+            pick_is_select: false,
+            pick_is_random: false,
+            pick_is_all: false,
+            pick_shortage: false,
+            pick_min: 0,
+            pick_max: 0,
+            pick_ref_search: NONE16,
+            chain_start: 0,
+            chain_len: 0,
+            grow_start: 0,
+            grow_len: 0,
+            create_start: 0,
+            create_len: 0,
+        });
+        effect_meta.push(FastEffectMeta {
+            effect_type_id: 0,
+            groups_start: 0,
+            groups_len: 0,
+        });
+
         // 5. Compile Forms
         let mut forms = Vec::with_capacity(card_rows.len());
         let mut form_ids: Vec<std::sync::Arc<str>> = Vec::with_capacity(card_rows.len());
@@ -1650,19 +1685,23 @@ impl FastMaster {
             let plays_start = play_links.len() as u32;
             let mut has_unresolved = false;
             for pe in arr(&row["playEffects"]) {
+                let tid = s(&pe["produceExamTriggerId"]);
+                let tidx = if tid.is_empty() {
+                    NONE16
+                } else {
+                    master.trigger_index(tid).map_or(NONE16, |i| i as u16)
+                };
                 if let Some(eidx) = master.effect_index(s(&pe["produceExamEffectId"])) {
-                    let tid = s(&pe["produceExamTriggerId"]);
-                    let tidx = if tid.is_empty() {
-                        NONE16
-                    } else {
-                        master.trigger_index(tid).map_or(NONE16, |i| i as u16)
-                    };
                     play_links.push(FastPlayLink {
                         effect_idx: eidx as u16,
                         trigger_idx: tidx,
                     });
                 } else {
                     has_unresolved = true;
+                    play_links.push(FastPlayLink {
+                        effect_idx: unresolved_effect_idx,
+                        trigger_idx: tidx,
+                    });
                 }
             }
             let plays_len = (play_links.len() as u32 - plays_start) as u16;
@@ -1968,7 +2007,7 @@ impl FastMaster {
                 let row = master.form_row(fi);
                 let id = s(&row["id"]);
                 let up = crate::n(&row["upgradeCount"]);
-                if crate::pools::matches_form_static(master, sv, id, up) {
+                if crate::master_views::matches_form_static(master, sv, id, up) {
                     words[fi >> 6] |= 1u64 << (fi & 63);
                 }
             }

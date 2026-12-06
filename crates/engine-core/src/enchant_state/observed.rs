@@ -128,17 +128,17 @@ mod tests {
         let mut ledger = ObservedEncores::default();
         let mut b = screen(&pre, 3, false);
         ledger.reconcile(&mut b, Some((&pre, 0)));
-        b.tick_phase("ProduceExamPhaseType_ExamPlayTurnCountInterval", Default::default()).unwrap();
+        b.tick_triggers("ProduceExamPhaseType_ExamPlayTurnCountInterval", &crate::Cell::Null).unwrap();
         let paid = b.score_of();
         assert!(paid > 0);
         assert_eq!(b.enchantments.len(), 1); // forced owner did not buy a second subscription
         let mut later = screen(&pre, 2, false); // no usable shadow, same turn
         ledger.reconcile(&mut later, None);
-        later.tick_phase("ProduceExamPhaseType_ExamPlayTurnCountInterval", Default::default()).unwrap();
+        later.tick_triggers("ProduceExamPhaseType_ExamPlayTurnCountInterval", &crate::Cell::Null).unwrap();
         assert_eq!(later.score_of(), 0);
         assert_eq!(later.enchantments[0].remaining_uses(), Some(2));
         later.turn += 1;
-        later.tick_phase("ProduceExamPhaseType_ExamPlayTurnCountInterval", Default::default()).unwrap();
+        later.tick_triggers("ProduceExamPhaseType_ExamPlayTurnCountInterval", &crate::Cell::Null).unwrap();
         assert_eq!(later.score_of(), paid);
     }
 

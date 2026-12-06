@@ -21,10 +21,10 @@ gakumas-engine/
 ├── scripts/
 │   └── gkbench_watch.py        # 评测查询、成绩对比与回放辅助脚本
 └── crates/
-    ├── engine-core/            # 考试状态机、MasterPack (.gkmp) 编译/加载、GKNet 推理、Seedlock/ISMCTS/GNRPA 求解器
-    ├── engine-corpus/          # .gkc Zstd 语料容器、ProduceHistory protobuf 解码、开局提取与严格审计
+    ├── engine-core/            # 单内核 SimCore<O, S> 考试状态机（sim/ + wire 兼容门面）、MasterPack (.gkmp)、GKNet 推理、Seedlock/ISMCTS/GNRPA/Exact-DFS 求解器
+    ├── engine-corpus/          # .gkc Zstd 语料容器、ProduceHistory protobuf 解码、开局提取与严格审计（直连 SimCore<AuditObserver, HistoryReplaySelect>）
     ├── engine-bench/           # gakumas-bench 盲牌评测套件（本地 Judge、策略调度、Oracle/对比器、Hosted 客户端）
-    ├── engine-ffi/             # C ABI 动态库 (cdylib: gakumas_engine)
+    ├── engine-ffi/             # C ABI 动态库 (cdylib: gakumas_engine，热路径直连 SimCore)
     └── engine-cli/             # 统一命令行工具 `gakumas`
 ```
 
@@ -123,7 +123,9 @@ cargo test --release --workspace
 
 ---
 
-## 引擎性能实测
+## 引擎架构与性能实测
+
+全仓库采用单一规则内核 **`SimCore<O: SimObserver, S: SelectDriver>`**（`crates/engine-core/src/sim/`），以编译期零成本泛型参数区分热路径与审计/交互模式（`FastEngine = SimCore<NoopObserver, AutoSelect>`、`FastState = 6,672 B` 常驻 L1 缓存、冷溢出态 `Option<Box<OverflowState>>` 零容量上限），并通过 `wire.rs`（`WireOverlay` + `WireSelectMode`）对外提供无损 JSON/线协议 `Engine` 兼容门面，仓库内不再保留任何第二份规则执行器。
 
 测试环境：Intel Core i7-13700HX（16C / 24T）、Windows x64、Rust release 构建。
 
@@ -133,18 +135,26 @@ cargo test --release --workspace
 |---|---|
 | 规则包 `.gkmp` | **0.25 MiB**（冷加载 ~50–79 ms） |
 | 全量 22,845 条无损归档（`examcapture-full.gkc`） | 原始 **91,466.26 MiB（~89.3 GiB）→ 715.59 MiB（127.8×）**，索引冷开 **51.3 ms** |
-| 全量 22,845 条严格审计（`-j 24`） | **`22,845 / 22,845 clean EXACT`**，耗时 **195.16 s（117.1 cap/s）** |
-| 571 条精简归档（`.gkc --compact`） | **11.47 MiB / 1 文件**，严格审计 **2.58 s（221.3 cap/s，`571/571 clean EXACT`）** |
+| 全量 22,845 条严格审计（`-j 24`） | **`22,845 / 22,845 clean EXACT`**，耗时 **179.32 s（127.4 cap/s）** |
+| 571 条精简归档（`.gkc --compact`） | **11.47 MiB / 1 文件**，严格审计 **2.24 s（254.6 cap/s，`571/571 clean EXACT`）** |
 | 571 条纯净开局包 `.gko` | **0.64 MiB**（3.46 s 提取，0 跳过） |
 
-### 多线程仿真吞吐（`bench`，8 开局，53,600 动作/轮）
+### `SimCore` 核心吞吐基准（`scripts/bench_simcore.ps1`，6 大流派 HIF 本战下半场）
+
+| 基准项 | 1T | 24T / 16T | 备注 |
+|---|---:|---:|---|
+| 纯 Rollout（`FastEngine`） | **1.46 M act/s** | **19.51 M act/s**（24T） | `FastState = 6,672 B`，均值活跃拷贝 `2.56 KiB` |
+| GNRPA（500 ms/局均值） | **1.61 M act/s** | **19.53 M act/s**（24T） | 零堆分配策略表 |
+| 尾局精确 DFS（末 2 回合） | — | **13.30 M nodes/s**（16T） | 128-bit 语义 `ExactTt`，4/6 完证 |
+
+### 多线程仿真吞吐（`gakumas bench`，8 开局，53,600 动作/轮）
 
 | 线程数 | `fork+step` (act/s) | `fork+line` (act/s) |
 |---:|---:|---:|
-| 1 | 81,626 | 92,905 |
-| 6 | 346,217 | 428,032 |
-| 12 | 555,246 | 719,347 |
-| 24 | **728,892** | **985,319** |
+| 1 | 2,658,743 | 2,969,315 |
+| 6 | 8,051,433 | 7,938,271 |
+| 12 | 13,710,544 | 11,686,216 |
+| 24 | **14,464,984** | **15,018,633** |
 
 ---
 

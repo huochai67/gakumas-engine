@@ -458,9 +458,9 @@ impl NnVocab {
     }
 
     #[inline]
-    pub(crate) fn card_features_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    pub(crate) fn card_features_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         &self,
-        sim: &mut crate::fast::SimCore<O, S>,
+        sim: &mut crate::sim::SimCore<O, S>,
         c: u16,
         playable: bool,
     ) -> (u16, [f32; CARD_FEAT_DIM]) {
@@ -484,9 +484,9 @@ impl NnVocab {
     }
 
     #[inline]
-    pub(crate) fn ench_vocab_id_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    pub(crate) fn ench_vocab_id_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         &self,
-        sim: &crate::fast::SimCore<O, S>,
+        sim: &crate::sim::SimCore<O, S>,
         is_opening: bool,
         def_idx: u16,
     ) -> Option<u16> {
@@ -502,8 +502,8 @@ impl NnVocab {
         }
     }
 
-    pub(crate) fn global_features_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
-        sim: &crate::fast::SimCore<O, S>,
+    pub(crate) fn global_features_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
+        sim: &crate::sim::SimCore<O, S>,
     ) -> [f32; GLOBAL_DIM] {
         use crate::status::Kind as SK;
         let mut g = [0.0f32; GLOBAL_DIM];
@@ -650,9 +650,9 @@ impl NnVocab {
     }
 
     /// Extract a strictly blind-play public feature snapshot directly from `SimCore` (dense table lookups, zero string hashing per card).
-    pub fn extract_state_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    pub fn extract_state_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         &self,
-        sim: &mut crate::fast::SimCore<O, S>,
+        sim: &mut crate::sim::SimCore<O, S>,
         legal_filter: Option<&[i32]>,
     ) -> ExtractedState {
         let g = Self::global_features_sim(sim);
@@ -688,7 +688,7 @@ impl NnVocab {
             hand_feats.push(feats);
         }
 
-        let extract_pool = |sim: &mut crate::fast::SimCore<O, S>, pi: usize| -> (Vec<u16>, Vec<[f32; CARD_FEAT_DIM]>) {
+        let extract_pool = |sim: &mut crate::sim::SimCore<O, S>, pi: usize| -> (Vec<u16>, Vec<[f32; CARD_FEAT_DIM]>) {
             let pn = sim.pool_len(pi);
             let mut ids = Vec::with_capacity(pn);
             let mut fts = Vec::with_capacity(pn);

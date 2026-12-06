@@ -213,10 +213,10 @@ impl GkNet {
         &ws.scores
     }
 
-    fn public_pool_mean_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    fn public_pool_mean_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         &self,
         vocab: &NnVocab,
-        board: &mut crate::fast::SimCore<O, S>,
+        board: &mut crate::sim::SimCore<O, S>,
         pi: usize,
         mean: &mut [f32],
         input: &mut [f32],
@@ -237,10 +237,10 @@ impl GkNet {
         }
     }
 
-    fn prepare_public_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    fn prepare_public_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         &self,
         vocab: &NnVocab,
-        board: &mut crate::fast::SimCore<O, S>,
+        board: &mut crate::sim::SimCore<O, S>,
         legal: &[i32],
         ws: &mut PolicyWorkspace,
     ) -> [f32; GLOBAL_DIM] {
@@ -323,10 +323,10 @@ impl GkNet {
     }
 
     /// Weighted raw logit + advantage directly from `SimCore` (O(1) dense form/enchant lookup).
-    pub fn action_scores_sim<'a, O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    pub fn action_scores_sim<'a, O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         &self,
         vocab: &NnVocab,
-        board: &mut crate::fast::SimCore<O, S>,
+        board: &mut crate::sim::SimCore<O, S>,
         legal: &[i32],
         val_weight: f32,
         pol_weight: f32,

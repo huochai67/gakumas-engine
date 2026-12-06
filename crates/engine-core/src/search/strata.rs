@@ -84,11 +84,11 @@ impl DrawStrata {
         b
     }
 
-    pub(crate) fn world_sim<O: crate::fast::SimObserver + Clone, S: crate::fast::SelectDriver + Clone>(
+    pub(crate) fn world_sim<O: crate::sim::SimObserver + Clone, S: crate::sim::SelectDriver + Clone>(
         &mut self,
-        base: &crate::fast::SimCore<O, S>,
+        base: &crate::sim::SimCore<O, S>,
         rng: &mut u32,
-    ) -> crate::fast::SimCore<O, S> {
+    ) -> crate::sim::SimCore<O, S> {
         let n = self.rows.len();
         debug_assert_eq!(base.deck_len(), n);
         let mut b = base.clone();

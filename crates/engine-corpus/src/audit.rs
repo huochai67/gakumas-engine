@@ -1,4 +1,4 @@
-﻿//! Pure-Rust strict native audit engine.
+//! Pure-Rust strict native audit engine.
 //!
 //! Replays every battle session directly in-process on `SimCore<AuditObserver, HistoryReplaySelect>`,
 //! verifying after EVERY play:
@@ -14,7 +14,7 @@ use crate::capture::*;
 use crate::history::HistoryAction;
 use crate::pack::{list_capture_dirs, read_capture_dir, CaptureBundle, GkcArchive};
 use crossbeam_channel::bounded;
-use engine_core::fast::{
+use engine_core::sim::{
     AuditCardSnap, AuditFrame, AuditObserver, AuditProbe, HistoryReplaySelect, SimCore,
 };
 use engine_core::{arr, data, n, s, Cell, Master, R};

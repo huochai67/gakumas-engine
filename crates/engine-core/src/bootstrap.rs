@@ -1,4 +1,4 @@
-use crate::enchants::EnchantOptions;
+use crate::master_views::EnchantOptions;
 use crate::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -439,7 +439,7 @@ impl Engine {
             for item in arr(items) {
                 for effect in master.consumable_effect_views(item_id(item), false) {
                     if !s(&effect.as_row()["effectType"]).contains("ExamStatusEnchant") {
-                        self.apply_effect(effect, None, None)?;
+                        self.apply_effect_cell(effect.as_row(), None)?;
                     }
                 }
             }

@@ -5,7 +5,7 @@
 //!   3. 1T & 24T GNRPA (500 ms avg) throughput (`FastEngine`)
 //!   4. 16T Endgame exact DFS (`search::endgame_solve_board`) throughput
 use engine_bench::{build_problem_engine, load_problems, BenchMasterIndex, BenchProblem};
-use engine_core::fast::{gnrpa_solve_fast_engine, FastEngine, FastErr};
+use engine_core::sim::{gnrpa_solve_fast_engine, FastEngine, FastErr};
 use engine_core::search::endgame_solve_board;
 use engine_core::{Engine, Master};
 use std::collections::BTreeMap;

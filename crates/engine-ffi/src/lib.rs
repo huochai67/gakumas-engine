@@ -2,7 +2,7 @@
 //! Supports loading `.gkmp` binary packs directly by path or memory buffer,
 //! zero-serialization hot paths (`ge_fork`, `ge_step`, `ge_line`, `ge_score`),
 //! and in-process multi-threaded GNRPA + PIMC search.
-use engine_core::fast::FastEngine;
+use engine_core::sim::FastEngine;
 use engine_core::{data, s, Cell, Engine, Master, R};
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};

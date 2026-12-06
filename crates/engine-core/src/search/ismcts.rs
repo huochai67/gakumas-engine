@@ -24,7 +24,7 @@
 
 use super::strata::DrawStrata;
 use super::*;
-use crate::fast::{gnrpa_solve_fast_deadline, FastEngine};
+use crate::sim::{gnrpa_solve_fast_deadline, FastEngine};
 
 /// Base per-screen budget before contention fan-out ("Fan-Budget").
 pub fn fan_budget_ms(base: &Engine, legal: &[i32], nominal_ms: u64, step_cap_ms: u64) -> u64 {
@@ -397,7 +397,7 @@ fn solve_core(
         let s1_res = bounded_world_map(&s1_worlds, workers, |(w, sd)| {
             let world_dl = (Instant::now() + world_slice).min(stage1_dl);
             gnrpa_solve_fast_deadline(w, world_dl, 2, 14, *sd ^ 0x2468_ace0, Some(&actions))
-                .unwrap_or((crate::fast::FastRank::MIN, -1, 0, 0))
+                .unwrap_or((crate::sim::FastRank::MIN, -1, 0, 0))
         });
 
         let mut votes = vec![0u32; na];
@@ -590,14 +590,14 @@ fn solve_core(
                             let (grank, _, gr, gst) = gnrpa_solve_fast_deadline(
                                 w, j_dl, 2, 16, *wseed ^ 0x55aa_33cc, Some(&[act]),
                             )
-                            .unwrap_or((crate::fast::FastRank::MIN, -1, 0, 0));
+                            .unwrap_or((crate::sim::FastRank::MIN, -1, 0, 0));
                             (grank.score.max(line.rank.score), gr, gst + st)
                         }
                     } else {
                         let (grank, _, gr, gst) = gnrpa_solve_fast_deadline(
                             w, j_dl, 2, 16, *wseed ^ 0x55aa_33cc, Some(&[act]),
                         )
-                        .unwrap_or((crate::fast::FastRank::MIN, -1, 0, 0));
+                        .unwrap_or((crate::sim::FastRank::MIN, -1, 0, 0));
                         (grank.score, gr, gst)
                     };
                     local.push((wi, fi, sc, r, s));

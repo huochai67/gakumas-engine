@@ -1243,13 +1243,13 @@ fn run_bench(
     threads_csv: &str,
 ) -> R<()> {
     let master = Arc::new(Master::open(master_path)?);
-    let mut boards: Vec<engine_core::fast::FastEngine> = Vec::new();
+    let mut boards: Vec<engine_core::sim::FastEngine> = Vec::new();
     if input.is_file() && input.extension().and_then(|e| e.to_str()) == Some("gkc") {
         let arc = GkcArchive::open(input)?;
         for entry in arc.entries.iter().take(num_openings) {
             let bundle = arc.read_bundle(&entry.id)?;
             if let Ok(cell) = extract_clean_opening(&bundle, &master) {
-                if let Ok(b) = engine_core::fast::FastEngine::from_opening_cell(
+                if let Ok(b) = engine_core::sim::FastEngine::from_opening_cell(
                     Arc::clone(&master),
                     cell,
                 ) {
@@ -1262,7 +1262,7 @@ fn run_bench(
         for d in dirs.into_iter().take(num_openings) {
             let bundle = engine_corpus::pack::read_capture_dir(&d)?;
             if let Ok(cell) = extract_clean_opening(&bundle, &master) {
-                if let Ok(b) = engine_core::fast::FastEngine::from_opening_cell(
+                if let Ok(b) = engine_core::sim::FastEngine::from_opening_cell(
                     Arc::clone(&master),
                     cell,
                 ) {
@@ -1277,7 +1277,7 @@ fn run_bench(
 
     // Build deterministic greedy reference lines + parent states per opening on SimCore.
     let mut lines: Vec<Vec<i32>> = Vec::with_capacity(boards.len());
-    let mut positions: Vec<(engine_core::fast::FastEngine, i32)> = Vec::new();
+    let mut positions: Vec<(engine_core::sim::FastEngine, i32)> = Vec::new();
     let mut expected_scores: Vec<i32> = Vec::with_capacity(boards.len());
     for root in &boards {
         let mut b = root.clone();

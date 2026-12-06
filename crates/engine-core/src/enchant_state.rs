@@ -1,7 +1,7 @@
 mod observed;
 pub use observed::ObservedEncores;
 
-use crate::effects::{EffectProgram, EffectView};
+use crate::master_views::{EffectProgram, EffectView};
 use crate::{Cell, Master, C};
 use std::{
     collections::HashMap,
@@ -38,7 +38,7 @@ impl EffectBinding {
 #[derive(Clone)]
 pub(crate) enum EnchantEffect {
     Bound(EffectBinding),
-    Unknown(Box<str>),
+    Unknown(#[allow(dead_code)] Box<str>),
 }
 
 #[derive(Clone)]
@@ -59,18 +59,9 @@ impl TriggerClause<&str> {
         }
     }
 }
-impl TriggerClause<Box<str>> {
-    pub fn view(&self) -> TriggerClause<&str> {
-        TriggerClause {
-            kind: &self.kind,
-            search_id: &self.search_id,
-            need: self.need,
-            negated: self.negated,
-        }
-    }
-}
 
 #[derive(Clone, Default)]
+#[allow(dead_code)]
 pub(crate) struct EnchantRule {
     pub id: Box<str>,
     pub trigger_id: Box<str>,
@@ -102,15 +93,6 @@ pub(crate) struct EnchantRule {
     pub fire_order: Box<[(i32, i32)]>,
 }
 
-impl EnchantRule {
-    pub fn order_at(&self, turn: i32) -> Option<i32> {
-        self.fire_order
-            .binary_search_by_key(&turn, |&(t, _)| t)
-            .ok()
-            .map(|i| self.fire_order[i].1)
-    }
-}
-
 static EMPTY_RULE: LazyLock<EnchantRule> = LazyLock::new(EnchantRule::default);
 
 #[derive(Clone, Default)]
@@ -125,8 +107,6 @@ pub struct Enchant {
     pub(crate) count_turn: Option<i32>,
     pub(crate) last_start_play_turn: Option<i32>,
 }
-
-pub(crate) static EMPTY_ENCHANT: LazyLock<Enchant> = LazyLock::new(Enchant::default);
 
 #[derive(Clone)]
 pub(crate) enum ScheduledPhase {
@@ -233,9 +213,11 @@ impl Enchant {
     pub(crate) fn rule(&self) -> &EnchantRule {
         self.rule.as_deref().unwrap_or(&EMPTY_RULE)
     }
+    #[cfg(test)]
     pub(crate) fn shared_rule(&self) -> Option<&Arc<EnchantRule>> {
         self.rule.as_ref()
     }
+    #[cfg(test)]
     pub(crate) fn spend_charge(&mut self) {
         if let Some(left) = &mut self.charges {
             *left -= 1;
@@ -317,16 +299,20 @@ fn known_phase_idx(name: &str) -> Option<usize> {
     })
 }
 
+#[cfg(test)]
 #[inline]
 fn known_phase_bit(name: &str) -> u64 {
     known_phase_idx(name).map_or(1u64 << 63, |i| 1u64 << i)
 }
 
 /// Inline stack buffer for `fire_phase` candidate indices (zero heap alloc for <= 16).
+#[cfg(test)]
 pub(crate) enum CandBuf {
     Stack([usize; 16], usize),
     Heap(Vec<usize>),
 }
+#[cfg(test)]
+#[allow(dead_code)]
 impl CandBuf {
     #[inline]
     pub(crate) fn new() -> Self {
@@ -385,6 +371,7 @@ impl CandBuf {
         }
     }
 }
+#[cfg(test)]
 impl std::ops::Deref for CandBuf {
     type Target = [usize];
     #[inline]
@@ -395,6 +382,7 @@ impl std::ops::Deref for CandBuf {
         }
     }
 }
+#[cfg(test)]
 impl std::ops::DerefMut for CandBuf {
     #[inline]
     fn deref_mut(&mut self) -> &mut [usize] {
@@ -482,6 +470,7 @@ impl Enchantments {
         }
         Arc::make_mut(&mut self.slots).push(e);
     }
+    #[cfg(test)]
     #[inline]
     pub(crate) fn phase_slots(&self, phase: &str) -> &[usize] {
         let p = phase_name(phase);
@@ -490,6 +479,7 @@ impl Enchantments {
         }
         self.phases.get(p).map_or(&[], Vec::as_slice)
     }
+    #[cfg(test)]
     #[inline]
     pub(crate) fn next_single_phase_slot(&self, phase: &str, start: usize) -> Option<usize> {
         let p = phase_name(phase);
@@ -509,6 +499,7 @@ impl Enchantments {
     // Live dispatch, unlike batch admission, can see slots appended by an
     // earlier activation. Merge the two ordered buckets without holding a
     // borrow across the callback or copying them into a snapshot.
+    #[cfg(test)]
     pub(crate) fn next_phase_slot(&self, a: &str, b: Option<&str>, start: usize) -> Option<usize> {
         let next = |p: &str| {
             if p.is_empty() {
@@ -521,6 +512,7 @@ impl Enchantments {
             (one, None) | (None, one) => one,
         }
     }
+    #[cfg(test)]
     pub(crate) fn candidates_buf(&self, phases: &[&str]) -> CandBuf {
         let mut result = CandBuf::new();
         if phases.contains(&"") {

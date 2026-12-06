@@ -1732,10 +1732,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 continue;
             }
             let fidx = e.master.form_of(card).ok_or_else(|| format!("card form {}", card.id()))?;
-            let form = &fm_ref.forms[fidx];
-            if (form.flags & FORM_HAS_UNRESOLVED) != 0 {
-                return Err(format!("card unresolved {}", card.id()));
-            }
             let mut fc = FastCard {
                 form_idx: fidx as u16,
                 base_up: card.base_upgrade_count().map_or(-1, |v| v as i8),

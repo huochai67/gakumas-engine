@@ -107,6 +107,7 @@ pub struct Config {
     pub(crate) auto_select: bool,
     pub(crate) select_plan_three: bool,
     pub(crate) select_effect_type: Box<str>,
+    #[allow(dead_code)]
     pub(crate) cache_id: u64,
 }
 impl Config {

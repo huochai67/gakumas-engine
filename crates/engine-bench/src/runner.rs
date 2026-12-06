@@ -746,7 +746,7 @@ mod tests {
         for case in cases.iter().take(10) {
             let Some(prob) = probs.iter().find(|p| p.id == case.id) else { continue; };
             let (mut eng, _) = build_problem_engine(&idx, prob, case.seed).unwrap();
-            let mut sim = engine_core::fast::FastEngine::try_from_engine(&eng).unwrap();
+            let mut sim = engine_core::sim::FastEngine::try_from_engine(&eng).unwrap();
             for step_no in 0..15 {
                 let ea = vocab.extract_state(&mut eng, None);
                 let sa = vocab.extract_state_sim(&mut sim, None);

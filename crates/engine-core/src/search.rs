@@ -9,7 +9,7 @@ pub mod route;
 pub(crate) mod strata;
 
 use crate::*;
-use crate::fast::{
+use crate::sim::{
     ExplicitQueueSelect, LiveSamplingSelect, NoopObserver, SelectCand, SelectMeta, SimCore,
 };
 use std::cell::RefCell;
@@ -82,17 +82,7 @@ const fn fnv1a_const(seed: u64, bytes: &[u8]) -> u64 {
 const END_ACTION_TAG: u64 = fnv1a_const(0xcbf29ce484222325 ^ 0x1111_2222_3333_4444, b"__END__");
 
 #[inline]
-fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
-    let mut h = seed;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-#[inline]
-fn stance_code_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>) -> u64 {
+fn stance_code_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>) -> u64 {
     match (e.stance_ty(), e.stance_step()) {
         (0, _) => 0,
         (1, s) if s <= 1 => 1,
@@ -106,12 +96,12 @@ fn stance_code_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e:
 }
 
 #[inline]
-fn move_code_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>, action: i32) -> u64 {
+fn move_code_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>, action: i32) -> u64 {
     move_key_sim(e, action, move_context_sim::<false, O, S>(e))
 }
 
 #[inline]
-fn move_context_sim<const PHASE: bool, O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>) -> u64 {
+fn move_context_sim<const PHASE: bool, O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>) -> u64 {
     let (time, slot) = if PHASE {
         let left = e.limit_turn() - e.turn();
         let phase = if left <= 1 { 2 } else if e.turn() <= e.limit_turn() / 2 { 0 } else { 1 };
@@ -127,7 +117,7 @@ fn move_context_sim<const PHASE: bool, O: crate::fast::SimObserver, S: crate::fa
 }
 
 #[inline]
-fn move_key_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>, action: i32, context: u64) -> u64 {
+fn move_key_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>, action: i32, context: u64) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     let tag = if action == -1 {
         END_ACTION_TAG
@@ -151,8 +141,8 @@ fn move_key_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &S
 }
 
 #[inline]
-fn move_bias_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>, action: i32, has_playable_card: bool) -> f32 {
-    use crate::fast::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
+fn move_bias_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>, action: i32, has_playable_card: bool) -> f32 {
+    use crate::sim::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
     if action == -1 {
         if has_playable_card { -2.8 } else { 0.0 }
     } else if action <= -2 {
@@ -192,7 +182,7 @@ fn select_stop_code_sim(turn: i32, effect_tag: u64, picked_so_far: usize) -> u64
 }
 
 #[inline]
-fn legal_actions_into_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+fn legal_actions_into_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
     e: &mut SimCore<O, S>,
     out: &mut Vec<i32>,
 ) -> bool {
@@ -261,32 +251,6 @@ fn move_key(e: &Engine, action: i32, context: u64) -> u64 {
 }
 
 #[inline]
-fn select_effect_tag(effect: &Cell) -> u64 {
-    let et = tail(s(&effect["effectType"]));
-    let mp = tail(s(&effect["movePositionType"]));
-    let h = fnv1a(0x51e7_0001_cafe_babe, et.as_bytes());
-    fnv1a(h ^ 0x2468_ace0, mp.as_bytes())
-}
-
-#[inline]
-fn select_candidate_code(e: &Engine, effect_tag: u64, cid: C) -> u64 {
-    let turn = (e.turn.clamp(0, 63) as u64) << 57;
-    let card = e.card(cid);
-    let h = (effect_tag ^ card.id_hash().wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        ^ ((card.upgrade_count().clamp(0, 15) as u64) << 44)
-        ^ ((card.customize_count().clamp(0, 15) as u64) << 40);
-    // Bit 63 = 1 marks Select codes strictly disjoint from normal move_code.
-    (h & 0x01ff_ffff_ffff_ffff) | (1u64 << 63) | turn
-}
-
-#[inline]
-fn select_stop_code(e: &Engine, effect_tag: u64, picked_so_far: usize) -> u64 {
-    let turn = (e.turn.clamp(0, 63) as u64) << 57;
-    let h = effect_tag ^ 0x5709_5709_0000_0000 ^ (picked_so_far as u64);
-    (h & 0x01ff_ffff_ffff_ffff) | (1u64 << 63) | turn
-}
-
-#[inline]
 fn move_bias(e: &Engine, action: i32, has_playable_card: bool) -> f32 {
     if action == -1 {
         if has_playable_card {
@@ -349,8 +313,8 @@ fn legal_actions_into(e: &mut Engine, out: &mut Vec<i32>) -> bool {
 /// The rollout policy needs to know whether there is a card; an exhaustive
 /// search also needs to know whether a failed predicate hid any legal move.
 #[inline]
-fn legal_menu_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
-    e: &mut crate::fast::SimCore<O, S>,
+fn legal_menu_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
+    e: &mut crate::sim::SimCore<O, S>,
     out: &mut Vec<i32>,
 ) -> (bool, bool) {
     out.clear();
@@ -422,8 +386,8 @@ impl LineRank {
     };
 
     #[inline]
-    fn of_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
-        e: &crate::fast::SimCore<O, S>,
+    fn of_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
+        e: &crate::sim::SimCore<O, S>,
     ) -> Self {
         Self {
             score: e.score_of(),
@@ -554,9 +518,6 @@ thread_local! {
         const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
     static PLAYOUT_ACTIONS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static AUTO_DECK_HOLD_INIT_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    // Separate from route search: a recorded Select must never gain an answer
-    // just because a solver happens to have its auto-hold guard installed.
-    static SILENT_REPLAY: RefCell<Option<SilentReplay>> = const { RefCell::new(None) };
 }
 
 impl LiveSelectCtx {
@@ -584,65 +545,6 @@ impl Drop for AutoDeckHoldGuard {
     }
 }
 
-fn is_deck_hold_select(e: &Engine, effect: &Cell) -> bool {
-    tail(s(&effect["effectType"])) == "ExamCardMove"
-        && tail(s(&effect["movePositionType"])) == "Hold"
-        && {
-            let sid = s(&effect["produceCardSearchId"]);
-            matches!(tail(s(&e.master.search(sid)["cardPositionType"])), "Deck" | "DeckGrave")
-        }
-}
-
-/// Deterministic `gakumas.wiki` auto-selection rule for unprompted `Deck`/`DeckGrave -> Hold`
-/// effects. A fitting menu is taken in encounter order. Oversubscribed menus rank by:
-///   1) Non-trouble cards before Trouble/Accident cards
-///   2) Higher `upgradeCount` first
-///   3) Dynamically created cards (`cid >= init_len`) before initial loadout deck cards
-///   4) Initial loadout deck index ascending (`cid`)
-fn pick_online_auto_deck_hold(
-    e: &Engine,
-    candidates: &[C],
-    min_u: usize,
-    max_u: usize,
-    init_len: usize,
-) -> Vec<usize> {
-    if max_u == 0 || candidates.is_empty() {
-        return Vec::new();
-    }
-    // Hosted takes even an accident when the entire menu fits. In a repeated
-    // hold, taking it on the first pass can change the next pass via overflow.
-    if candidates.len() == max_u {
-        return (0..max_u).collect();
-    }
-    let ranked = candidates.iter().enumerate().map(|(i, &cid)| {
-        let card = e.card(cid);
-        let trouble = card.is_trouble();
-        ((trouble, std::cmp::Reverse(card.upgrade_count()), cid < init_len, cid), i)
-    });
-    // The usual effect asks for exactly one card. No ranking buffer or sort
-    // on this path; the index belongs to the original physical candidate list.
-    if max_u == 1 {
-        return match ranked.min() {
-            Some(((trouble, ..), i)) if !trouble || min_u != 0 => vec![i],
-            _ => Vec::new(),
-        };
-    }
-    let mut ranked: Vec<_> = ranked.collect();
-    ranked.sort_unstable();
-    let mut picks = Vec::with_capacity(max_u);
-    for ((trb, ..), i) in ranked {
-        if picks.len() >= max_u {
-            break;
-        }
-        if trb && picks.len() >= min_u {
-            break;
-        }
-        picks.push(i);
-    }
-    picks.sort_unstable();
-    picks
-}
-
 #[derive(Clone, Copy, Default, Debug)]
 pub struct HostedPicks {
     pub ranked_hold: bool,
@@ -652,41 +554,11 @@ pub struct HostedPicks {
     pub matched_issued: bool,
 }
 
-struct SilentReplay {
-    deck_len: usize,
-    remaining: Option<std::vec::IntoIter<Vec<usize>>>,
-    facts: HostedPicks,
-}
-
 /// Replay a completed command with no explicit Select. Do not consult a later
 /// observation or choose among multiple answers except for the known hold rule.
 pub fn replay_hosted_command(e: &mut Engine, action: i32, initial_deck_len: usize,
                              issued: Option<Vec<Vec<usize>>>) -> R<HostedPicks> {
     crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, issued)
-}
-
-pub(crate) fn implicit_hosted_pick(e: &Engine, candidates: &[C], min: i32, max: i32, effect: &Cell) -> Option<Vec<usize>> {
-    SILENT_REPLAY.with_borrow_mut(|slot| {
-        let ctx = slot.as_mut()?;
-        let hi = (max.max(0) as usize).min(candidates.len());
-        let lo = (min.max(0) as usize).min(hi);
-        // All members of a larger menu are not a forced *ordered* answer.
-        let fixed: Option<&[usize]> = if hi == 0 { Some(&[]) }
-            else if lo == 1 && candidates.len() == 1 { Some(&[0]) } else { None };
-        let pick = if let Some(answer) = fixed {
-            ctx.facts.forced = true;
-            answer.to_vec()
-        } else if is_deck_hold_select(e, effect) {
-            ctx.facts.ranked_hold = true;
-            pick_online_auto_deck_hold(e, candidates, lo, hi, ctx.deck_len)
-        } else { return None };
-        // Never drive a silent replay with the plan it is supposed to check.
-        ctx.facts.prompts += 1;
-        if ctx.remaining.as_mut().is_some_and(|p| p.next().as_deref() != Some(pick.as_slice())) {
-            ctx.remaining = None;
-        }
-        Some(pick)
-    })
 }
 
 struct LiveSelectGuard;
@@ -702,124 +574,6 @@ impl Drop for LiveSelectGuard {
     }
 }
 
-/// Called from Engine::select_indexes when select_live == true inside GNRPA playout.
-/// Samples a legal subset within min..=max using the active NRPA policy and records
-/// both the exact chosen indexes (for strict replay) and policy steps (for NRPA adapt).
-pub(crate) fn sample_select_live(
-    e: &Engine,
-    candidates: &[C],
-    min: i32,
-    max: i32,
-    effect: &Cell,
-) -> Vec<usize> {
-    let k = candidates.len();
-    let max_u = (max.max(0) as usize).min(k);
-    let min_u = (min.max(0) as usize).min(max_u);
-
-    if let Some(init_len) = AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get) {
-        if is_deck_hold_select(e, effect) {
-            let picked = pick_online_auto_deck_hold(e, candidates, min_u, max_u, init_len);
-            let mut recorded_in_live = false;
-            LIVE_SELECT.with(|slot| {
-                if let Some(ctx) = slot.borrow_mut().as_mut() {
-                    ctx.recorded.push(picked.clone());
-                    recorded_in_live = true;
-                }
-            });
-            if !recorded_in_live {
-                route::record_fixed_select(&picked);
-            }
-            return picked;
-        }
-    }
-
-    LIVE_SELECT.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let Some(ctx) = borrow.as_mut() else {
-            return route::select(k, min_u, max_u);
-        };
-
-        if max_u == 0 {
-            ctx.recorded.push(Vec::new());
-            return Vec::new();
-        }
-        if min_u == k {
-            let all: Vec<usize> = (0..k).collect();
-            ctx.recorded.push(all.clone());
-            return all;
-        }
-
-        // SAFETY: policy_ptr points to the immutable `&PolicyMap` alive on the calling
-        // playout stack frame for the exact synchronous duration of `playout`.
-        let policy = unsafe { &*ctx.policy_ptr };
-        let etag = select_effect_tag(effect);
-        let move_pos = s(&effect["movePositionType"]);
-        let destructive = move_pos.ends_with("Grave")
-            || move_pos.ends_with("Lost")
-            || move_pos.ends_with("DeckLast");
-
-        // O(1) card quality prior (zero table/string allocation): keeps initial rollouts
-        // smart without slowing down Select-heavy exams, while NRPA adapt learns exact combos.
-        let mut prior_bias = [0.0f32; 32];
-        if k > 1 {
-            let limit_k = k.min(32);
-            for (i, &cid) in candidates.iter().take(limit_k).enumerate() {
-                let card = e.card(cid);
-                let quality = if card.is_trouble() {
-                    -1.0
-                } else {
-                    (card.upgrade_count().min(3) as f32) * 0.25
-                        + (card.customize_count().min(3) as f32) * 0.2
-                };
-                prior_bias[i] = if destructive { -quality } else { quality };
-            }
-        }
-
-        let mut used = [false; 64];
-        let mut picked = Vec::with_capacity(max_u);
-        let weights = &mut ctx.weights;
-        let indexes = &mut ctx.indexes;
-
-        for pick_no in 0..max_u {
-            // min_u < k (the all-forced case returned above), so there are
-            // at least two remaining cards or one remaining card plus Stop.
-            weights.clear();
-            indexes.clear();
-            let mut max_w = f32::NEG_INFINITY;
-            let mut offer = |index, code, bias| {
-                let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
-                if w > max_w { max_w = w; }
-                if let Some(seq) = &mut ctx.seq { seq.options.push((code, bias)); }
-                weights.push(w);
-                indexes.push(index);
-            };
-
-            for (i, &cid) in candidates.iter().enumerate() {
-                if used.get(i).copied().unwrap_or_else(|| picked.contains(&i)) {
-                    continue;
-                }
-                let code = select_candidate_code(e, etag, cid);
-                let bias = if i < 32 { prior_bias[i] } else { 0.0 };
-                offer(i, code, bias);
-            }
-            if pick_no >= min_u {
-                let code = select_stop_code(e, etag, pick_no);
-                let bias = if destructive { 0.2 } else { -0.35 };
-                offer(k, code, bias);
-            }
-            let chosen = sample_logits(weights, max_w, &mut ctx.prng);
-            if let Some(seq) = &mut ctx.seq { seq.finish_menu(chosen); }
-            let idx = indexes[chosen];
-            if idx == k { break; } // Stop
-            if idx < used.len() { used[idx] = true; }
-            picked.push(idx);
-        }
-        picked.sort_unstable();
-        ctx.recorded.push(picked.clone());
-        picked
-    })
-}
-
 /// Live Select sampler for `LiveSim = SimCore<NoopObserver, LiveSamplingSelect>`.
 /// Zero `Cell`/string overhead: operates directly on integer `SelectCand` + `SelectMeta`.
 fn sample_select_live_sim(
@@ -832,7 +586,7 @@ fn sample_select_live_sim(
 ) -> Vec<usize> {
     let k = candidates.len();
     if let Some(init_len) = auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
-        let picked = crate::fast::pick_auto_deck_hold(candidates, min_u, max_u, init_len);
+        let picked = crate::sim::pick_auto_deck_hold(candidates, min_u, max_u, init_len);
         let mut recorded_in_live = false;
         LIVE_SELECT.with(|slot| {
             if let Some(ctx) = slot.borrow_mut().as_mut() {
@@ -1016,7 +770,7 @@ trait RolloutPath {
         &mut self, pos: &mut Self::Position, actions: &mut Vec<i32>, filter: Option<&[i32]>,
         policy: &PolicyMap, prng: &mut u32, inv_temp: f32, extra: &impl Fn(&LiveSim, i32) -> f32,
     ) -> Option<i32>;
-    fn step(&mut self, pos: &mut Self::Position, act: i32) -> Result<Vec<Vec<usize>>, crate::fast::FastErr>;
+    fn step(&mut self, pos: &mut Self::Position, act: i32) -> Result<Vec<Vec<usize>>, crate::sim::FastErr>;
     fn learn(&mut self, policy: &mut PolicyMap, seq: &PolicySequence, alpha: f32) { adapt(policy, seq, alpha); }
     fn terminal(&mut self, _line: &BestLine, _policy: &PolicyMap) {}
 }
@@ -1083,7 +837,7 @@ impl RolloutPath for DirectPath {
     ) -> Option<i32> {
         choose_direct::<PHASE>(b, actions, filter, policy, prng, inv_temp, extra)
     }
-    fn step(&mut self, b: &mut PlayoutBoard, act: i32) -> Result<Vec<Vec<usize>>, crate::fast::FastErr> {
+    fn step(&mut self, b: &mut PlayoutBoard, act: i32) -> Result<Vec<Vec<usize>>, crate::sim::FastErr> {
         b.step(act)?;
         Ok(recorded_selects(b))
     }
@@ -1683,19 +1437,31 @@ fn select_records_large_menu_then_stop_without_reoffering_the_pick() {
     let mut b = score_drink_test_root();
     let plain = b.add_card(data!({"id":"plain"}));
     let target = b.add_card(data!({"id":"target"}));
-    let mut cards = [plain; 66];
-    cards[65] = target;
-    let effect = data!({"effectType":"ExamCardMove"});
-    let tag = select_effect_tag(&effect);
-    let target_key = select_candidate_code(&b, tag, target);
-    let stop_key = select_stop_code(&b, tag, 1);
+    let mk = |cid: C| SelectCand {
+        handle: cid as u16,
+        form_idx: 0,
+        id_hash: b.card(cid).id_hash(),
+        up: b.card(cid).upgrade_count() as i8,
+        cust_count: b.card(cid).customize_count() as i8,
+        is_trouble: b.card(cid).is_trouble(),
+    };
+    let mut cards = [mk(plain); 66];
+    cards[65] = mk(target);
+    let meta = SelectMeta {
+        turn: b.turn,
+        effect_tag: 0x51e7_0001_cafe_babe,
+        is_deck_hold: false,
+        destructive: false,
+    };
+    let target_key = select_candidate_code_sim(meta.turn, meta.effect_tag, cards[65]);
+    let stop_key = select_stop_code_sim(meta.turn, meta.effect_tag, 1);
     let mut policy = PolicyMap::default();
     policy.insert(target_key, 100.0);
     policy.insert(stop_key, 100.0);
     LIVE_SELECT.with_borrow_mut(|s| *s = Some(LiveSelectCtx::new(&policy, 17, Some(Default::default()))));
     let _guard = LiveSelectGuard;
-    assert_eq!(sample_select_live(&b, &cards, 1, 2, &effect), [65]);
-    assert!(sample_select_live(&b, &cards, 0, 0, &effect).is_empty());
+    assert_eq!(sample_select_live_sim(std::ptr::null_mut(), &cards, 1, 2, meta, None), [65]);
+    assert!(sample_select_live_sim(std::ptr::null_mut(), &cards, 0, 0, meta, None).is_empty());
     LIVE_SELECT.with_borrow(|s| {
         let ctx = s.as_ref().unwrap();
         assert_eq!(ctx.recorded, [vec![65], vec![]]);
@@ -2541,7 +2307,7 @@ pub fn endgame_solve_board(base: &Engine, budget_ms: u64, threads: usize) -> (i3
 
 /// Same as `gnrpa_solve_board`, operating directly on `FastEngine` (zero `Engine` conversion).
 pub fn gnrpa_solve_sim(
-    base: &crate::fast::FastEngine,
+    base: &crate::sim::FastEngine,
     budget_ms: u64,
     threads: usize,
     level: u8,
@@ -2587,7 +2353,7 @@ pub fn gnrpa_solve_sim(
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
         if let Some((f_rank, f_acts, f_selects, f_rollouts, f_steps)) =
-            crate::fast::gnrpa_solve_fast_engine(
+            crate::sim::gnrpa_solve_fast_engine(
                 base,
                 rem_ms.max(10),
                 t_count,
@@ -2599,7 +2365,7 @@ pub fn gnrpa_solve_sim(
         {
             total_rollouts += f_rollouts;
             total_steps += f_steps;
-            if f_rank != crate::fast::gnrpa::FastRank::MIN {
+            if f_rank != crate::sim::gnrpa::FastRank::MIN {
                 let rank = LineRank {
                     score: f_rank.score,
                     drinks_remaining: f_rank.drinks_remaining,
@@ -2715,7 +2481,7 @@ pub fn gnrpa_solve_board_filtered(
     seed: u32,
     root_filter: Option<&[i32]>,
 ) -> Cell {
-    if let Some(fast_root) = crate::fast::FastEngine::try_from_engine(base) {
+    if let Some(fast_root) = crate::sim::FastEngine::try_from_engine(base) {
         return gnrpa_solve_sim(
             &fast_root,
             budget_ms,
@@ -2875,11 +2641,19 @@ mod belief_option_tests {
         let c_gen = b.add_card(data!({"id":"p_card-03-act-3_188","upgradeCount":1}));
         let c_trb = b.add_card(data!({"id":"p_card-00-acc-0_002","upgradeCount":0}));
 
+        let mk = |cid: C| SelectCand {
+            handle: cid as u16,
+            form_idx: 0,
+            id_hash: b.card(cid).id_hash(),
+            up: b.card(cid).upgrade_count() as i8,
+            cust_count: b.card(cid).customize_count() as i8,
+            is_trouble: b.card(cid).is_trouble(),
+        };
         // Initial cards only: picks loadout index 0 (`135+1`) regardless of shuffled pool position.
-        assert_eq!(pick_online_auto_deck_hold(&b, &[c3, c2, c1, c0], 1, 1, init_len), vec![3]);
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c3), mk(c2), mk(c1), mk(c0)], 1, 1, init_len), vec![3]);
         // Without index 0, `max=2` skips unupgraded `c2` and trouble `c_trb`, picks `c1` and `c3`.
-        assert_eq!(pick_online_auto_deck_hold(&b, &[c_trb, c5, c4, c2, c3, c1], 0, 2, init_len), vec![4, 5]);
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c_trb), mk(c5), mk(c4), mk(c2), mk(c3), mk(c1)], 0, 2, init_len), vec![4, 5]);
         // Dynamically created upgraded card `c_gen` beats initial deck cards; second pick is `c3`.
-        assert_eq!(pick_online_auto_deck_hold(&b, &[c2, c5, c_gen, c3], 0, 2, init_len), vec![2, 3]);
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c2), mk(c5), mk(c_gen), mk(c3)], 0, 2, init_len), vec![2, 3]);
     }
 }

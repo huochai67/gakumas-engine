@@ -312,21 +312,6 @@ impl Card {
         self.clear_exception(key);
         self.present &= !key.bit();
     }
-    fn set_text_wire(&mut self, key: Key, value: Cell) -> Text {
-        self.mark(key);
-        let (v, raw) = Text::decode(value);
-        if let Some(raw) = raw {
-            self.exceptional |= key.bit();
-            if self.residual.is_null() {
-                self.residual = Cell::Object(Fields::new());
-            }
-            self.residual
-                .as_object_mut()
-                .unwrap()
-                .insert(key.name().to_owned(), raw);
-        }
-        v
-    }
     pub fn audit_cell(&self) -> Cell {
         let mut out = [const { ("", Cell::Null) }; 8];
         let mut used = 0;
@@ -375,16 +360,6 @@ impl Card {
     pub(crate) fn is_mental(&self) -> bool {
         self.id_flags & CARD_FLAG_MEN != 0
     }
-    pub(crate) fn shared_id(&self) -> Option<Arc<str>> {
-        self.id.clone()
-    }
-    pub(crate) fn id_truthy(&self) -> bool {
-        self.exception(Key::Id)
-            .map_or_else(|| !self.id().is_empty(), b)
-    }
-    pub(crate) fn id_cell(&self) -> Cell {
-        self.wire(Key::Id, &self.id)
-    }
     pub fn guid_cell(&self) -> Cell {
         self.wire(Key::Guid, &self.guid)
     }
@@ -393,9 +368,6 @@ impl Card {
             .as_deref()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| self.id())
-    }
-    pub(crate) fn set_guid(&mut self, value: Cell) {
-        self.guid = self.set_text_wire(Key::Guid, value);
     }
     pub fn upgrade_count(&self) -> i32 {
         self.upgrade_count
@@ -470,18 +442,6 @@ impl Card {
             .form_index_of(self.id(), self.upgrade_count)
             .map_or(u32::MAX, |i| i as u32);
     }
-    pub(crate) fn finish_upgrade(&mut self) {
-        self.mark(Key::EffectLevels);
-        self.effect_levels = 1;
-        self.mark(Key::Upgraded);
-        self.upgraded = true;
-    }
-    pub(crate) fn support_normalized(&self) -> bool {
-        self.exact_i64(Key::UpgradeCount, self.upgrade_count) == Some(i64::from(self.upgrade_count))
-            && self.exact_i64(Key::EffectLevels, self.effect_levels) == Some(0)
-            && !self.has(Key::BaseUp)
-            && !self.has(Key::Supports)
-    }
     pub(crate) fn clear_support_upgrades(&mut self, up: i32) {
         self.set_upgrade_count(up);
         self.mark(Key::EffectLevels);
@@ -494,13 +454,13 @@ impl Card {
     pub(crate) fn has_support_upgrades(&self) -> bool {
         self.supports.as_ref().is_some_and(|v| !v.is_empty())
     }
-    pub(crate) fn push_support(&mut self, id: Cell) {
-        self.mark(Key::Supports);
-        push_list(&mut self.supports, id);
-    }
-    pub(crate) fn pop_support(&mut self) {
-        if let Some(ids) = self.supports.as_mut().filter(|ids| !ids.is_empty()) {
-            Arc::make_mut(ids).pop();
+    pub(crate) fn set_support_upgrades(&mut self, ids: Vec<Cell>) {
+        if ids.is_empty() {
+            self.forget(Key::Supports);
+            self.supports = None;
+        } else {
+            self.mark(Key::Supports);
+            self.supports = Some(Arc::new(ids));
         }
     }
     pub(crate) fn has_uid(&self) -> bool {
@@ -551,14 +511,6 @@ impl Card {
     pub(crate) fn captured_ids(&self) -> Option<&[Cell]> {
         self.captured.as_deref().map(Vec::as_slice)
     }
-    #[inline]
-    pub(crate) fn captured_arc(&self) -> Option<&Arc<Vec<Cell>>> {
-        self.captured.as_ref()
-    }
-    #[inline]
-    pub(crate) fn id_arc(&self) -> Option<&Arc<str>> {
-        self.id.as_ref()
-    }
     pub fn dynamic_ids(&self) -> &[Cell] {
         self.dynamic.as_deref().map_or(&[], Vec::as_slice)
     }
@@ -595,16 +547,6 @@ impl Card {
     pub(crate) fn custom_lesson_key(&self) -> Option<&str> {
         self.custom_key.as_deref()
     }
-    pub(crate) fn set_custom_lesson(&mut self, key: String, value: i32, hits: i32) {
-        self.add_lesson_value(value - self.custom_value);
-        self.add_lesson_hits(hits - self.custom_hits);
-        self.mark(Key::CustomValue);
-        self.custom_value = value;
-        self.mark(Key::CustomHits);
-        self.custom_hits = hits;
-        self.mark(Key::CustomKey);
-        self.custom_key = Some(key.into());
-    }
     pub(crate) fn lesson_value_add(&self) -> i32 {
         self.lesson_value
     }
@@ -618,9 +560,6 @@ impl Card {
     pub(crate) fn add_lesson_hits(&mut self, n: i32) {
         self.mark(Key::LessonHits);
         self.lesson_hits += n;
-    }
-    pub(crate) fn stamina_cost(&self) -> i32 {
-        self.stamina
     }
     pub(crate) fn fresh(id: Arc<str>, up: i32) -> Self {
         let (id_hash, id_flags) = compute_id_meta(&id);
@@ -638,30 +577,6 @@ impl Card {
             ..Self::default()
         }
     }
-    pub(crate) fn created(id: &str, up: i32, row: &Cell) -> Self {
-        let (id_hash, id_flags) = compute_id_meta(id);
-        let id: Arc<str> = id.into();
-        let name = match &row["name"] {
-            Cell::String(n) if !n.is_empty() => n.clone(),
-            _ => id.clone(),
-        };
-        Self {
-            object: true,
-            id: Some(id),
-            name: Some(name),
-            custom: true,
-            upgrade_count: up,
-            stamina: row_stamina(row),
-            id_hash,
-            id_flags,
-            present: Key::Id.bit()
-                | Key::Name.bit()
-                | Key::Custom.bit()
-                | Key::UpgradeCount.bit()
-                | Key::Stamina.bit(),
-            ..Self::default()
-        }
-    }
     pub(crate) fn duplicate(&self) -> Self {
         let mut copy = self.clone();
         for key in [Key::Uid, Key::MoveTurn, Key::HoldRelease, Key::Guid] {
@@ -674,34 +589,9 @@ impl Card {
         copy.set_upgrade_count(self.upgrade_count);
         copy
     }
-    pub(crate) fn fill_copy_defaults(&mut self, row: &Cell) {
-        if !self
-            .exception(Key::Name)
-            .map_or_else(|| self.name.as_deref().is_some_and(|n| !n.is_empty()), b)
-        {
-            let value = if b(&row["name"]) {
-                row["name"].clone()
-            } else {
-                self.id_cell()
-            };
-            self.name = self.set_text_wire(Key::Name, value);
-        }
-        if !self.nonnull(Key::Stamina) {
-            self.mark(Key::Stamina);
-            self.stamina = row_stamina(row);
-        }
-    }
 }
 fn push_list(list: &mut List, value: Cell) {
     Arc::make_mut(list.get_or_insert_with(|| Arc::new(Vec::new()))).push(value);
-}
-fn row_stamina(row: &Cell) -> i32 {
-    let v = n(&row["stamina"]);
-    if v == 0 {
-        n(&row["forceStamina"])
-    } else {
-        v
-    }
 }
 
 #[cfg(test)]

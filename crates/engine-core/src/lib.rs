@@ -15,43 +15,37 @@ mod card;
 mod config;
 mod context;
 pub mod data;
-mod effects;
 mod enchant_state;
-mod enchants;
-pub mod fast;
-mod gauges;
-mod growth;
+pub mod sim;
+pub use sim as fast;
 mod master;
 pub mod master_pack;
+mod master_views;
 mod model;
 pub mod nn;
-mod pools;
 mod replay;
 pub mod search;
 mod selection;
 mod status;
-mod turn;
 mod wire;
 
 pub use card::Card;
 pub use config::Config;
 pub use data::{Cell, Fields};
 pub use enchant_state::{Enchant, Enchantments, ObservedEncores};
-pub use growth::CardCosts;
 pub use master::Master;
 pub use master_pack::{MasterPackHeader, MASTER_PACK_MAGIC, MASTER_PACK_VERSION};
+pub use master_views::CardCosts;
 pub use model::{
     Attr, Drink, Engine, Played, Pools, Stance, StanceCounts, DECK_AUDIT_DREW,
     DECK_AUDIT_HAND_AFTER_DRAW, DECK_AUDIT_NONTOP, DECK_AUDIT_RNG,
 };
-pub(crate) use status::Kind as StatusKind;
 pub use status::{Status, StatusList};
 use std::sync::Arc;
 
 pub type R<T = ()> = Result<T, String>;
 /// Per-exam physical card handle. It remains stable when a card moves or upgrades.
 pub type C = usize;
-pub(crate) const SCORE_LIMIT: &str = "score-limit-reached";
 
 #[inline]
 pub fn n(v: &Cell) -> i32 {

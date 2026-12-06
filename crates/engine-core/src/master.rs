@@ -1,6 +1,4 @@
-use crate::effects::{EffectProgram, EffectView};
-use crate::growth::BaseCosts;
-use crate::pools::{CardFilter, SearchView};
+use crate::master_views::{BaseCosts, CardFilter, EffectProgram, EffectView, SearchView};
 use crate::*;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -36,6 +34,7 @@ pub(crate) fn parse_move_trigger_type(s: &str) -> u8 {
     }
 }
 
+#[allow(dead_code)]
 struct Form {
     row: usize,
     upgrade_count: i32,
@@ -259,6 +258,7 @@ pub struct Master {
     // Dense execution spans omit missing references. The source plays remain
     // available for the exact diagnostic when a span is shorter than its source.
     play_indices: Box<[usize]>,
+    #[allow(dead_code)]
     move_entries: Box<[(usize, Option<usize>)]>,
     cards: HashMap<String, Forms>,
     forms: Box<[Form]>,
@@ -273,7 +273,7 @@ pub struct Master {
     empty_custom: Cell,
     pub(crate) selection: OnceLock<crate::selection::SelectionTables>,
     boundary_only_full_power: OnceLock<bool>,
-    fast: OnceLock<crate::fast::master::FastMaster>,
+    fast: OnceLock<crate::sim::master::FastMaster>,
 }
 
 pub(crate) fn grow_modifier(row: &Cell) -> Cell {
@@ -632,36 +632,6 @@ impl Master {
             .and_then(|t| t.by_id.get(id).map(|i| &t.rows[*i]))
             .unwrap_or(&Cell::Null)
     }
-    pub(crate) fn captured_grows(
-        &self,
-        id: &str,
-        up: i32,
-        count: i32,
-        ids: &[Cell],
-        build: impl FnOnce() -> R<Cell>,
-    ) -> R<Arc<Cell>> {
-        let Some(form) = self.form(id, up) else {
-            return build().map(Arc::new);
-        };
-        if let Some(hit) = form
-            .captured
-            .read()
-            .unwrap()
-            .get(&count)
-            .and_then(|v| v.get(ids))
-        {
-            return Ok(Arc::clone(hit));
-        }
-        // A miss only blocks readers of this form; the builder reads immutable master rows.
-        let mut slots = form.captured.write().unwrap();
-        let variants = slots.entry(count).or_default();
-        if let Some(hit) = variants.get(ids) {
-            return Ok(Arc::clone(hit));
-        }
-        let value = Arc::new(build()?);
-        variants.insert(ids.into(), Arc::clone(&value));
-        Ok(value)
-    }
     #[inline]
     pub(crate) fn form_index_of(&self, id: &str, up: i32) -> Option<usize> {
         self.form_index(id, up)
@@ -691,36 +661,6 @@ impl Master {
             .unwrap_or(&Cell::Null)
     }
     #[inline]
-    pub(crate) fn card_of(&self, card: &Card) -> &Cell {
-        self.form_of(card)
-            .map(|i| &self.card_table.rows[self.forms[i].row])
-            .unwrap_or(&Cell::Null)
-    }
-    #[inline]
-    pub(crate) fn base_costs(&self, card: &Card) -> BaseCosts {
-        self.form_of(card)
-            .and_then(|i| self.forms[i].costs)
-            .unwrap_or_else(|| BaseCosts::missing(card))
-    }
-    #[inline]
-    pub(crate) fn play_trigger_of(&self, card: &Card) -> Option<usize> {
-        self.form_of(card).and_then(|i| self.forms[i].play_trigger)
-    }
-    #[inline]
-    pub(crate) fn move_trigger_of(&self, card: &Card) -> (u8, &[(usize, Option<usize>)]) {
-        match self.form_of(card) {
-            Some(i) => {
-                let f = &self.forms[i];
-                (f.move_trigger_type, &self.move_entries[f.move_entries.clone()])
-            }
-            None => (MOVE_TRIG_NONE, &[]),
-        }
-    }
-    #[inline]
-    pub(crate) fn card_can_upgrade_of(&self, card: &Card) -> Option<bool> {
-        self.form_of(card).map(|i| self.forms[i].can_upgrade)
-    }
-    #[inline]
     pub(crate) fn search_index(&self, id: &str) -> Option<usize> {
         self.search_table.by_id.get(id).copied()
     }
@@ -729,8 +669,8 @@ impl Master {
         self.search_filters[search_idx].bits()
     }
     #[inline]
-    pub(crate) fn fast(&self) -> &crate::fast::master::FastMaster {
-        self.fast.get_or_init(|| crate::fast::master::FastMaster::compile(self))
+    pub(crate) fn fast(&self) -> &crate::sim::master::FastMaster {
+        self.fast.get_or_init(|| crate::sim::master::FastMaster::compile(self))
     }
     #[inline]
     pub(crate) fn search_form_matches(&self, search_idx: usize, form_idx: usize) -> bool {
@@ -742,7 +682,7 @@ impl Master {
                 let row = &self.card_table.rows[f.row];
                 let id = s(&row["id"]);
                 let up = crate::n(&row["upgradeCount"]);
-                if crate::pools::matches_form_pure(self, sv, id, up) {
+                if crate::master_views::matches_form_pure(self, sv, id, up) {
                     words[fi >> 6] |= 1u64 << (fi & 63);
                 }
             }
@@ -757,26 +697,6 @@ impl Master {
     #[inline]
     pub(crate) fn form_row(&self, form_idx: usize) -> &Cell {
         &self.card_table.rows[self.forms[form_idx].row]
-    }
-    #[inline]
-    pub(crate) fn form_effects_at(&self, form_idx: usize) -> &Cell {
-        self.resolved(&self.forms[form_idx])
-    }
-    #[inline]
-    pub(crate) fn card_effect_views_at<'a>(
-        &'a self,
-        form_idx: Option<usize>,
-    ) -> impl ExactSizeIterator<Item = EffectView<'a>> + Clone + 'a {
-        let (rows, indices) = form_idx.map_or((&[][..], &[][..]), |fi| {
-            let form = &self.forms[fi];
-            (
-                arr(&self.resolved(form)["effects"]),
-                &self.play_indices[form.plays.clone()],
-            )
-        });
-        rows.iter()
-            .zip(indices)
-            .map(move |(row, &i)| self.programs[i].bind(row))
     }
     #[inline]
     pub(crate) fn trigger_index(&self, id: &str) -> Option<usize> {
@@ -795,22 +715,6 @@ impl Master {
         match &self.search_table.rows.get(idx)?["id"] {
             Cell::String(s) if !s.is_empty() => Some(Arc::clone(s)),
             _ => None,
-        }
-    }
-    #[inline]
-    pub(crate) fn search_row_index(&self, row: &Cell) -> Option<usize> {
-        let len = self.search_table.rows.len();
-        if len == 0 {
-            return None;
-        }
-        let base = self.search_table.rows.as_ptr() as usize;
-        let ptr = row as *const Cell as usize;
-        let stride = std::mem::size_of::<Cell>();
-        let diff = ptr.checked_sub(base)?;
-        if diff < len * stride && diff % stride == 0 {
-            Some(diff / stride)
-        } else {
-            None
         }
     }
     pub fn card_can_upgrade(&self, id: &str, up: i32) -> Option<bool> {

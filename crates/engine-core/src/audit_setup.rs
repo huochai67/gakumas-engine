@@ -88,5 +88,5 @@ pub fn audit_matches(master: &Master, id: &str, card: Cell) -> R<bool> {
     if search.row.is_null() {
         return Err(format!("missing evidence search {id}"));
     }
-    search.matches(master, &Card::from_cell(card))
+    search.matches_card(master, &Card::from_cell(card))
 }

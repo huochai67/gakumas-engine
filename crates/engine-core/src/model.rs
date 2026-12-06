@@ -130,12 +130,6 @@ impl StanceCounts {
         )
     }
     #[inline]
-    pub(crate) fn add(&mut self, key: &str, delta: i32) {
-        let i = Self::slot(key).expect("only native stance counters are incremented");
-        self.values[i] += delta;
-        self.wire_extras.remove(key);
-    }
-    #[inline]
     #[allow(dead_code)]
     pub(crate) fn exact_values(&self) -> Option<&[i32; 6]> {
         self.wire_extras.is_empty().then_some(&self.values)
@@ -244,9 +238,6 @@ impl Drink {
             extras: self.extras.clone(),
         }
     }
-    pub(crate) fn matches_id(&self, id: &str) -> bool {
-        self.id.as_deref() == Some(id)
-    }
 }
 impl data::ToCell for Drink {
     fn to_cell(&self) -> Cell {
@@ -313,8 +304,6 @@ pub struct Engine {
     pub(crate) audit_log: Vec<Cell>,
     selectors: Option<Vec<Vec<usize>>>,
     select_cursor: usize,
-    pub(crate) select_live: bool,
-    pub(crate) select_fired: bool,
 }
 impl Engine {
     pub(crate) fn empty(master: Arc<Master>, opts: &mut Cell) -> Self {
@@ -372,8 +361,6 @@ impl Engine {
             audit_log: Vec::new(),
             selectors: None,
             select_cursor: 0,
-            select_live: false,
-            select_fired: false,
         }
     }
     /// Return a thread-local non-atomic `Rc` handle pinning `self.master` without touching
@@ -391,25 +378,6 @@ impl Engine {
                 }
             }
             let fresh = std::rc::Rc::new(Arc::clone(&self.master));
-            *slot = Some(std::rc::Rc::clone(&fresh));
-            fresh
-        })
-    }
-    /// Return a thread-local non-atomic `Rc` handle pinning `self.config` without touching
-    /// the shared `Arc<config::Config>` atomic refcount across worker threads.
-    #[inline]
-    pub(crate) fn pin_config(&self) -> std::rc::Rc<Arc<config::Config>> {
-        thread_local! {
-            static TLS_CONFIG: std::cell::RefCell<Option<std::rc::Rc<Arc<config::Config>>>> = const { std::cell::RefCell::new(None) };
-        }
-        TLS_CONFIG.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if let Some(ref cached) = *slot {
-                if Arc::ptr_eq(cached, &self.config) {
-                    return std::rc::Rc::clone(cached);
-                }
-            }
-            let fresh = std::rc::Rc::new(Arc::clone(&self.config));
             *slot = Some(std::rc::Rc::clone(&fresh));
             fresh
         })
@@ -495,8 +463,6 @@ impl Engine {
         self.audit_log.clone_from(&src.audit_log);
         self.selectors.clone_from(&src.selectors);
         self.select_cursor = src.select_cursor;
-        self.select_live = src.select_live;
-        self.select_fired = src.select_fired;
     }
     #[inline]
     pub fn setting(&self, key: &str) -> i32 {
@@ -533,13 +499,6 @@ impl Engine {
         !self.config.support_cards.is_empty()
     }
     #[inline]
-    pub(crate) fn next_rand(&mut self, bound: u32) -> u32 {
-        if !self.x.in_support_upgrade_roll {
-            self.x.deck_audit |= DECK_AUDIT_RNG;
-        }
-        next_rand(&mut self.rng, bound)
-    }
-    #[inline]
     pub(crate) fn next_key(&mut self) -> u32 {
         if !self.x.in_support_upgrade_roll {
             self.x.deck_audit |= DECK_AUDIT_RNG;
@@ -547,11 +506,6 @@ impl Engine {
         let r = self.rng ^ 0x8000_0000;
         advance(&mut self.rng);
         r
-    }
-    pub(crate) fn shuffle(&mut self, cards: &mut [C]) {
-        for i in (1..cards.len()).rev() {
-            cards.swap(i, self.next_rand((i + 1) as u32) as usize);
-        }
     }
     pub(crate) fn unmodeled(&mut self, what: &str) -> R {
         self.unsupported.push(what.to_owned());
@@ -561,122 +515,20 @@ impl Engine {
             Ok(())
         }
     }
-    pub(crate) fn play_input(&mut self) {
-        if self.audit && self.x.choices_by_play.enabled() {
-            let ordinal = self
-                .played
-                .iter()
-                .rev()
-                .take_while(|p| p.turn == self.turn)
-                .count();
-            self.x.move_targets = self.x.choices_by_play.targets(self.turn, ordinal);
-        }
-    }
-    pub(crate) fn has_selector(&self) -> bool {
-        self.selectors.is_some() || self.select_live || self.x.history_actions.recorded()
-    }
     /// Install a strict caller-supplied Select prefix. Missing choices return the ordered
     /// candidates and legal bounds. Retry on a fresh fork, never on a half-executed branch.
     pub fn set_choices(&mut self, choices: Vec<Vec<usize>>) {
         self.selectors = Some(choices);
         self.select_cursor = 0;
     }
-    pub(crate) fn select_indexes(
-        &mut self,
-        candidates: &[C],
-        min: i32,
-        max: i32,
-        effect: &Cell,
-    ) -> R<Option<Vec<usize>>> {
-        let recorded = self.x.history_actions.recorded();
-        // Native replay records the selected indexes, not an interactive choice
-        // request. Preserve its empty/short selections and Shortage semantics;
-        // effect bounds constrain caller choices, not recorded action payloads.
-        let (min_count, max_count) = if recorded {
-            (0, candidates.len())
-        } else {
-            let max = (max.max(0) as usize).min(candidates.len());
-            ((min.max(0) as usize).min(max), max)
-        };
-        let ordinal = if recorded { self.x.native_history_cursor as usize } else { self.select_cursor };
-        let validate = |choice: &[usize]| -> R {
-            if choice.len() < min_count
-                || choice.len() > max_count
-                || choice.iter().enumerate().any(|(i, k)| {
-                    *k >= candidates.len() || choice[..i].contains(k)
-                })
-            {
-                return Err(format!(
-                    "invalid Select {ordinal}: {choice:?}, {min_count}..={max_count} of {}",
-                    candidates.len()
-                ));
-            }
-            Ok(())
-        };
-        if recorded {
-            let choice = self.consume_history(4)?;
-            validate(choice)?;
-            return Ok(Some(choice.to_vec()));
-        }
-        if self.selectors.is_none() && self.select_live {
-            self.select_fired = true;
-            let choice = crate::search::sample_select_live(self, candidates, min, max, effect);
-            validate(&choice)?;
-            return Ok(Some(choice));
-        }
-        let Some(choices) = &self.selectors else {
-            return Ok(None);
-        };
-        let Some(choice) = choices.get(self.select_cursor) else {
-            if let Some(pick) = crate::search::implicit_hosted_pick(self, candidates, min, max, effect) {
-                validate(&pick)?;
-                return Ok(Some(pick));
-            }
-            if crate::search::endgame::capture(self, candidates, min, max, effect) {
-                return Err("tail select".to_owned());
-            }
-            // Freshly generated candidates need not belong to a pool. Include their
-            // identities, not just handles that only this unfinished branch understands.
-            let options: Vec<_> = candidates.iter().map(|&c| self.card(c).to_cell()).collect();
-            return Err(format!(
-                "SELECT_REQUIRED {}",
-                data!({"ordinal":self.select_cursor,"candidates":options,"min":min,"max":max})
-            ));
-        };
-        validate(choice)?;
-        self.select_cursor += 1;
-        Ok(Some(choice.clone()))
+    pub(crate) fn has_selector(&self) -> bool {
+        self.selectors.is_some() || self.x.history_actions.recorded()
     }
     pub(crate) fn take_selectors(&mut self) -> Option<Vec<Vec<usize>>> {
         self.select_cursor = 0;
         self.selectors.take()
     }
     pub(crate) fn verify_strict_warnings(&self) -> R {
-        if self.strict && !self.audit {
-            for (key, values) in [
-                ("unsupportedGrows", &self.x.unsupported_grows),
-                ("unsupportedItems", &self.x.unsupported_items),
-                ("unsupportedDrinks", &self.x.unsupported_drinks),
-                ("customizationWarnings", &self.x.customization_warnings),
-            ] {
-                if !values.is_empty() {
-                    return Err(format!("{key}: {}", data!(values)));
-                }
-            }
-        }
-        Ok(())
-    }
-    #[allow(dead_code)]
-    fn verify_choices(&mut self) -> R {
-        if let Some(choices) = self.selectors.take() {
-            if self.select_cursor != choices.len() {
-                return Err(format!(
-                    "used {}/{} Selects",
-                    self.select_cursor,
-                    choices.len()
-                ));
-            }
-        }
         if self.strict && !self.audit {
             for (key, values) in [
                 ("unsupportedGrows", &self.x.unsupported_grows),
