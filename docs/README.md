@@ -5,6 +5,7 @@
 - [notes/algorithms.md](notes/algorithms.md)：主线五大固化算法路线、署名归属（Astra / Neon）、标准复现命令、本地 Dev-60 五路线评测对照与 `v0 → v26+` 版本迭代日志。
 - [notes/seedlock-fast-v10.md](notes/seedlock-fast-v10.md)：**`v0.3.0` 发布版（`seedlock-fast v10.0` / 线上 `gakumas-engine-seedlock-v9`）**完整技术交接文档——正交双岛延迟饮料 L3/L4、L2 饮料日历、早期饮料局内复核、纯算法耗时预算管家、三代 100% 逐比特无损引擎优化、淘汰实验复盘与本地/线上全版本对照（完整中间研究提交归档于 `archive/seed-lock-v10`）。
 - [notes/fast-engine-review-563441d.md](notes/fast-engine-review-563441d.md)：`563441d` 的 FastEngine 与 GNRPA 静态审核：克隆安全、路线重放、规则偏差及修复验收。
+- [notes/simcore-unification-plan.md](notes/simcore-unification-plan.md)：方案 C 实施方案——单内核 `SimCore<O, S>` + 零成本 `Observer`/`SelectDriver` 外壳统一架构、43 处 `Unsupported` 清零清单与 6 阶段迁移路线图。
 
 ## 二、游戏底层机制与规则审计参考（`docs/reference/`）
 
