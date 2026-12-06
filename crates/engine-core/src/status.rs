@@ -11,14 +11,43 @@ macro_rules! status_kinds {
     ($($name:ident),+ $(,)?) => {
         #[allow(non_camel_case_types)]
         #[repr(u8)]
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Kind { $($name,)+ End }
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub(crate) enum Kind { $($name,)+ End }
         impl Kind {
-            fn parse(name: &str) -> Option<Self> {
+            #[inline]
+            pub(crate) fn parse(name: &str) -> Option<Self> {
                 match name { $(stringify!($name) => Some(Self::$name),)+ _ => None }
             }
-            fn name(self) -> &'static str {
+            #[inline]
+            pub(crate) fn name(self) -> &'static str {
                 match self { $(Self::$name => stringify!($name),)+ Self::End => unreachable!() }
+            }
+            #[inline(always)]
+            pub(crate) const fn bit(self) -> u64 {
+                1u64 << (self as u8)
+            }
+            #[inline]
+            pub(crate) const fn is_debuff(self) -> bool {
+                matches!(
+                    self,
+                    Self::staminaConsumptionAdd
+                        | Self::staminaConsumptionAddFix
+                        | Self::blockRestriction
+                        | Self::blockAddDown
+                        | Self::blockAddDownFix
+                        | Self::staminaRecoverRestriction
+                        | Self::lessonDebuff
+                        | Self::parameterDebuff
+                        | Self::slump
+                        | Self::lessonMultipleDown
+                        | Self::stanceLock
+                        | Self::cardPlayLimit
+                        | Self::drawDown
+                        | Self::buffConsumptionAdd
+                        | Self::stanceLockConcentration
+                        | Self::stanceLockFullPower
+                        | Self::stanceLockPreservation
+                )
             }
         }
     }
@@ -184,6 +213,41 @@ pub struct Status {
 impl Status {
     const BASE: u16 = Slot::Id.bit() | Slot::Kind.bit() | Slot::Value.bit() | Slot::Turns.bit();
 
+    #[inline]
+    pub(crate) fn new_k(kind: Kind, value: i32, turns: i32, granted_turn: Option<i64>) -> Self {
+        let mut present = Self::BASE;
+        if granted_turn.is_some() {
+            present |= Slot::GrantedTurn.bit()
+        }
+        Self {
+            id: Name::Known(kind),
+            kind: Name::Known(kind),
+            value,
+            turns,
+            granted_turn: granted_turn.unwrap_or(0),
+            present,
+            turns_non_null: true,
+            ..Self::default()
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn is_k(&self, k: Kind) -> bool {
+        matches!(self.kind, Name::Known(x) if x == k)
+    }
+    #[inline(always)]
+    pub(crate) fn is_canonical_simple(&self) -> bool {
+        self.extra.is_none() && self.irregular == 0 && matches!(self.search_id, SearchId::Null)
+    }
+    #[inline]
+    pub(crate) fn set_granted_turn(&mut self, turn: i64) {
+        self.canonical(Slot::GrantedTurn);
+        self.granted_turn = turn;
+    }
+    #[inline]
+    pub(crate) fn mark_item_grant(&mut self) {
+        self.canonical(Slot::ItemGrant);
+        self.set_flag(Slot::ItemGrant, true);
+    }
     pub fn new(id: &str, kind: &str, value: i32, turns: i32, granted_turn: Option<i64>) -> Self {
         let kind_name = Name::new(kind);
         let id = if id == kind {
@@ -424,7 +488,7 @@ impl Status {
     /// Unlike repeat/cost modifiers, immunity decrements `uses` itself. A
     /// native immunity row with no explicit count blocks exactly once.
     pub fn debuff_blocks(&self) -> i64 {
-        if self.is_kind("antiDebuff") { self.uses_i64().unwrap_or(1) } else { 0 }
+        if self.is_k(Kind::antiDebuff) { self.uses_i64().unwrap_or(1) } else { 0 }
     }
     pub(crate) fn ticks_on_grant(&self) -> bool {
         self.truth & (Slot::TurnStartGrant.bit() | Slot::ItemGrant.bit()) != 0
@@ -476,36 +540,47 @@ impl Status {
 
 #[derive(Clone, Copy)]
 struct Totals {
-    count: usize,
     value: i32,
     turns: i32,
     multiple: f32,
     live_multiple: f32,
+    count: u16,
     value_overflow: bool,
     turns_overflow: bool,
 }
 const EMPTY: Totals = Totals {
-    count: 0,
     value: 0,
     turns: 0,
     multiple: 1.0,
     live_multiple: 1.0,
+    count: 0,
     value_overflow: false,
     turns_overflow: false,
 };
 type Index = [Totals; Kind::End as usize];
+const MASK_VALID: u64 = 1u64 << 63;
 
 // An untouched fork shares both the rows and their lazily built totals. A
 // writer copies only the rows, never the old index or any sparse field payloads.
-#[derive(Default)]
 struct StatusStore {
     rows: Vec<Status>,
+    present_mask: u64,
     index: OnceLock<Index>,
+}
+impl Default for StatusStore {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            present_mask: MASK_VALID,
+            index: OnceLock::new(),
+        }
+    }
 }
 impl Clone for StatusStore {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
+            present_mask: self.present_mask,
             index: self
                 .index
                 .get()
@@ -521,14 +596,14 @@ pub struct StatusList(Arc<StatusStore>);
 
 impl StatusList {
     #[inline]
-    fn recompute_kind(rows: &[Status], index: &mut Index, kind: Kind) {
+    fn recompute_kind_mask(rows: &[Status], kind: Kind) -> Totals {
         let mut t = EMPTY;
         for row in rows {
             if let Name::Known(k) = row.kind {
                 if k == kind {
                     let value = row.value;
                     let turns = row.turns;
-                    t.count += 1;
+                    t.count = t.count.saturating_add(1);
                     let (v, vo) = t.value.overflowing_add(value);
                     let (d, dt) = t.turns.overflowing_add(turns);
                     t.value = v;
@@ -543,19 +618,75 @@ impl StatusList {
                 }
             }
         }
-        index[kind as usize] = t;
+        t
+    }
+    #[inline]
+    fn sync_kind_in_store(store: &mut StatusStore, kind: Kind) {
+        if let Some(index) = store.index.get_mut() {
+            let t = Self::recompute_kind_mask(&store.rows, kind);
+            let present = t.count != 0;
+            index[kind as usize] = t;
+            if store.present_mask & MASK_VALID != 0 {
+                if present {
+                    store.present_mask |= kind.bit();
+                } else {
+                    store.present_mask &= !kind.bit();
+                }
+            }
+        } else if store.present_mask & MASK_VALID != 0 {
+            let present = store.rows.iter().any(|r| r.is_k(kind));
+            if present {
+                store.present_mask |= kind.bit();
+            } else {
+                store.present_mask &= !kind.bit();
+            }
+        }
+    }
+    #[inline]
+    pub(crate) fn update_k<R>(&mut self, kind: Kind, f: impl FnOnce(&mut Vec<Status>) -> R) -> R {
+        let store = Arc::make_mut(&mut self.0);
+        let out = f(&mut store.rows);
+        Self::sync_kind_in_store(store, kind);
+        out
     }
     pub(crate) fn update_kind<R>(&mut self, key: &str, f: impl FnOnce(&mut Vec<Status>) -> R) -> R {
         if let Some(kind) = Kind::parse(key) {
-            let store = Arc::make_mut(&mut self.0);
-            let out = f(&mut store.rows);
-            if let Some(index) = store.index.get_mut() {
-                Self::recompute_kind(&store.rows, index, kind);
-            }
-            out
+            self.update_k(kind, f)
         } else {
             f(self.deref_mut())
         }
+    }
+    #[inline]
+    pub(crate) fn update_first_k(
+        &mut self,
+        kind: Kind,
+        pred: impl FnMut(&Status) -> bool,
+        edit: impl FnOnce(&mut Status),
+    ) -> bool {
+        if !self.has_k(kind) {
+            return false;
+        }
+        let Some(i) = self.0.rows.iter().position(pred) else {
+            return false;
+        };
+        self.update_k(kind, |rows| edit(&mut rows[i]));
+        true
+    }
+    #[inline]
+    pub(crate) fn update_last_k(
+        &mut self,
+        kind: Kind,
+        pred: impl FnMut(&Status) -> bool,
+        edit: impl FnOnce(&mut Status),
+    ) -> bool {
+        if !self.has_k(kind) {
+            return false;
+        }
+        let Some(i) = self.0.rows.iter().rposition(pred) else {
+            return false;
+        };
+        self.update_k(kind, |rows| edit(&mut rows[i]));
+        true
     }
     pub(crate) fn update_first_of_kind(
         &mut self,
@@ -594,17 +725,67 @@ impl StatusList {
             });
         });
     }
+    pub(crate) fn tick_and_retain(&mut self, turn: i32) {
+        let ticks = |x: &Status| x.ticks_on_grant() || x.granted_turn() != turn;
+        let morphs = |x: &Status| x.is_k(Kind::metamorphoseBefore) && x.turns() <= 0;
+        let any_change = self.0.rows.iter().any(|x| ticks(x) || morphs(x) || x.turns() <= 0);
+        if !any_change {
+            return;
+        }
+        let store = Arc::make_mut(&mut self.0);
+        for x in &mut store.rows {
+            if ticks(x) {
+                x.set_turns(x.turns() - 1);
+            }
+            if morphs(x) {
+                x.metamorphose();
+            }
+        }
+        store.rows.retain(|x| x.turns() > 0);
+        let mut mask = MASK_VALID;
+        for row in &store.rows {
+            if let Name::Known(k) = row.kind {
+                mask |= k.bit();
+            }
+        }
+        store.present_mask = mask;
+        store.index.take();
+    }
+    pub(crate) fn reset_from(&mut self, src: &Self) {
+        if Arc::ptr_eq(&self.0, &src.0) {
+            return;
+        }
+        if let Some(store) = Arc::get_mut(&mut self.0) {
+            store.rows.clone_from(&src.0.rows);
+            store.present_mask = src.0.present_mask;
+            match (store.index.get_mut(), src.0.index.get()) {
+                (Some(dst), Some(s)) => *dst = *s,
+                (None, Some(s)) => {
+                    let _ = store.index.set(*s);
+                }
+                (Some(_), None) => {
+                    store.index.take();
+                }
+                (None, None) => {}
+            }
+        } else {
+            self.0 = Arc::clone(&src.0);
+        }
+    }
     pub(crate) fn detach_for_thread(&self) -> Self {
         Self(Arc::new((*self.0).clone()))
     }
     pub fn push(&mut self, row: Status) {
         let store = Arc::make_mut(&mut self.0);
-        if let Some(index) = store.index.get_mut() {
-            if let Name::Known(kind) = row.kind {
+        if let Name::Known(kind) = row.kind {
+            if store.present_mask & MASK_VALID != 0 {
+                store.present_mask |= kind.bit();
+            }
+            if let Some(index) = store.index.get_mut() {
                 let t = &mut index[kind as usize];
                 let value = row.value;
                 let turns = row.turns;
-                t.count += 1;
+                t.count = t.count.saturating_add(1);
                 let (v, vo) = t.value.overflowing_add(value);
                 let (d, dt) = t.turns.overflowing_add(turns);
                 t.value = v;
@@ -714,12 +895,6 @@ impl StatusList {
         let i = self.iter().position(f)?;
         Some(&mut self[i])
     }
-    pub(crate) fn from_first_mut(&mut self, f: impl FnMut(&Status) -> bool) -> &mut [Status] {
-        match self.iter().position(f) {
-            Some(i) => &mut self[i..],
-            None => &mut [],
-        }
-    }
     pub(crate) fn through_last_mut(&mut self, f: impl FnMut(&Status) -> bool) -> &mut [Status] {
         match self.iter().rposition(f) {
             Some(i) => &mut self[..=i],
@@ -737,8 +912,8 @@ impl StatusList {
             retain
         });
     }
-    fn totals(&self, key: &str) -> Option<&Totals> {
-        let kind = Kind::parse(key)?;
+    #[inline]
+    fn totals_k(&self, kind: Kind) -> &Totals {
         let index = self.0.index.get_or_init(|| {
             native_span!(StatusRebuild);
             let mut index = [EMPTY; Kind::End as usize];
@@ -749,17 +924,13 @@ impl StatusList {
                 let t = &mut index[kind as usize];
                 let value = row.value;
                 let turns = row.turns;
-                t.count += 1;
-                // Defer a potentially overflowing sum to its own query. Merely
-                // asking whether a different status exists must never overflow.
+                t.count = t.count.saturating_add(1);
                 let (v, vo) = t.value.overflowing_add(value);
                 let (d, dt) = t.turns.overflowing_add(turns);
                 t.value = v;
                 t.turns = d;
                 t.value_overflow |= vo;
                 t.turns_overflow |= dt;
-                // Do not derive these from the integer sum: rounding at each f32
-                // addition, in insertion order, is part of the simulation.
                 let p = value as f32 / 1000.0;
                 t.multiple += p;
                 if turns > 0 {
@@ -768,38 +939,97 @@ impl StatusList {
             }
             index
         });
-        Some(&index[kind as usize])
+        &index[kind as usize]
     }
     fn matching<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Status> + 'a {
         self.iter().filter(move |row| row.is_kind(key))
     }
+    fn matching_k(&self, kind: Kind) -> impl Iterator<Item = &Status> + '_ {
+        self.iter().filter(move |row| row.is_k(kind))
+    }
+    #[inline(always)]
+    pub(crate) fn has_k(&self, kind: Kind) -> bool {
+        let m = self.0.present_mask;
+        if m & MASK_VALID != 0 {
+            (m & kind.bit()) != 0
+        } else {
+            self.totals_k(kind).count != 0
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn count_k(&self, kind: Kind) -> i32 {
+        let m = self.0.present_mask;
+        if m & MASK_VALID != 0 && (m & kind.bit()) == 0 {
+            return 0;
+        }
+        self.totals_k(kind).count as i32
+    }
+    #[inline(always)]
+    pub(crate) fn value_k(&self, kind: Kind) -> i32 {
+        let m = self.0.present_mask;
+        if m & MASK_VALID != 0 && (m & kind.bit()) == 0 {
+            return 0;
+        }
+        let t = self.totals_k(kind);
+        if !t.value_overflow {
+            t.value
+        } else {
+            self.matching_k(kind).map(Status::value).sum()
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn turns_k(&self, kind: Kind) -> i32 {
+        let m = self.0.present_mask;
+        if m & MASK_VALID != 0 && (m & kind.bit()) == 0 {
+            return 0;
+        }
+        let t = self.totals_k(kind);
+        if !t.turns_overflow {
+            t.turns
+        } else {
+            self.matching_k(kind).map(Status::turns).sum()
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn multiple_k(&self, kind: Kind, live: bool) -> f32 {
+        let m = self.0.present_mask;
+        if m & MASK_VALID != 0 && (m & kind.bit()) == 0 {
+            return 1.0;
+        }
+        let t = self.totals_k(kind);
+        if live { t.live_multiple } else { t.multiple }
+    }
     pub(crate) fn count(&self, key: &str) -> i32 {
-        self.totals(key)
-            .map_or_else(|| self.matching(key).count() as i32, |t| t.count as i32)
+        if let Some(k) = Kind::parse(key) {
+            return self.count_k(k);
+        }
+        self.matching(key).count() as i32
     }
     pub(crate) fn has(&self, key: &str) -> bool {
-        self.totals(key)
-            .map_or_else(|| self.matching(key).next().is_some(), |t| t.count != 0)
+        if let Some(k) = Kind::parse(key) {
+            return self.has_k(k);
+        }
+        self.matching(key).next().is_some()
     }
     pub(crate) fn value(&self, key: &str) -> i32 {
-        self.totals(key)
-            .filter(|t| !t.value_overflow)
-            .map_or_else(|| self.matching(key).map(Status::value).sum(), |t| t.value)
+        if let Some(k) = Kind::parse(key) {
+            return self.value_k(k);
+        }
+        self.matching(key).map(Status::value).sum()
     }
     pub(crate) fn turns(&self, key: &str) -> i32 {
-        self.totals(key)
-            .filter(|t| !t.turns_overflow)
-            .map_or_else(|| self.matching(key).map(Status::turns).sum(), |t| t.turns)
+        if let Some(k) = Kind::parse(key) {
+            return self.turns_k(k);
+        }
+        self.matching(key).map(Status::turns).sum()
     }
     pub(crate) fn multiple(&self, key: &str, live: bool) -> f32 {
-        self.totals(key).map_or_else(
-            || {
-                self.matching(key)
-                    .filter(|row| !live || row.turns > 0)
-                    .fold(1.0, |m, row| m + row.value as f32 / 1000.0)
-            },
-            |t| if live { t.live_multiple } else { t.multiple },
-        )
+        if let Some(k) = Kind::parse(key) {
+            return self.multiple_k(k, live);
+        }
+        self.matching(key)
+            .filter(|row| !live || row.turns > 0)
+            .fold(1.0, |m, row| m + row.value as f32 / 1000.0)
     }
 }
 
@@ -812,6 +1042,7 @@ impl Deref for StatusList {
 impl DerefMut for StatusList {
     fn deref_mut(&mut self) -> &mut Vec<Status> {
         let store = Arc::make_mut(&mut self.0);
+        store.present_mask = 0;
         store.index.take();
         &mut store.rows
     }

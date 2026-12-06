@@ -16,12 +16,36 @@ struct Table {
     rows: Box<[Cell]>,
     by_id: HashMap<Arc<str>, usize>,
 }
+pub(crate) const MOVE_TRIG_NONE: u8 = 0;
+pub(crate) const MOVE_TRIG_HAND: u8 = 1;
+pub(crate) const MOVE_TRIG_GRAVE: u8 = 2;
+pub(crate) const MOVE_TRIG_LOST: u8 = 3;
+pub(crate) const MOVE_TRIG_HOLD: u8 = 4;
+pub(crate) const MOVE_TRIG_DECK: u8 = 5;
+
+#[inline]
+pub(crate) fn parse_move_trigger_type(s: &str) -> u8 {
+    let tail = s.strip_prefix("ProduceCardMoveEffectTriggerType_").unwrap_or(s);
+    match tail {
+        "Hand" => MOVE_TRIG_HAND,
+        "Grave" => MOVE_TRIG_GRAVE,
+        "Lost" => MOVE_TRIG_LOST,
+        "Hold" => MOVE_TRIG_HOLD,
+        "Deck" => MOVE_TRIG_DECK,
+        _ => MOVE_TRIG_NONE,
+    }
+}
+
 struct Form {
     row: usize,
+    upgrade_count: i32,
     costs: Option<BaseCosts>,
     play_trigger: Option<usize>,
     custom: usize,
     plays: Range<usize>,
+    move_trigger_type: u8,
+    move_entries: Range<usize>,
+    can_upgrade: bool,
     effects: OnceLock<Cell>,
     // The ordered captured operands can include structured grow rows, not just IDs.
     // Use the borrowed slice on hits: no JSON key formatting or effect-tree clones.
@@ -58,6 +82,8 @@ pub(crate) enum ClauseKind {
     StaminaUpMultiple,
     ConditionThresholdMultiple,
     CardSearchCountUp,
+    PlayCardLesson,
+    PlayCardSkill,
     Unknown,
 }
 
@@ -122,6 +148,8 @@ fn compile_trigger_clauses(row: &Cell, search_by_id: &HashMap<Arc<str>, usize>) 
                 "StaminaUpMultiple" => ClauseKind::StaminaUpMultiple,
                 "ConditionThresholdMultiple" => ClauseKind::ConditionThresholdMultiple,
                 "CardSearchCountUp" => ClauseKind::CardSearchCountUp,
+                "PlayCardLesson" => ClauseKind::PlayCardLesson,
+                "PlayCardSkill" => ClauseKind::PlayCardSkill,
                 _ => ClauseKind::Unknown,
             };
             let negated = s(&row["fieldStatusCheckTypes"][i]).ends_with("_Not");
@@ -221,6 +249,7 @@ pub struct Master {
     programs: Box<[EffectProgram]>,
     search_table: Table,
     search_filters: Box<[CardFilter]>,
+    search_form_bits: Box<[OnceLock<Box<[u64]>>]>,
     trigger_table: Table,
     trigger_clauses: Box<[Box<[CompiledClause]>]>,
     item_table: Table,
@@ -228,6 +257,7 @@ pub struct Master {
     // Dense execution spans omit missing references. The source plays remain
     // available for the exact diagnostic when a span is shorter than its source.
     play_indices: Box<[usize]>,
+    move_entries: Box<[(usize, Option<usize>)]>,
     cards: HashMap<String, Forms>,
     forms: Box<[Form]>,
     profiles: Vec<Profile>,
@@ -241,6 +271,7 @@ pub struct Master {
     empty_custom: Cell,
     pub(crate) selection: OnceLock<crate::selection::SelectionTables>,
     boundary_only_full_power: OnceLock<bool>,
+    fast: OnceLock<crate::fast::master::FastMaster>,
 }
 
 pub(crate) fn grow_modifier(row: &Cell) -> Cell {
@@ -384,7 +415,9 @@ impl Master {
         let effect_table = tables.remove("ProduceExamEffect").unwrap();
         let item_table = tables.remove("ProduceItemEffect").unwrap();
         let search_table = tables.remove("ProduceCardSearch").unwrap();
-        let search_filters = search_table.rows.iter().map(CardFilter::compile).collect();
+        let search_filters: Box<[CardFilter]> = search_table.rows.iter().map(CardFilter::compile).collect();
+        let search_form_bits: Box<[OnceLock<Box<[u64]>>]> =
+            (0..search_table.rows.len()).map(|_| OnceLock::new()).collect();
         let trigger_table = tables.remove("ProduceExamTrigger").unwrap();
         let trigger_clauses = trigger_table
             .rows
@@ -421,6 +454,7 @@ impl Master {
         let mut cards = HashMap::<String, Forms>::new();
         let mut forms = Vec::with_capacity(card_table.rows.len());
         let mut play_indices = Vec::new();
+        let mut move_entries = Vec::new();
         for (i, row) in card_table.rows.iter().enumerate() {
             let id = s(&row["id"]);
             let up = n(&row["upgradeCount"]);
@@ -448,11 +482,40 @@ impl Master {
                     trigger_table.by_id.get(tid).copied()
                 }
             };
+            let move_trigger_type = parse_move_trigger_type(s(&row["moveEffectTriggerType"]));
+            let move_start = move_entries.len();
+            if move_trigger_type != MOVE_TRIG_NONE {
+                for (mi, mid) in refs(&row["moveProduceExamEffectIds"], "produceExamEffectId")
+                    .into_iter()
+                    .enumerate()
+                {
+                    let Some(&eidx) = effect_table.by_id.get(mid) else {
+                        continue;
+                    };
+                    let rf = &row["moveProduceExamTriggerIds"][mi];
+                    let tid = rf.as_str().unwrap_or_else(|| {
+                        ["produceExamTriggerId", "__ref", "id"]
+                            .into_iter()
+                            .find_map(|key| rf[key].as_str().filter(|s| !s.is_empty()))
+                            .unwrap_or("")
+                    });
+                    let tidx = if tid.is_empty() {
+                        None
+                    } else {
+                        trigger_table.by_id.get(tid).copied()
+                    };
+                    move_entries.push((eidx, tidx));
+                }
+            }
             forms.push(Form {
                 row: i,
+                upgrade_count: up,
                 costs: BaseCosts::compile(row),
                 play_trigger,
                 plays: start..play_indices.len(),
+                move_trigger_type,
+                move_entries: move_start..move_entries.len(),
+                can_upgrade: false,
                 custom,
                 effects: OnceLock::new(),
                 captured: RwLock::default(),
@@ -470,6 +533,11 @@ impl Master {
                 family.source_profiles.push(custom);
             }
         }
+        for family in cards.values() {
+            for &(up, fidx) in &family.levels {
+                forms[fidx].can_upgrade = family.exact(up + 1).is_some();
+            }
+        }
         let mut item_uses_by_enchant = HashMap::new();
         for (id, uses) in item_table.rows.iter().filter_map(item_enchant_grant) {
             item_uses_by_enchant.entry(Arc::clone(id))
@@ -484,9 +552,11 @@ impl Master {
             programs,
             search_table,
             search_filters,
+            search_form_bits,
             trigger_table,
             trigger_clauses,
             play_indices: play_indices.into_boxed_slice(),
+            move_entries: move_entries.into_boxed_slice(),
             forms: forms.into_boxed_slice(),
             cards,
             profiles,
@@ -502,6 +572,7 @@ impl Master {
             empty_custom: data!({"effects":[],"candidates":[],"modifiers":[],"ambiguous":false}),
             selection: OnceLock::new(),
             boundary_only_full_power: OnceLock::new(),
+            fast: OnceLock::new(),
         })
     }
     fn named_table(&self, name: &str) -> Option<&Table> {
@@ -590,9 +661,20 @@ impl Master {
         Ok(value)
     }
     #[inline]
+    pub(crate) fn form_index_of(&self, id: &str, up: i32) -> Option<usize> {
+        self.form_index(id, up)
+    }
+    #[inline]
     fn form_index(&self, id: &str, up: i32) -> Option<usize> {
         let forms = self.cards.get(id)?;
         forms.exact(up).or_else(|| forms.exact(forms.first))
+    }
+    #[inline(always)]
+    pub(crate) fn form_of(&self, card: &Card) -> Option<usize> {
+        if let Some(i) = card.cached_form(self.cache_id) {
+            return Some(i);
+        }
+        self.form_index(card.id(), card.upgrade_count())
     }
     #[inline]
     fn form(&self, id: &str, up: i32) -> Option<&Form> {
@@ -606,14 +688,93 @@ impl Master {
             .map(|f| &self.card_table.rows[f.row])
             .unwrap_or(&Cell::Null)
     }
+    #[inline]
+    pub(crate) fn card_of(&self, card: &Card) -> &Cell {
+        self.form_of(card)
+            .map(|i| &self.card_table.rows[self.forms[i].row])
+            .unwrap_or(&Cell::Null)
+    }
+    #[inline]
     pub(crate) fn base_costs(&self, card: &Card) -> BaseCosts {
-        self.form(card.id(), card.upgrade_count())
-            .and_then(|f| f.costs)
+        self.form_of(card)
+            .and_then(|i| self.forms[i].costs)
             .unwrap_or_else(|| BaseCosts::missing(card))
     }
     #[inline]
-    pub(crate) fn play_trigger_index(&self, id: &str, up: i32) -> Option<usize> {
-        self.form(id, up).and_then(|f| f.play_trigger)
+    pub(crate) fn play_trigger_of(&self, card: &Card) -> Option<usize> {
+        self.form_of(card).and_then(|i| self.forms[i].play_trigger)
+    }
+    #[inline]
+    pub(crate) fn move_trigger_of(&self, card: &Card) -> (u8, &[(usize, Option<usize>)]) {
+        match self.form_of(card) {
+            Some(i) => {
+                let f = &self.forms[i];
+                (f.move_trigger_type, &self.move_entries[f.move_entries.clone()])
+            }
+            None => (MOVE_TRIG_NONE, &[]),
+        }
+    }
+    #[inline]
+    pub(crate) fn card_can_upgrade_of(&self, card: &Card) -> Option<bool> {
+        self.form_of(card).map(|i| self.forms[i].can_upgrade)
+    }
+    #[inline]
+    pub(crate) fn search_index(&self, id: &str) -> Option<usize> {
+        self.search_table.by_id.get(id).copied()
+    }
+    #[inline]
+    pub(crate) fn search_filter_bits(&self, search_idx: usize) -> u16 {
+        self.search_filters[search_idx].bits()
+    }
+    #[inline]
+    pub(crate) fn fast(&self) -> &crate::fast::master::FastMaster {
+        self.fast.get_or_init(|| crate::fast::master::FastMaster::compile(self))
+    }
+    #[inline]
+    pub(crate) fn search_form_matches(&self, search_idx: usize, form_idx: usize) -> bool {
+        let bits = self.search_form_bits[search_idx].get_or_init(|| {
+            let n = self.forms.len();
+            let mut words = vec![0u64; (n + 63) / 64].into_boxed_slice();
+            let sv = self.search_view_at(search_idx);
+            for (fi, f) in self.forms.iter().enumerate() {
+                let row = &self.card_table.rows[f.row];
+                let id = s(&row["id"]);
+                let up = crate::n(&row["upgradeCount"]);
+                if crate::pools::matches_form_pure(self, sv, id, up) {
+                    words[fi >> 6] |= 1u64 << (fi & 63);
+                }
+            }
+            words
+        });
+        (bits[form_idx >> 6] & (1u64 << (form_idx & 63))) != 0
+    }
+    #[inline]
+    pub(crate) fn form_upgrade_at(&self, form_idx: usize) -> i32 {
+        self.forms[form_idx].upgrade_count
+    }
+    #[inline]
+    pub(crate) fn form_row(&self, form_idx: usize) -> &Cell {
+        &self.card_table.rows[self.forms[form_idx].row]
+    }
+    #[inline]
+    pub(crate) fn form_effects_at(&self, form_idx: usize) -> &Cell {
+        self.resolved(&self.forms[form_idx])
+    }
+    #[inline]
+    pub(crate) fn card_effect_views_at<'a>(
+        &'a self,
+        form_idx: Option<usize>,
+    ) -> impl ExactSizeIterator<Item = EffectView<'a>> + Clone + 'a {
+        let (rows, indices) = form_idx.map_or((&[][..], &[][..]), |fi| {
+            let form = &self.forms[fi];
+            (
+                arr(&self.resolved(form)["effects"]),
+                &self.play_indices[form.plays.clone()],
+            )
+        });
+        rows.iter()
+            .zip(indices)
+            .map(move |(row, &i)| self.programs[i].bind(row))
     }
     #[inline]
     pub(crate) fn trigger_index(&self, id: &str) -> Option<usize> {

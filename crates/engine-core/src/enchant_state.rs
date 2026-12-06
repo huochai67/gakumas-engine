@@ -90,9 +90,11 @@ pub(crate) struct EnchantRule {
     pub field_status_type: Box<str>,
     pub field_status_value: i32,
     pub field_status_search_id: Box<str>,
+    pub field_status_search_idx: Option<usize>,
     pub clauses: Option<Box<[TriggerClause<Box<str>>]>>,
     pub has_negation: bool,
     pub play_search_id: Box<str>,
+    pub play_search_idx: Option<usize>,
     pub play_search_is_self: bool,
     pub expires_turn: Option<i32>,
     pub fire_turns: Option<Box<[i32]>>,
@@ -252,13 +254,28 @@ impl Enchant {
     }
 }
 
-#[derive(Clone, Default)]
+const KNOWN_PHASE_COUNT: usize = 25;
+
+#[derive(Clone)]
 pub struct Enchantments {
     slots: Arc<Vec<Enchant>>,
     // Separate from mutable slots: firing doesn't detach this index. Removed
     // slots stay in their original list and are rejected by the phase check.
     phases: Arc<HashMap<Arc<str>, Vec<usize>>>,
     known_mask: u64,
+    phase_masks: [u64; KNOWN_PHASE_COUNT],
+    overflow_64: bool,
+}
+impl Default for Enchantments {
+    fn default() -> Self {
+        Self {
+            slots: Arc::default(),
+            phases: Arc::default(),
+            known_mask: 0,
+            phase_masks: [0u64; KNOWN_PHASE_COUNT],
+            overflow_64: false,
+        }
+    }
 }
 
 const PHASE_PREFIX: &str = "ProduceExamPhaseType_";
@@ -268,35 +285,40 @@ pub(crate) fn phase_name(id: &str) -> &str {
 }
 
 #[inline]
+fn known_phase_idx(name: &str) -> Option<usize> {
+    Some(match name {
+        "ExamCardPlay" => 0,
+        "ExamCardPlayAfter" => 1,
+        "ExamStartTurn" => 2,
+        "ExamEndTurn" => 3,
+        "ExamTurnInterval" => 4,
+        "ExamEndTurnInterval" => 5,
+        "ExamTurnTimer" => 6,
+        "ExamTurnSkip" => 7,
+        "ExamCardMoveLost" => 8,
+        "ExamStaminaReduce" => 9,
+        "ExamStaminaReduceCard" => 10,
+        "ExamBuffConsume" => 11,
+        "ExamPlayCountInterval" => 12,
+        "ExamPlayCountIntervalAfter" => 13,
+        "ExamPlayTurnCountInterval" => 14,
+        "ExamStanceChangeFromFullPower" => 15,
+        "ExamStanceChangeConcentration" => 16,
+        "ExamStanceChangePreservation" => 17,
+        "ExamStanceChangeFullPower" => 18,
+        "ExamStanceChangeCountInterval" => 19,
+        "ExamReviewUpInterval" => 20,
+        "ExamAggressiveUpInterval" => 21,
+        "ExamStartExam" => 22,
+        "StartPlay" => 23,
+        "StartExamPlay" => 24,
+        _ => return None,
+    })
+}
+
+#[inline]
 fn known_phase_bit(name: &str) -> u64 {
-    match name {
-        "ExamCardPlay" => 1u64 << 0,
-        "ExamCardPlayAfter" => 1u64 << 1,
-        "ExamStartTurn" => 1u64 << 2,
-        "ExamEndTurn" => 1u64 << 3,
-        "ExamTurnInterval" => 1u64 << 4,
-        "ExamEndTurnInterval" => 1u64 << 5,
-        "ExamTurnTimer" => 1u64 << 6,
-        "ExamTurnSkip" => 1u64 << 7,
-        "ExamCardMoveLost" => 1u64 << 8,
-        "ExamStaminaReduce" => 1u64 << 9,
-        "ExamStaminaReduceCard" => 1u64 << 10,
-        "ExamBuffConsume" => 1u64 << 11,
-        "ExamPlayCountInterval" => 1u64 << 12,
-        "ExamPlayCountIntervalAfter" => 1u64 << 13,
-        "ExamPlayTurnCountInterval" => 1u64 << 14,
-        "ExamStanceChangeFromFullPower" => 1u64 << 15,
-        "ExamStanceChangeConcentration" => 1u64 << 16,
-        "ExamStanceChangePreservation" => 1u64 << 17,
-        "ExamStanceChangeFullPower" => 1u64 << 18,
-        "ExamStanceChangeCountInterval" => 1u64 << 19,
-        "ExamReviewUpInterval" => 1u64 << 20,
-        "ExamAggressiveUpInterval" => 1u64 << 21,
-        "ExamStartExam" => 1u64 << 22,
-        "StartPlay" => 1u64 << 23,
-        "StartExamPlay" => 1u64 << 24,
-        _ => 1u64 << 63,
-    }
+    known_phase_idx(name).map_or(1u64 << 63, |i| 1u64 << i)
 }
 
 /// Inline stack buffer for `fire_phase` candidate indices (zero heap alloc for <= 16).
@@ -404,7 +426,24 @@ impl Enchantments {
             slots: Arc::new(slots),
             phases: Arc::new(phases),
             known_mask: self.known_mask,
+            phase_masks: self.phase_masks,
+            overflow_64: self.overflow_64,
         }
+    }
+    pub(crate) fn reset_from(&mut self, src: &Self) {
+        if !Arc::ptr_eq(&self.slots, &src.slots) {
+            if let Some(dst) = Arc::get_mut(&mut self.slots) {
+                dst.clone_from(&src.slots);
+            } else {
+                self.slots = Arc::clone(&src.slots);
+            }
+        }
+        if !Arc::ptr_eq(&self.phases, &src.phases) {
+            self.phases = Arc::clone(&src.phases);
+        }
+        self.known_mask = src.known_mask;
+        self.phase_masks = src.phase_masks;
+        self.overflow_64 = src.overflow_64;
     }
     pub fn len(&self) -> usize {
         self.slots.len()
@@ -423,12 +462,22 @@ impl Enchantments {
     }
     pub(crate) fn push(&mut self, e: Enchant) {
         let phase = phase_name(&e.rule().phase);
-        self.known_mask |= known_phase_bit(phase);
+        let idx = self.slots.len();
+        if let Some(ki) = known_phase_idx(phase) {
+            self.known_mask |= 1u64 << ki;
+            if idx < 64 {
+                self.phase_masks[ki] |= 1u64 << idx;
+            } else {
+                self.overflow_64 = true;
+            }
+        } else {
+            self.known_mask |= 1u64 << 63;
+        }
         let phases = Arc::make_mut(&mut self.phases);
         if let Some(indices) = phases.get_mut(phase) {
-            indices.push(self.slots.len());
+            indices.push(idx);
         } else {
-            phases.insert(Arc::from(phase), vec![self.slots.len()]);
+            phases.insert(Arc::from(phase), vec![idx]);
         }
         Arc::make_mut(&mut self.slots).push(e);
     }
@@ -440,13 +489,31 @@ impl Enchantments {
         }
         self.phases.get(p).map_or(&[], Vec::as_slice)
     }
+    #[inline]
+    pub(crate) fn next_single_phase_slot(&self, phase: &str, start: usize) -> Option<usize> {
+        let p = phase_name(phase);
+        if !self.overflow_64 {
+            if let Some(ki) = known_phase_idx(p) {
+                let m = self.phase_masks[ki];
+                if m == 0 || start >= 64 {
+                    return None;
+                }
+                let shifted = m & (!0u64 << start);
+                return (shifted != 0).then(|| shifted.trailing_zeros() as usize);
+            }
+        }
+        let slots = self.phase_slots(p);
+        slots.get(slots.partition_point(|&i| i < start)).copied()
+    }
     // Live dispatch, unlike batch admission, can see slots appended by an
     // earlier activation. Merge the two ordered buckets without holding a
     // borrow across the callback or copying them into a snapshot.
     pub(crate) fn next_phase_slot(&self, a: &str, b: Option<&str>, start: usize) -> Option<usize> {
         let next = |p: &str| {
-            let slots = self.phase_slots(p);
-            slots.get(slots.partition_point(|&i| i < start)).copied()
+            if p.is_empty() {
+                return None;
+            }
+            self.next_single_phase_slot(p, start)
         };
         match (next(a), b.and_then(next)) {
             (Some(i), Some(j)) => Some(i.min(j)),
@@ -462,6 +529,33 @@ impl Enchantments {
                 }
             }
             return result;
+        }
+        if !self.overflow_64 {
+            let mut combined = 0u64;
+            let mut all_known = true;
+            for &p in phases {
+                if let Some(ki) = known_phase_idx(phase_name(p)) {
+                    combined |= self.phase_masks[ki];
+                } else {
+                    all_known = false;
+                    break;
+                }
+            }
+            if all_known {
+                while combined != 0 {
+                    let i = combined.trailing_zeros() as usize;
+                    combined &= combined - 1;
+                    let ph = self[i].rule().phase.as_ref();
+                    if phases.len() == 1 {
+                        if ph == phases[0] {
+                            result.push(i);
+                        }
+                    } else if phases.contains(&ph) {
+                        result.push(i);
+                    }
+                }
+                return result;
+            }
         }
         for &p in phases {
             for &i in self.phase_slots(p) {

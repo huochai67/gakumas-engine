@@ -1,0 +1,651 @@
+//! Zero-allocation bare-metal GNRPA solver operating directly on `FastEngine`.
+use super::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
+use super::state::FastEngine;
+use super::exec::FastErr;
+use crate::{data, Cell, Engine};
+use std::time::{Duration, Instant};
+
+const POLICY_CAP: usize = 1024;
+const POLICY_MASK: usize = POLICY_CAP - 1;
+const POLICY_MAX_LEN: usize = 768;
+
+const END_ACTION_TAG: u64 = 0x7a12_9f3c_4b51_e08d;
+
+#[inline(always)]
+fn fast_exp_neg(x: f32) -> f32 {
+    if x <= -16.0 {
+        return 0.0;
+    }
+    let t = x * 1.44269504_f32;
+    let k = t.floor() as i32;
+    let f = t - k as f32;
+    // Minimax cubic approximation to 2^f on [0, 1], exact at endpoints, max rel err < 5e-4.
+    let poly = 1.0 + f * (0.6930321 + f * (0.2413797 + f * 0.0655882));
+    f32::from_bits(((127 + k) as u32) << 23) * poly
+}
+
+#[inline(always)]
+fn xorshift64(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    x
+}
+
+#[inline(always)]
+fn rand_f32(s: &mut u64) -> f32 {
+    ((xorshift64(s) >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// Fixed-capacity open-addressing policy table (zero heap alloc per rollout/adapt).
+pub(crate) struct FastPolicy {
+    keys: [u64; POLICY_CAP],
+    vals: [f32; POLICY_CAP],
+    len: usize,
+}
+
+impl FastPolicy {
+    fn new_boxed() -> Box<Self> {
+        // Heap-allocate once per worker/level to avoid blowing thread stack.
+        let layout = std::alloc::Layout::new::<Self>();
+        // Safe zero-initialization: keys=0 (empty), vals=0.0, len=0.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.keys.fill(0);
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn copy_from(&mut self, other: &Self) {
+        self.keys.copy_from_slice(&other.keys);
+        self.vals.copy_from_slice(&other.vals);
+        self.len = other.len;
+    }
+
+    #[inline(always)]
+    fn hash_slot(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & POLICY_MASK
+    }
+
+    #[inline(always)]
+    fn get(&self, raw_key: u64) -> f32 {
+        let key = raw_key | 1;
+        let mut i = Self::hash_slot(key);
+        loop {
+            let k = unsafe { *self.keys.get_unchecked(i) };
+            if k == key {
+                return unsafe { *self.vals.get_unchecked(i) };
+            }
+            if k == 0 {
+                return 0.0;
+            }
+            i = (i + 1) & POLICY_MASK;
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, raw_key: u64, delta: f32) {
+        let key = raw_key | 1;
+        let mut i = Self::hash_slot(key);
+        loop {
+            let k = unsafe { *self.keys.get_unchecked(i) };
+            if k == key {
+                unsafe {
+                    let v = self.vals.get_unchecked_mut(i);
+                    *v = (*v + delta).clamp(-8.0, 8.0);
+                }
+                return;
+            }
+            if k == 0 {
+                if self.len < POLICY_MAX_LEN {
+                    unsafe {
+                        *self.keys.get_unchecked_mut(i) = key;
+                        *self.vals.get_unchecked_mut(i) = delta.clamp(-8.0, 8.0);
+                    }
+                    self.len += 1;
+                }
+                return;
+            }
+            i = (i + 1) & POLICY_MASK;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct FastRank {
+    pub score: i32,
+    pub capped: bool,
+    pub drinks_remaining: i32,
+    pub stamina: i32,
+    pub neg_turn: i32,
+}
+
+impl FastRank {
+    pub const MIN: Self = Self {
+        score: i32::MIN,
+        capped: false,
+        drinks_remaining: i32::MIN,
+        stamina: i32::MIN,
+        neg_turn: i32::MIN,
+    };
+
+    #[inline(always)]
+    fn of(e: &FastEngine) -> Self {
+        let score = e.score_of();
+        let capped = e.st.limit_border > 0 && score >= e.st.limit_border;
+        let mut dr = 0i32;
+        for i in 0..e.st.n_drinks as usize {
+            let u = e.st.drinks[i].uses as i32;
+            if u > 0 {
+                dr += u;
+            }
+        }
+        Self {
+            score,
+            capped,
+            drinks_remaining: dr,
+            stamina: e.st.stamina,
+            neg_turn: -e.st.turn,
+        }
+    }
+}
+
+/// Compact recorded decision sequence for fast policy adaptation.
+struct FastSeq {
+    options: Vec<(u64, f32)>,
+    menus: Vec<(u16, u8)>, // (end_offset, chosen_idx_in_menu)
+}
+
+impl FastSeq {
+    fn new() -> Self {
+        Self {
+            options: Vec::with_capacity(512),
+            menus: Vec::with_capacity(128),
+        }
+    }
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.options.clear();
+        self.menus.clear();
+    }
+    #[inline(always)]
+    fn copy_from(&mut self, other: &Self) {
+        self.options.clear();
+        self.options.extend_from_slice(&other.options);
+        self.menus.clear();
+        self.menus.extend_from_slice(&other.menus);
+    }
+}
+
+pub(crate) struct FastLine {
+    pub rank: FastRank,
+    pub actions: [i8; 128],
+    pub n_actions: u8,
+    seq: FastSeq,
+}
+
+impl FastLine {
+    fn empty() -> Self {
+        Self {
+            rank: FastRank::MIN,
+            actions: [0; 128],
+            n_actions: 0,
+            seq: FastSeq::new(),
+        }
+    }
+    #[inline(always)]
+    fn copy_from(&mut self, other: &Self) {
+        self.rank = other.rank;
+        let n = other.n_actions as usize;
+        self.actions[..n].copy_from_slice(&other.actions[..n]);
+        self.n_actions = other.n_actions;
+        self.seq.copy_from(&other.seq);
+    }
+}
+
+#[inline(always)]
+fn stance_code(e: &FastEngine) -> u64 {
+    match (e.st.stance_ty, e.st.stance_step) {
+        (0, _) => 0,
+        (1, s) if s <= 1 => 1,
+        (1, _) => 2,
+        (2, s) if s <= 1 => 3,
+        (2, _) => 4,
+        (3, _) => 5,
+        (4, _) => 6,
+        _ => 7,
+    }
+}
+
+#[inline(always)]
+fn move_context(e: &FastEngine) -> u64 {
+    let time = e.st.turn.clamp(0, 63) as u64;
+    let slot = e.st.play_count.clamp(0, 7) as u64;
+    let epcb = e.has_effect_play_count_buff() as u64;
+    let fp7 = (e.st.full_power_point >= 7) as u64;
+    (time << 57) | (stance_code(e) << 54) | (slot << 51) | (epcb << 50) | (fp7 << 49)
+}
+
+#[inline(always)]
+fn move_key(e: &FastEngine, action: i32, context: u64) -> u64 {
+    let tag = if action == -1 {
+        END_ACTION_TAG
+    } else if action >= 0 {
+        let cid = e.st.hand[action as usize] as usize;
+        let c = &e.st.cards[cid];
+        let fm = e.fm();
+        fm.forms[c.form_idx as usize].id_hash
+            ^ (((c.up.clamp(0, 15) as u64) << 44)
+                | ((c.cust_count.clamp(0, 15) as u64) << 40))
+    } else {
+        let slot = (-2 - action) as usize;
+        e.round.drink_hashes[slot]
+    };
+    (tag & 0x0001_ffff_ffff_ffff) | context
+}
+
+#[inline(always)]
+fn move_bias(e: &FastEngine, action: i32, has_card: bool) -> f32 {
+    if action == -1 {
+        if has_card { -2.8 } else { 0.0 }
+    } else if action <= -2 {
+        if e.st.limit_turn - e.st.turn > 2 { -0.5 } else { 0.15 }
+    } else {
+        let cid = e.st.hand[action as usize] as usize;
+        let fl = e.fm().forms[e.st.cards[cid].form_idx as usize].flags;
+        if (fl & FORM_IS_TRB) != 0 {
+            return -1.8;
+        }
+        if e.st.turn + 1 >= e.st.limit_turn {
+            if (fl & FORM_IS_ACT) != 0 { return 0.45; }
+            if (fl & FORM_IS_MEN) != 0 { return -0.25; }
+        } else if e.st.turn * 2 <= e.st.limit_turn && (fl & FORM_IS_MEN) != 0 {
+            return 0.25;
+        }
+        0.0
+    }
+}
+
+struct WorkerCtx<'a> {
+    root: &'a FastEngine,
+    work: FastEngine,
+    prng: u64,
+    deadline: Instant,
+    root_filter: Option<&'a [i32]>,
+    alpha: f32,
+    rollouts: u64,
+    steps: u64,
+    hit_unsupported: bool,
+    scratch_line: FastLine,
+    policies: Vec<Box<FastPolicy>>,
+    level_bests: Vec<FastLine>,
+}
+
+impl<'a> WorkerCtx<'a> {
+    fn new(
+        root: &'a FastEngine,
+        seed: u32,
+        deadline: Instant,
+        max_level: usize,
+        alpha: f32,
+        root_filter: Option<&'a [i32]>,
+    ) -> Self {
+        let mut s = (seed as u64) ^ 0x9e37_79b9_7f4a_7c15;
+        if s == 0 {
+            s = 0xdead_beef_cafe_babe;
+        }
+        let mut policies = Vec::with_capacity(max_level + 1);
+        let mut level_bests = Vec::with_capacity(max_level + 1);
+        for _ in 0..=max_level {
+            policies.push(FastPolicy::new_boxed());
+            level_bests.push(FastLine::empty());
+        }
+        Self {
+            root,
+            work: root.clone(),
+            prng: s,
+            deadline,
+            root_filter,
+            alpha,
+            rollouts: 0,
+            steps: 0,
+            hit_unsupported: false,
+            scratch_line: FastLine::empty(),
+            policies,
+            level_bests,
+        }
+    }
+
+    #[inline(always)]
+    fn expired(&self) -> bool {
+        (self.rollouts & 63) == 0 && Instant::now() >= self.deadline
+    }
+
+    fn playout(&mut self, pol_idx: usize) {
+        self.rollouts += 1;
+        self.work.reset_from(self.root);
+        self.scratch_line.rank = FastRank::MIN;
+        self.scratch_line.n_actions = 0;
+        self.scratch_line.seq.clear();
+
+        let mut actions = [0i32; 28];
+        let mut weights = [0.0f32; 28];
+        let mut depth = 0usize;
+
+        while !self.work.is_finished() && depth < 120 {
+            let filter = if depth == 0 { self.root_filter } else { None };
+            let (n_act, has_card) = self.work.legal_actions(&mut actions, filter);
+            if n_act == 0 {
+                break;
+            }
+            let act = if n_act == 1 {
+                actions[0]
+            } else {
+                let mctx = move_context(&self.work);
+                let mut max_w = f32::NEG_INFINITY;
+                let pol = &self.policies[pol_idx];
+                for i in 0..n_act {
+                    let a = actions[i];
+                    let code = move_key(&self.work, a, mctx);
+                    let bias = move_bias(&self.work, a, has_card);
+                    let w = pol.get(code) + bias;
+                    if w > max_w {
+                        max_w = w;
+                    }
+                    weights[i] = w;
+                    self.scratch_line.seq.options.push((code, bias));
+                }
+                let mut sum = 0.0f32;
+                for i in 0..n_act {
+                    let p = fast_exp_neg(weights[i] - max_w);
+                    weights[i] = p;
+                    sum += p;
+                }
+                let mut r = rand_f32(&mut self.prng) * sum;
+                let mut chosen = n_act - 1;
+                for i in 0..n_act {
+                    r -= weights[i];
+                    if r <= 0.0 {
+                        chosen = i;
+                        break;
+                    }
+                }
+                let end_off = self.scratch_line.seq.options.len() as u16;
+                self.scratch_line.seq.menus.push((end_off, chosen as u8));
+                actions[chosen]
+            };
+
+            self.steps += 1;
+            match self.work.step(act) {
+                Ok(()) => {}
+                Err(FastErr::ScoreLimit) => {
+                    self.scratch_line.actions[depth] = act as i8;
+                    depth += 1;
+                    break;
+                }
+                Err(FastErr::Unsupported) => {
+                    self.hit_unsupported = true;
+                    return;
+                }
+                Err(FastErr::Illegal) => {
+                    return;
+                }
+            }
+            self.scratch_line.actions[depth] = act as i8;
+            depth += 1;
+        }
+        if !self.work.is_finished() || self.work.st.unsupported {
+            if self.work.st.unsupported {
+                self.hit_unsupported = true;
+            }
+            return;
+        }
+        self.scratch_line.n_actions = depth as u8;
+        self.scratch_line.rank = FastRank::of(&self.work);
+    }
+
+    fn adapt(pol: &mut FastPolicy, seq: &FastSeq, alpha: f32) {
+        let mut weights = [0.0f32; 28];
+        let mut start = 0usize;
+        for &(end_u16, chosen_u8) in &seq.menus {
+            let end = end_u16 as usize;
+            let n = end - start;
+            if n <= 1 || n > 28 {
+                start = end;
+                continue;
+            }
+            let opts = &seq.options[start..end];
+            let mut max_w = f32::NEG_INFINITY;
+            for i in 0..n {
+                let (code, bias) = opts[i];
+                let w = pol.get(code) + bias;
+                if w > max_w {
+                    max_w = w;
+                }
+                weights[i] = w;
+            }
+            let mut sum = 0.0f32;
+            for i in 0..n {
+                let e = fast_exp_neg(weights[i] - max_w);
+                weights[i] = e;
+                sum += e;
+            }
+            let inv = 1.0 / sum.max(1e-12);
+            let chosen = chosen_u8 as usize;
+            for i in 0..n {
+                let p = weights[i] * inv;
+                let delta = if i == chosen { alpha * (1.0 - p) } else { -alpha * p };
+                pol.add(opts[i].0, delta);
+            }
+            start = end;
+        }
+    }
+
+    fn nrpa(&mut self, level: usize, n_iter: usize) {
+        if level == 0 {
+            self.playout(0);
+            self.level_bests[0].copy_from(&self.scratch_line);
+            return;
+        }
+        // Copy parent policy (`level`) down into child (`level - 1`)
+        let (low, high) = self.policies.split_at_mut(level);
+        low[level - 1].copy_from(&high[0]);
+
+        self.level_bests[level].rank = FastRank::MIN;
+        self.level_bests[level].n_actions = 0;
+        self.level_bests[level].seq.clear();
+
+        let iters = n_iter.max(1);
+        if level == 1 {
+            for i in 0..iters {
+                if i > 0 && self.expired() {
+                    break;
+                }
+                if self.hit_unsupported {
+                    return;
+                }
+                self.playout(0);
+                if self.scratch_line.rank > self.level_bests[1].rank {
+                    self.level_bests[1].copy_from(&self.scratch_line);
+                }
+                if i + 1 < iters && !self.level_bests[1].seq.menus.is_empty() && !self.expired() {
+                    Self::adapt(&mut self.policies[0], &self.level_bests[1].seq, self.alpha);
+                }
+            }
+            return;
+        }
+        for i in 0..iters {
+            if i > 0 && self.expired() {
+                break;
+            }
+            if self.hit_unsupported {
+                return;
+            }
+            self.nrpa(level - 1, n_iter);
+            if self.level_bests[level - 1].rank > self.level_bests[level].rank {
+                let (low_b, high_b) = self.level_bests.split_at_mut(level);
+                high_b[0].copy_from(&low_b[level - 1]);
+            }
+            if i + 1 < iters && !self.level_bests[level].seq.menus.is_empty() && !self.expired() {
+                Self::adapt(&mut self.policies[level - 1], &self.level_bests[level].seq, self.alpha);
+            }
+        }
+    }
+
+    fn run_until_deadline(&mut self, level: usize, n_iter: usize) -> FastLine {
+        let mut global_best = FastLine::empty();
+        let mut stale = 0usize;
+        let mut round = 0usize;
+        self.policies[level].clear();
+        loop {
+            if round > 0 && Instant::now() >= self.deadline {
+                break;
+            }
+            self.nrpa(level, n_iter);
+            if self.hit_unsupported {
+                return global_best;
+            }
+            if self.level_bests[level].rank > global_best.rank {
+                global_best.copy_from(&self.level_bests[level]);
+                stale = 0;
+            } else {
+                stale += 1;
+            }
+            if Instant::now() >= self.deadline {
+                break;
+            }
+            if stale >= 3 {
+                self.policies[level].clear();
+                stale = 0;
+            } else if !global_best.seq.menus.is_empty() {
+                Self::adapt(&mut self.policies[level], &global_best.seq, self.alpha * 0.5);
+            }
+            round += 1;
+            if round >= 1024 {
+                break;
+            }
+        }
+        global_best
+    }
+}
+
+/// Fast multi-threaded GNRPA directly on a `FastEngine`.
+/// Returns `None` if `FastEngine` hits an unsupported rule (caller falls back to `Engine`).
+pub fn gnrpa_solve_fast_engine(
+    root: &FastEngine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+) -> Option<(FastRank, Vec<i32>, u64, u64)> {
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(budget_ms.max(10));
+    let t_count = threads.clamp(1, 32);
+    let rem_turns = root.st.limit_turn - root.st.turn;
+    let rf_opt = root_filter.filter(|rf| !rf.is_empty());
+    let alphas = [1.0f32, 0.70, 1.30, 0.85];
+
+    let results: Vec<(FastLine, u64, u64, bool)> = if t_count == 1 {
+        let lvl = (level as usize).min(3);
+        let mut ctx = WorkerCtx::new(root, seed, deadline, lvl, 1.0, rf_opt);
+        let best = ctx.run_until_deadline(lvl, inner_iter);
+        vec![(best, ctx.rollouts, ctx.steps, ctx.hit_unsupported)]
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(t_count);
+            for ti in 0..t_count {
+                let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
+                let alpha = alphas[ti % alphas.len()];
+                let (t_lvl, t_iter) =
+                    if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
+                        (3usize, 10usize)
+                    } else {
+                        let it = match ti % 3 {
+                            0 => inner_iter,
+                            1 => (inner_iter * 3 / 2).min(36),
+                            _ => (inner_iter * 4 / 5).max(12),
+                        };
+                        ((level as usize).min(3), it)
+                    };
+                handles.push(scope.spawn(move || {
+                    let mut ctx = WorkerCtx::new(root, s, deadline, t_lvl, alpha, rf_opt);
+                    let best = ctx.run_until_deadline(t_lvl, t_iter);
+                    (best, ctx.rollouts, ctx.steps, ctx.hit_unsupported)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+
+    let mut total_rollouts = 0u64;
+    let mut total_steps = 0u64;
+    let mut best_rank = FastRank::MIN;
+    let mut best_actions = Vec::new();
+    for (line, r, st, unsup) in results {
+        if unsup {
+            return None;
+        }
+        total_rollouts += r;
+        total_steps += st;
+        if line.rank > best_rank {
+            best_rank = line.rank;
+            best_actions.clear();
+            for i in 0..line.n_actions as usize {
+                best_actions.push(line.actions[i] as i32);
+            }
+        }
+    }
+    Some((best_rank, best_actions, total_rollouts, total_steps))
+}
+
+/// Drop-in fast solver for `search::gnrpa_solve_board_filtered`.
+/// Returns `None` if the board uses features unsupported by `FastEngine` (so caller falls back to `Engine`).
+pub fn gnrpa_solve_board_fast(
+    base: &Engine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+) -> Option<Cell> {
+    let t0 = Instant::now();
+    let root = FastEngine::try_from_engine(base)?;
+    let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
+    let (rank, acts, rollouts, steps) =
+        gnrpa_solve_fast_engine(&root, budget_ms, threads, level, inner_iter, seed, root_filter)?;
+    if rank == FastRank::MIN {
+        return None;
+    }
+    let actions: Vec<Cell> = acts.iter().map(|&a| data!(a)).collect();
+    let selects: Vec<Cell> = (0..acts.len()).map(|_| Cell::array(Vec::new())).collect();
+    let drinks_used = (initial_drinks - rank.drinks_remaining).max(0);
+    let capped = base.limit_border > 0 && rank.score >= base.limit_border;
+    Some(data!({
+        "score": rank.score,
+        "provenOptimal": false,
+        "drinksUsed": drinks_used,
+        "drinksRemaining": rank.drinks_remaining,
+        "stamina": rank.stamina,
+        "turn": -rank.neg_turn,
+        "capped": capped,
+        "actions": Cell::array(actions),
+        "selects": Cell::array(selects),
+        "rollouts": rollouts as i64,
+        "steps": steps as i64,
+        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
+    }))
+}

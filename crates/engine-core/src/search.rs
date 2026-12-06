@@ -2273,41 +2273,87 @@ pub fn gnrpa_solve_board_filtered(
     }
 
     if !proven_optimal && Instant::now() < deadline {
-        // Diversify worker threads across `(alpha, inner_iter, level)` for deeper combo discovery!
-        let alphas = [1.0f32, 0.70, 1.30, 0.85];
-        let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
-            vec![search_world_gnrpa_cfg::<false>(base, seed, deadline, level, inner_iter, 1.0, rf_opt, None)]
-        } else {
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(t_count);
-                for ti in 0..t_count {
-                    let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
-                    let alpha = alphas[ti % alphas.len()];
-                    // On high-budget early/mid-game (>=1200ms, >=3 turns left), assign 4 of 16 threads
-                    // to level-3 nested NRPA (inner=10) to uncover deeper multi-turn Logic/Anomaly combos!
-                    let (t_lvl, t_iter) = if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
-                        (3u8, 10usize)
-                    } else {
-                        let it = match ti % 3 {
-                            0 => inner_iter,
-                            1 => (inner_iter * 3 / 2).min(36),
-                            _ => (inner_iter * 4 / 5).max(12),
-                        };
-                        (level, it)
+        let mut fast_done = false;
+        if let Some(fast_root) = crate::fast::FastEngine::try_from_engine(base) {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if let Some((f_rank, f_acts, f_rollouts, f_steps)) =
+                crate::fast::gnrpa_solve_fast_engine(
+                    &fast_root,
+                    rem_ms.max(10),
+                    t_count,
+                    level,
+                    inner_iter,
+                    seed,
+                    rf_opt,
+                )
+            {
+                total_rollouts += f_rollouts;
+                total_steps += f_steps;
+                if f_rank != crate::fast::gnrpa::FastRank::MIN {
+                    let rank = LineRank {
+                        score: f_rank.score,
+                        drinks_remaining: f_rank.drinks_remaining,
+                        stamina: f_rank.stamina,
+                        neg_turn: f_rank.neg_turn,
                     };
-                    handles.push(scope.spawn(move || {
-                        search_world_gnrpa_cfg::<false>(base, s, deadline, t_lvl, t_iter, alpha, rf_opt, None)
-                    }));
+                    if rank > best.rank {
+                        let first_action = f_acts.first().copied().unwrap_or(-1);
+                        best = BestLine {
+                            rank,
+                            first_action,
+                            commands: f_acts
+                                .into_iter()
+                                .map(|action| RecordedCommand {
+                                    action,
+                                    selects: Vec::new(),
+                                })
+                                .collect(),
+                            seq: PolicySequence::default(),
+                        };
+                    }
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            })
-        };
+                fast_done = true;
+            }
+        }
+        if !fast_done {
+            // Diversify worker threads across `(alpha, inner_iter, level)` for deeper combo discovery!
+            let alphas = [1.0f32, 0.70, 1.30, 0.85];
+            let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
+                vec![search_world_gnrpa_cfg::<false>(base, seed, deadline, level, inner_iter, 1.0, rf_opt, None)]
+            } else {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(t_count);
+                    for ti in 0..t_count {
+                        let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
+                        let alpha = alphas[ti % alphas.len()];
+                        // On high-budget early/mid-game (>=1200ms, >=3 turns left), assign 4 of 16 threads
+                        // to level-3 nested NRPA (inner=10) to uncover deeper multi-turn Logic/Anomaly combos!
+                        let (t_lvl, t_iter) = if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
+                            (3u8, 10usize)
+                        } else {
+                            let it = match ti % 3 {
+                                0 => inner_iter,
+                                1 => (inner_iter * 3 / 2).min(36),
+                                _ => (inner_iter * 4 / 5).max(12),
+                            };
+                            (level, it)
+                        };
+                        handles.push(scope.spawn(move || {
+                            search_world_gnrpa_cfg::<false>(base, s, deadline, t_lvl, t_iter, alpha, rf_opt, None)
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            };
 
-        for (line, st) in results {
-            total_rollouts += st.rollouts;
-            total_steps += st.steps;
-            if line.rank > best.rank {
-                best = line;
+            for (line, st) in results {
+                total_rollouts += st.rollouts;
+                total_steps += st.steps;
+                if line.rank > best.rank {
+                    best = line;
+                }
             }
         }
     }

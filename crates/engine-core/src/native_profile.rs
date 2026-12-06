@@ -5,7 +5,7 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Phase {
+pub enum Phase {
     Other, Play, Boundary, Dispatch, Activate, Effect, CardFilter, Candidates, Trigger,
     Custom, Cost, GrownRoots, StatusRebuild, Deal, Move,
 }
@@ -15,7 +15,7 @@ const PHASES: &[Phase] = &[Other, Play, Boundary, Dispatch, Activate, Effect, Ca
 const N: usize = PHASES.len();
 
 #[derive(Default)]
-pub(crate) struct Totals {
+pub struct Totals {
     commands: u64,
     calls: [u64; N],
     ns: [u64; N],
@@ -68,7 +68,7 @@ impl Drop for Span {
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct Row { phase: Phase, calls: u64, ns: u64 }
+pub struct Row { pub phase: Phase, pub calls: u64, pub ns: u64 }
 
 struct Finish<'a>(&'a mut Totals);
 impl Drop for Finish<'_> {
@@ -87,7 +87,7 @@ impl Drop for Finish<'_> {
     }
 }
 impl Totals {
-    pub(crate) fn sample<T>(&mut self, stride: u64, step: impl FnOnce() -> T) -> T {
+    pub fn sample<T>(&mut self, stride: u64, step: impl FnOnce() -> T) -> T {
         let take = self.commands % stride == 0;
         self.commands += 1;
         if !take { return step(); }
@@ -102,7 +102,7 @@ impl Totals {
         let _close = Finish(self);
         step()
     }
-    pub(crate) fn report(&self) -> Vec<Row> {
+    pub fn report(&self) -> Vec<Row> {
         PHASES.iter().map(|&phase| Row { phase, calls: self.calls[phase as usize], ns: self.ns[phase as usize] }).collect()
     }
 }

@@ -123,6 +123,8 @@ impl CardFilter {
     const GROUPS: u16 = 1 << 8;
     const RARITIES: u16 = 1 << 9;
     const CUSTOMIZED: u16 = 1 << 10;
+    const DIRECT_POS: u16 = 1 << 11;
+    const MATCH_MASK: u16 = (1 << 11) - 1;
 
     pub(crate) fn compile(row: &Cell) -> Self {
         let specified = |field: &Cell, unknown: &[u8]| {
@@ -142,6 +144,10 @@ impl CardFilter {
             (Self::GROUPS, !arr(&row["effectGroupIds"]).is_empty()),
             (Self::RARITIES, !arr(&row["cardRarities"]).is_empty()),
             (Self::CUSTOMIZED, b(&row["isCustomized"])),
+            (Self::DIRECT_POS, {
+                let pos = s(&row["cardPositionType"]);
+                ["Target", "Self", "Playing"].iter().any(|v| has_text(pos, v))
+            }),
         ] {
             if present { bits |= bit; }
         }
@@ -152,6 +158,10 @@ impl CardFilter {
     }
     fn has(self, bit: u16) -> bool {
         self.0 & bit != 0
+    }
+    #[inline]
+    pub(crate) fn bits(self) -> u16 {
+        self.0
     }
 }
 
@@ -203,6 +213,18 @@ fn str_hash_fnv(s: &str) -> u64 {
     h
 }
 
+pub(crate) fn matches_form_pure(
+    master: &Master,
+    search: SearchView<'_>,
+    id: &str,
+    upgrade: i32,
+) -> bool {
+    let SearchView { row, filter } = search;
+    let pure_filter = CardFilter(filter.0 & !CardFilter::CUSTOMIZED);
+    matches_form_uncached(master, SearchView { row, filter: pure_filter }, id, upgrade, None)
+        .unwrap_or(false)
+}
+
 fn matches_form(
     master: &Master,
     search: SearchView<'_>,
@@ -212,14 +234,34 @@ fn matches_form(
 ) -> R<bool> {
     native_span!(CardFilter);
     let SearchView { row, filter } = search;
-    if filter.0 == 0 {
+    if (filter.0 & CardFilter::MATCH_MASK) == 0 {
         return Ok(true);
     }
-    // Cache pure master-row card-filter queries thread-locally (zero lock, zero HashMap).
-    let cache_key = if let Some(sidx) = master.search_row_index(row) {
+    if filter.has(CardFilter::CUSTOMIZED) && !physical.is_some_and(|c| c.customize_count() > 0) {
+        return Ok(false);
+    }
+    if let Some(sidx) = master.search_row_index(row) {
         let dyn_empty = physical.is_none_or(|c| c.dynamic_ids().is_empty());
-        let status_safe = !filter.has(CardFilter::STATUS)
-            || physical.is_none_or(|c| c.customize_count() == 0 && c.captured_ids().is_none_or(|a| a.is_empty()));
+        let has_cap_or_added = physical.is_some_and(|c| {
+            c.customize_count() > 0
+                || !c.added_grows().is_empty()
+                || c.captured_ids().is_some_and(|a| !a.is_empty())
+        });
+        let pure_ok = dyn_empty
+            && (!filter.has(CardFilter::EFFECT | CardFilter::GROUPS | CardFilter::STATUS)
+                || !has_cap_or_added);
+        if pure_ok {
+            let fidx = physical
+                .and_then(|c| master.form_of(c))
+                .or_else(|| master.form_index_of(id, upgrade));
+            if let Some(fi) = fidx {
+                if !filter.has(CardFilter::UPGRADES) || master.form_upgrade_at(fi) == upgrade {
+                    return Ok(master.search_form_matches(sidx, fi));
+                }
+            }
+        }
+        // Fallback TLS cache only for customized cards with EFFECT/GROUPS checks.
+        let status_safe = !filter.has(CardFilter::STATUS) || !has_cap_or_added;
         if dyn_empty && status_safe {
             let cust_gt0 = filter.has(CardFilter::CUSTOMIZED)
                 && physical.is_some_and(|c| c.customize_count() > 0);
@@ -257,31 +299,25 @@ fn matches_form(
             if let Some(m) = hit {
                 return Ok(m);
             }
-            Some((sidx as u32, cust_gt0, cap_arc, slot))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let res = matches_form_uncached(master, search, id, upgrade, physical)?;
-    if let Some((sidx, cust_gt0, cap_arc, slot)) = cache_key {
-        let id_arc = physical
-            .and_then(|c| c.id_arc().cloned())
-            .unwrap_or_else(|| Arc::from(id));
-        FORM_MATCH_CACHE.with(|cache| {
-            cache.borrow_mut()[slot] = Some(FormMatchCacheEntry {
-                master_id: master.cache_id,
-                search_idx: sidx,
-                upgrade,
-                cust_gt0,
-                card_id: id_arc,
-                captured: cap_arc.cloned(),
-                matched: res,
+            let res = matches_form_uncached(master, search, id, upgrade, physical)?;
+            let id_arc = physical
+                .and_then(|c| c.id_arc().cloned())
+                .unwrap_or_else(|| Arc::from(id));
+            FORM_MATCH_CACHE.with(|cache| {
+                cache.borrow_mut()[slot] = Some(FormMatchCacheEntry {
+                    master_id: master.cache_id,
+                    search_idx: sidx as u32,
+                    upgrade,
+                    cust_gt0,
+                    card_id: id_arc,
+                    captured: cap_arc.cloned(),
+                    matched: res,
+                });
             });
-        });
+            return Ok(res);
+        }
     }
-    Ok(res)
+    matches_form_uncached(master, search, id, upgrade, physical)
 }
 
 fn matches_form_uncached(
@@ -649,9 +685,40 @@ impl Engine {
             size as i32
         })
     }
+    #[inline]
+    pub(crate) fn matches_search_idx(&mut self, c: C, sidx: usize) -> R<bool> {
+        let search = self.master.search_view_at(sidx);
+        if search.filter.has(CardFilter::DIRECT_POS) {
+            return search.matches(&self.master, self.card(c));
+        }
+        let master = self.pin_master();
+        let search = master.search_view_at(sidx);
+        let row = search.row;
+        if n(&row["limitCount"]) <= 0 {
+            let mut found = false;
+            let mut size = 0;
+            self.visit_candidates(&master, search, "", false, |h, n| {
+                size += n;
+                found |= matches!(h, Candidate::Live(v) if v == c);
+            })?;
+            if ends(s(&row["orderType"]), "Random") {
+                for _ in 0..size {
+                    self.next_key();
+                }
+            }
+            return Ok(found);
+        }
+        Ok(self
+            .gather(&master, search, false, "", false)?
+            .iter()
+            .any(|h| matches!(h, Candidate::Live(v) if *v == c)))
+    }
     pub fn matches_search(&mut self, c: C, id: &str) -> R<bool> {
         if id.is_empty() {
             return Ok(true);
+        }
+        if let Some(sidx) = self.master.search_index(id) {
+            return self.matches_search_idx(c, sidx);
         }
         let master = self.pin_master();
         let search = master.search_view(id);
@@ -663,15 +730,11 @@ impl Engine {
             let group = group.strip_prefix("effect_group-").unwrap_or(group);
             let card = self.card(c);
             return Ok(!group.is_empty()
-                && arr(&master.card(card.id(), card.upgrade_count())["effectGroupIds"])
+                && arr(&master.card_of(card)["effectGroupIds"])
                     .iter()
                     .any(|v| s(v) == group || s(v).strip_prefix("effect_group-") == Some(group)));
         }
-        let pos = s(&row["cardPositionType"]);
-        if ["Target", "Self", "Playing"]
-            .iter()
-            .any(|v| has_text(pos, v))
-        {
+        if search.filter.has(CardFilter::DIRECT_POS) {
             return search.matches(&master, self.card(c));
         }
         if n(&row["limitCount"]) <= 0 {
@@ -1112,26 +1175,42 @@ impl Engine {
         if requested == 0 {
             return Ok(());
         }
-        let mut drawn = Vec::with_capacity(requested);
-        while drawn.len() < requested {
+        let mut stack_buf = [0usize; 16];
+        let mut heap_buf = Vec::new();
+        let mut drawn_len = 0usize;
+        while drawn_len < requested {
             if self.pools.deck.is_empty() {
                 self.refill_from_future();
             }
             if self.pools.deck.is_empty() && !self.recycle_grave()? {
                 break;
             }
-            let take = (requested - drawn.len()).min(self.pools.deck.len());
-            drawn.extend(self.pools.deck.drain(..take));
+            let take = (requested - drawn_len).min(self.pools.deck.len());
+            if requested <= 16 {
+                for c in self.pools.deck.drain(..take) {
+                    stack_buf[drawn_len] = c;
+                    drawn_len += 1;
+                }
+            } else {
+                heap_buf.extend(self.pools.deck.drain(..take));
+                drawn_len = heap_buf.len();
+            }
         }
+        let drawn: &[C] = if requested <= 16 {
+            &stack_buf[..drawn_len]
+        } else {
+            &heap_buf[..]
+        };
         if !drawn.is_empty() {
             self.x.deck_audit |= crate::DECK_AUDIT_DREW;
         }
-        self.pools.hand.extend_from_slice(&drawn);
+        self.pools.hand.extend_from_slice(drawn);
         if self.can_roll_arrival_support_upgrades() {
-            self.check_support_card_upgrades(&drawn)?;
+            self.check_support_card_upgrades(drawn)?;
         }
-        for c in drawn {
-            self.apply_card_move_trigger(c, "Hand", b(&opts["isTurnStartDraw"]))?;
+        let defer = b(&opts["isTurnStartDraw"]);
+        for &c in drawn {
+            self.apply_card_move_trigger_code(c, crate::master::MOVE_TRIG_HAND, defer)?;
         }
         Ok(())
     }
@@ -1162,48 +1241,45 @@ impl Engine {
         Ok(())
     }
     fn apply_card_move_trigger(&mut self, c: C, trigger_type: &str, defer: bool) -> R {
+        self.apply_card_move_trigger_code(c, crate::master::parse_move_trigger_type(trigger_type), defer)
+    }
+    fn apply_card_move_trigger_code(&mut self, c: C, want_trig: u8, defer: bool) -> R {
         let card = self.card(c);
         if card.move_effect_used_turn() == Some(self.turn.into()) {
             return Ok(());
         }
+        let (trig_ty, entries) = self.master.move_trigger_of(card);
+        if trig_ty != want_trig || entries.is_empty() {
+            return Ok(());
+        }
         let master = self.pin_master();
-        let row = master.card(card.id(), card.upgrade_count());
-        if s(&row["moveEffectTriggerType"]).strip_prefix("ProduceCardMoveEffectTriggerType_")
-            != Some(trigger_type)
-        {
-            return Ok(());
-        }
-        let mut pending = Vec::new();
-        for (i, id) in refs(&row["moveProduceExamEffectIds"], "produceExamEffectId")
-            .into_iter()
-            .enumerate()
-        {
-            let Some(effect) = master.effect_view(id) else {
-                continue;
-            };
-            let rf = &row["moveProduceExamTriggerIds"][i];
-            let tid = rf.as_str().unwrap_or_else(|| {
-                ["produceExamTriggerId", "__ref", "id"]
-                    .into_iter()
-                    .find_map(|key| rf[key].as_str().filter(|s| !s.is_empty()))
-                    .unwrap_or("")
-            });
-            let trigger = master.trigger(tid);
-            if !tid.is_empty()
-                && !trigger.is_null()
-                && !self.trigger_condition_met(trigger, None)?
-            {
-                continue;
+        let (_, entries) = master.move_trigger_of(self.card(c));
+        let mut pending = [0usize; 8];
+        let mut pending_len = 0usize;
+        let mut pending_heap = Vec::new();
+        for &(eidx, tidx) in entries {
+            if let Some(ti) = tidx {
+                if !self.check_compiled_trigger(ti, crate::enchants::Gate::Captured(&Cell::Null))? {
+                    continue;
+                }
             }
-            pending.push(effect);
+            if pending_len < 8 {
+                pending[pending_len] = eidx;
+                pending_len += 1;
+            } else {
+                if pending_heap.is_empty() {
+                    pending_heap.extend_from_slice(&pending);
+                }
+                pending_heap.push(eidx);
+            }
         }
-        if pending.is_empty() {
+        if pending_len == 0 {
             return Ok(());
         }
-        if trigger_type == "Hand" && (self.x.deck_audit & crate::DECK_AUDIT_DREW) != 0 {
+        if want_trig == crate::master::MOVE_TRIG_HAND && (self.x.deck_audit & crate::DECK_AUDIT_DREW) != 0 {
             self.x.deck_audit |= crate::DECK_AUDIT_HAND_AFTER_DRAW;
         }
-        if trigger_type == "Hand" && defer {
+        if want_trig == crate::master::MOVE_TRIG_HAND && defer {
             if !self.x.pending_hand_arrivals.contains(&c) {
                 self.x.pending_hand_arrivals.push(c);
             }
@@ -1215,16 +1291,21 @@ impl Engine {
         let enchant = self.x.active_enchant.take();
         let scheduled = std::mem::take(&mut self.x.in_scheduled);
         let current = self.x.scheduled_source.take();
-        let result = pending
-            .into_iter()
-            .try_for_each(|e| self.apply_effect(e, Some(c), None));
+        let effs: &[usize] = if pending_heap.is_empty() {
+            &pending[..pending_len]
+        } else {
+            &pending_heap[..]
+        };
+        let result = effs
+            .iter()
+            .try_for_each(|&eidx| self.apply_effect(master.effect_at(eidx), Some(c), None));
         self.x.trigger_phase = phase;
         self.x.active_enchant = enchant;
         self.x.in_scheduled = scheduled;
         self.x.scheduled_source = current;
         result?;
         self.flush_aggressive_hooks()?;
-        if trigger_type == "Hand" {
+        if want_trig == crate::master::MOVE_TRIG_HAND {
             self.drain_pending_force_plays()?;
         }
         Ok(())
@@ -1240,36 +1321,36 @@ impl Engine {
             .base_upgrade_count()
             .map_or(prior, |base| base + card.effect_levels());
         self.card_mut(c).clear_support_upgrades(new);
+        let master = self.pin_master();
+        self.card_mut(c).bind_form(&master);
         if prior != new {
             self.arm_card_growth(&[c])?;
         }
         Ok(())
     }
     pub fn check_support_card_upgrades(&mut self, cards: &[C]) -> R {
-        let cfg = self.config.clone();
-        let supports = cfg.support_cards.as_ref();
-        if cards.is_empty() || supports.is_empty() {
+        if cards.is_empty() || self.config.support_cards.is_empty() {
             return Ok(());
         }
+        let cfg = self.pin_config();
+        let supports = cfg.support_cards.as_ref();
         for &c in cards {
             if self.card(c).has_support_upgrades() {
                 self.revert_support_upgrades(c)?;
             }
         }
-        let mut eligible = Vec::new();
+        let mut eligible = [0usize; 16];
+        let mut eligible_heap = Vec::new();
         for &c in cards {
             let card = self.card(c);
-            if self
-                .master
-                .card_can_upgrade(card.id(), card.upgrade_count())
-                != Some(true)
-            {
+            if self.master.card_can_upgrade_of(card) != Some(true) {
                 continue;
             }
             let target = self.current_target_parameter().unwrap_or("");
-            eligible.clear();
+            let mut elig_len = 0usize;
+            eligible_heap.clear();
             // Filter the entire support list against the original form before granting levels.
-            for sc in supports {
+            for (si, sc) in supports.iter().enumerate() {
                 let param = s(&sc["filterParameterType"]);
                 if !param.is_empty()
                     && !["Unknown", "None", "0", target]
@@ -1287,10 +1368,24 @@ impl Engine {
                 }
                 let search = self.master.search_view(s(&sc["cardSearchId"]));
                 if search.matches(&self.master, self.card(c))? {
-                    eligible.push(sc);
+                    if elig_len < 16 {
+                        eligible[elig_len] = si;
+                        elig_len += 1;
+                    } else {
+                        if eligible_heap.is_empty() {
+                            eligible_heap.extend_from_slice(&eligible);
+                        }
+                        eligible_heap.push(si);
+                    }
                 }
             }
-            for &sc in &eligible {
+            let elig_slice: &[usize] = if eligible_heap.is_empty() {
+                &eligible[..elig_len]
+            } else {
+                &eligible_heap[..]
+            };
+            for &si in elig_slice {
+                let sc = &supports[si];
                 let prev_sup = self.x.in_support_upgrade_roll;
                 self.x.in_support_upgrade_roll = true;
                 let roll = self.next_rand(1000) as i32;
@@ -1304,14 +1399,16 @@ impl Engine {
                 }
                 let card = self.card(c);
                 let up = card.upgrade_count();
-                if self.master.card_can_upgrade(card.id(), up) != Some(true) {
+                if self.master.card_can_upgrade_of(card) != Some(true) {
                     continue;
                 }
+                let master = self.pin_master();
                 let card = self.card_mut(c);
                 if card.base_upgrade_count().is_none() {
                     card.set_base_upgrade_count(up - card.effect_levels());
                 }
                 card.set_upgrade_count(up + 1);
+                card.bind_form(&master);
                 card.push_support(sid.clone());
             }
         }
@@ -1331,13 +1428,15 @@ impl Engine {
         } else {
             self.pick_filtered(search, 0, effect, true)?
         };
+        let master = self.pin_master();
         for &c in &cards {
             let card = self.card(c);
             let up = card.upgrade_count();
-            let can = self.master.card_can_upgrade(card.id(), up) == Some(true);
+            let can = master.card_can_upgrade_of(card) == Some(true);
             let card = self.card_mut(c);
             if can {
                 card.set_upgrade_count(up + 1);
+                card.bind_form(&master);
             } else {
                 card.pop_support();
             }
@@ -1448,7 +1547,9 @@ impl Engine {
         for &c in selected {
             self.revert_support_upgrades(c)?;
         }
-        let selected = if has_text(position, "Hand") {
+        let is_hand = has_text(position, "Hand");
+        let is_hold = !is_hand && has_text(position, "Hold");
+        let selected = if is_hand {
             let n = self.hand_slots().min(selected.len());
             if n < selected.len() {
                 self.x.deck_audit |= crate::DECK_AUDIT_NONTOP;
@@ -1458,10 +1559,10 @@ impl Engine {
         } else {
             selected
         };
-        if has_text(position, "Hold") {
+        if is_hold {
             return self.append_hold(selected);
         }
-        if has_text(position, "Hand")
+        if is_hand
             && b(&opts["rollUpgrades"])
             && self.can_roll_arrival_support_upgrades()
         {
@@ -1472,16 +1573,16 @@ impl Engine {
                 self.card_mut(c).clear_hold_release();
             }
         }
-        if has_text(position, "Grave") {
+        if is_hand {
+            self.pools.hand.extend_from_slice(selected);
+            for &c in selected {
+                self.apply_card_move_trigger_code(c, crate::master::MOVE_TRIG_HAND, false)?;
+            }
+        } else if has_text(position, "Grave") {
             self.pools.grave.extend_from_slice(selected);
         } else if has_text(position, "Lost") {
             self.pools.lost.extend_from_slice(selected);
             self.fire_lost(selected)?;
-        } else if has_text(position, "Hand") {
-            self.pools.hand.extend_from_slice(selected);
-            for &c in selected {
-                self.apply_card_move_trigger(c, "Hand", false)?;
-            }
         } else if has_text(position, "DeckRandom") {
             self.insert_deck_random(selected);
         } else if has_text(position, "DeckTop") || has_text(position, "DeckFirst") {
