@@ -659,6 +659,31 @@ pub fn gnrpa_solve_fast_engine(
     Some((best_rank, best_actions, best_selects, total_rollouts, total_steps))
 }
 
+/// Single-threaded deadline-driven `FastEngine` GNRPA for parallel world workers (`ismcts`, `chokudai`).
+/// Avoids thread spawning overhead and `Engine -> FastEngine` conversion per world.
+pub(crate) fn gnrpa_solve_fast_deadline(
+    root: &FastEngine,
+    deadline: Instant,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+) -> Option<(FastRank, i32, u64, u64)> {
+    let rf_opt = root_filter.filter(|rf| !rf.is_empty());
+    let lvl = (level as usize).min(3);
+    let mut ctx = WorkerCtx::new(root, seed, deadline, lvl, 1.0, rf_opt);
+    let best = ctx.run_until_deadline(lvl, inner_iter);
+    if ctx.hit_unsupported {
+        return None;
+    }
+    let first_action = if best.n_actions > 0 {
+        best.actions[0] as i32
+    } else {
+        -1
+    };
+    Some((best.rank, first_action, ctx.rollouts, ctx.steps))
+}
+
 /// Drop-in fast solver for `search::gnrpa_solve_board_filtered`.
 /// Returns `None` if the board uses features unsupported by `FastEngine` (so caller falls back to `Engine`).
 pub fn gnrpa_solve_board_fast(

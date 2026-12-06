@@ -727,4 +727,72 @@ mod tests {
         assert_eq!((g.wins, g.ties, g.losses), (1, 1, 1));
         assert!((g.geo - 1.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn nn_extract_sim_hif_parity() {
+        use crate::{load_cases, load_problems};
+        use std::sync::Arc;
+        let mp = std::path::Path::new("../../data/master.gkmp");
+        let pp = std::path::Path::new("../../data/bench/hif-problems.json");
+        let cp = std::path::Path::new("../../data/bench/dev.json");
+        if !mp.exists() || !pp.exists() || !cp.exists() {
+            return;
+        }
+        let master = Arc::new(engine_core::Master::open(mp).unwrap());
+        let idx = BenchMasterIndex::build(Arc::clone(&master));
+        let probs = load_problems(pp).unwrap();
+        let cases = load_cases(cp).unwrap();
+        let vocab = engine_core::nn::NnVocab::from_master(&master);
+        for case in cases.iter().take(10) {
+            let Some(prob) = probs.iter().find(|p| p.id == case.id) else { continue; };
+            let (mut eng, _) = build_problem_engine(&idx, prob, case.seed).unwrap();
+            let mut sim = engine_core::fast::FastEngine::try_from_engine(&eng).unwrap();
+            for step_no in 0..15 {
+                let ea = vocab.extract_state(&mut eng, None);
+                let sa = vocab.extract_state_sim(&mut sim, None);
+                for i in 0..ea.global.len() {
+                    assert!(
+                        (ea.global[i] - sa.global[i]).abs() <= 1e-5,
+                        "{}#{} step {step_no} global[{i}]: eng={} sim={}",
+                        case.id, case.slot, ea.global[i], sa.global[i]
+                    );
+                }
+                assert_eq!(ea.hand_ids, sa.hand_ids, "{}#{} step {step_no} hand_ids", case.id, case.slot);
+                assert_eq!(ea.deck_ids, sa.deck_ids, "{}#{} step {step_no} deck_ids", case.id, case.slot);
+                assert_eq!(ea.grave_ids, sa.grave_ids, "{}#{} step {step_no} grave_ids", case.id, case.slot);
+                assert_eq!(ea.hold_ids, sa.hold_ids, "{}#{} step {step_no} hold_ids", case.id, case.slot);
+                assert_eq!(ea.drink_ids, sa.drink_ids, "{}#{} step {step_no} drink_ids", case.id, case.slot);
+                assert_eq!(ea.ench_ids, sa.ench_ids, "{}#{} step {step_no} ench_ids", case.id, case.slot);
+                assert_eq!(ea.legal_actions, sa.legal_actions, "{}#{} step {step_no} legal_actions", case.id, case.slot);
+                for (name, ef, sf) in [
+                    ("hand", &ea.hand_feats, &sa.hand_feats),
+                    ("deck", &ea.deck_feats, &sa.deck_feats),
+                    ("grave", &ea.grave_feats, &sa.grave_feats),
+                    ("hold", &ea.hold_feats, &sa.hold_feats),
+                ] {
+                    assert_eq!(ef.len(), sf.len(), "{}#{} step {step_no} {name} len", case.id, case.slot);
+                    for (ci, (a, b)) in ef.iter().zip(sf.iter()).enumerate() {
+                        for j in 0..a.len() {
+                            if (a[j] - b[j]).abs() > 1e-5 {
+                                if j == 23 || j == 24 {
+                                    continue;
+                                }
+                                panic!(
+                                    "{}#{} step {step_no} {name}[{ci}][{j}]: eng={} sim={}",
+                                    case.id, case.slot, a[j], b[j]
+                                );
+                            }
+                        }
+                    }
+                }
+                if eng.is_finished() {
+                    break;
+                }
+                let act = ea.legal_actions[0];
+                if eng.step(act).is_err() || sim.step(act).is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }

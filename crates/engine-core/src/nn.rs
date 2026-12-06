@@ -58,6 +58,12 @@ pub struct NnVocab {
     pub n_enchs: usize,  // includes 0 = UNK
     pub vocab_hash: u64,
     card_static: HashMap<String, Vec<(i32, [f32; CARD_STATIC_DIM])>>,
+    /// Dense `FastMaster::forms` -> `vocab_card_id` lookup (O(1), zero string hashing).
+    form_to_vocab_card: Box<[u16]>,
+    /// Dense `FastMaster::forms` -> static card profile lookup (O(1), zero HashMap lookup).
+    form_static: Box<[[f32; CARD_STATIC_DIM]]>,
+    /// Dense `FastMaster::enchants` -> `vocab_ench_id` lookup (O(1), zero string hashing).
+    ench_def_to_vocab: Box<[u16]>,
 }
 
 impl NnVocab {
@@ -116,6 +122,29 @@ impl NnVocab {
             card_static.entry(id.to_owned()).or_insert_with(Vec::new).push((up, prof));
         }
 
+        // Prebuild dense integer lookup tables aligned with `FastMaster` indices for zero-string SimCore extraction.
+        let fm = master.fast();
+        let mut form_to_vocab_card = Vec::with_capacity(fm.forms.len());
+        let mut form_static = Vec::with_capacity(fm.forms.len());
+        for (fi, cid) in fm.form_ids.iter().enumerate() {
+            let vid = card_to_idx.get(cid.as_ref()).copied().unwrap_or(0);
+            form_to_vocab_card.push(vid);
+            let up = n(&master.form_row(fi)["upgradeCount"]);
+            let mut st = [0.0f32; CARD_STATIC_DIM];
+            if let Some(forms) = card_static.get(cid.as_ref()) {
+                let find = |u: i32| forms.iter().rev().find(|(level, _)| *level == u);
+                if let Some((_, prof)) = find(up).or_else(|| find(0)) {
+                    st = *prof;
+                }
+            }
+            form_static.push(st);
+        }
+        let ench_def_to_vocab: Vec<u16> = fm
+            .enchant_ids
+            .iter()
+            .map(|eid| ench_to_idx.get(eid.as_ref()).copied().unwrap_or(0))
+            .collect();
+
         Self {
             n_cards: card_to_idx.len() + 1,
             n_drinks: drink_to_idx.len() + 1,
@@ -125,6 +154,9 @@ impl NnVocab {
             ench_to_idx,
             vocab_hash,
             card_static,
+            form_to_vocab_card: form_to_vocab_card.into_boxed_slice(),
+            form_static: form_static.into_boxed_slice(),
+            ench_def_to_vocab: ench_def_to_vocab.into_boxed_slice(),
         }
     }
 
@@ -396,6 +428,316 @@ impl NnVocab {
             } else if act <= -2 {
                 let slot = (-2_i64 - act as i64) as usize;
                 let did = e.drinks.get(slot).map(|d| self.drink_idx(d.id())).unwrap_or(0);
+                legal_kinds.push(1u8);
+                legal_ids.push(did);
+                legal_hand_pos.push(0u8);
+            } else {
+                legal_kinds.push(2u8);
+                legal_ids.push(0u16);
+                legal_hand_pos.push(0u8);
+            }
+        }
+
+        ExtractedState {
+            global: g,
+            hand_ids,
+            hand_feats,
+            deck_ids,
+            deck_feats,
+            grave_ids,
+            grave_feats,
+            hold_ids,
+            hold_feats,
+            drink_ids,
+            ench_ids,
+            legal_actions,
+            legal_kinds,
+            legal_ids,
+            legal_hand_pos,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn card_features_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+        &self,
+        sim: &mut crate::fast::SimCore<O, S>,
+        c: u16,
+        playable: bool,
+    ) -> (u16, [f32; CARD_FEAT_DIM]) {
+        let (fi, up, cust, added_len, l_val, l_hit) = sim.card_nn_fields(c);
+        let fidx = fi as usize;
+        let vocab_id = self.form_to_vocab_card.get(fidx).copied().unwrap_or(0);
+        let mut out = [0.0f32; CARD_FEAT_DIM];
+        if let Some(st) = self.form_static.get(fidx) {
+            out[..CARD_STATIC_DIM].copy_from_slice(st);
+        }
+        let (stamina_cost, buff_cost) = sim.card_nn_costs(c);
+        out[20] = ((up as i32).clamp(0, 3) as f32) / 2.0;
+        out[21] = ((cust as i32).clamp(0, 6) as f32) / 3.0;
+        out[22] = ((added_len as usize).min(10) as f32) / 5.0;
+        out[23] = ((l_val as i32).clamp(-30, 120) as f32) / 30.0;
+        out[24] = ((l_hit as i32).clamp(-2, 6) as f32) / 3.0;
+        out[25] = (stamina_cost.clamp(0, 30) as f32) / 15.0;
+        out[26] = (buff_cost.clamp(0, 20) as f32) / 10.0;
+        out[27] = if playable { 1.0 } else { 0.0 };
+        (vocab_id, out)
+    }
+
+    #[inline]
+    pub(crate) fn ench_vocab_id_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+        &self,
+        sim: &crate::fast::SimCore<O, S>,
+        is_opening: bool,
+        def_idx: u16,
+    ) -> Option<u16> {
+        if is_opening {
+            let id = sim.nn_opening_enchant_id(def_idx);
+            if id.is_empty() {
+                None
+            } else {
+                Some(self.ench_idx(id))
+            }
+        } else {
+            Some(self.ench_def_to_vocab.get(def_idx as usize).copied().unwrap_or(0))
+        }
+    }
+
+    pub(crate) fn global_features_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+        sim: &crate::fast::SimCore<O, S>,
+    ) -> [f32; GLOBAL_DIM] {
+        use crate::status::Kind as SK;
+        let mut g = [0.0f32; GLOBAL_DIM];
+        let limit = sim.limit_turn().max(1);
+        let turn = sim.turn().clamp(1, limit);
+        let rem = (limit - turn).max(0);
+        let score = sim.score_of().max(0);
+        let limit_border = sim.limit_border();
+
+        // 0..8: turn & stage
+        g[0] = turn as f32 / limit as f32;
+        g[1] = (rem as f32 / 12.0).min(2.0);
+        g[2] = if rem == 0 { 1.0 } else { 0.0 };
+        g[3] = if rem <= 1 { 1.0 } else { 0.0 };
+        g[4] = (limit as f32 / 16.0).min(2.0);
+        g[5] = if limit_border > 0 { 1.0 } else { 0.0 };
+        g[6] = if limit_border > 0 {
+            (score as f32 / limit_border as f32).min(1.5)
+        } else {
+            0.0
+        };
+        g[7] = (turn as f32 / 12.0).min(2.0);
+
+        // 8..11: plan one-hot (1=Plan1, 2=Plan2, 3=Plan3)
+        let plan = sim.plan_code();
+        g[8] = if plan == 1 { 1.0 } else { 0.0 };
+        g[9] = if plan == 2 { 1.0 } else { 0.0 };
+        g[10] = if plan == 3 { 1.0 } else { 0.0 };
+
+        // 11..18: turn permils (score multipliers)
+        let cur_p = sim.nn_permil_for_turn(turn).max(1) as f32;
+        let next_p = if turn < limit {
+            sim.nn_permil_for_turn(turn + 1).max(1) as f32
+        } else {
+            cur_p
+        };
+        let last_p = sim.nn_permil_for_turn(limit).max(1) as f32;
+        let mut max_rem_p = cur_p;
+        let mut sum_rem_p = 0.0f32;
+        let mut rem_cnt = 0;
+        for t in turn..=limit {
+            let pt = sim.nn_permil_for_turn(t).max(1) as f32;
+            if pt > max_rem_p {
+                max_rem_p = pt;
+            }
+            sum_rem_p += pt;
+            rem_cnt += 1;
+        }
+        let mean_rem_p = if rem_cnt > 0 {
+            sum_rem_p / rem_cnt as f32
+        } else {
+            cur_p
+        };
+        let mut rem_at_peak = 0;
+        for t in turn..=limit {
+            if (sim.nn_permil_for_turn(t) as f32) >= max_rem_p * 0.98 {
+                rem_at_peak += 1;
+            }
+        }
+        g[11] = (cur_p / 10000.0).min(5.0);
+        g[12] = (max_rem_p / 10000.0).min(5.0);
+        g[13] = (cur_p / max_rem_p.max(1.0)).min(1.5);
+        g[14] = (next_p / 10000.0).min(5.0);
+        g[15] = (last_p / 10000.0).min(5.0);
+        g[16] = (mean_rem_p / 10000.0).min(5.0);
+        g[17] = (rem_at_peak as f32 / (rem_cnt.max(1) as f32)).min(1.0);
+
+        // 18..28: resources & action economy
+        let max_s = sim.max_stamina().max(1) as f32;
+        let stam = sim.stamina();
+        let blk = sim.block();
+        g[18] = (stam as f32 / max_s).clamp(0.0, 1.5);
+        g[19] = (stam as f32 / 40.0).clamp(0.0, 2.0);
+        g[20] = (max_s / 50.0).clamp(0.0, 2.0);
+        g[21] = ln1p_f(blk) / 6.0;
+        g[22] = (blk as f32 / 100.0).min(5.0);
+        g[23] = (sim.play_count() as f32 / 4.0).min(3.0);
+        g[24] = (sim.remaining_plays() as f32 / 4.0).min(3.0);
+        g[25] = ln1p_f(score) / 14.0;
+        g[26] = ((score as f32).sqrt() / 1000.0).min(5.0);
+        g[27] = (sim.hand_len() as f32 / 5.0).min(2.0);
+
+        // 28..33: pool counts
+        let total_drinks = sim.drinks_remaining();
+        g[28] = (sim.deck_len() as f32 / 25.0).min(2.0);
+        g[29] = (sim.grave_len() as f32 / 25.0).min(2.0);
+        g[30] = (sim.hold_len() as f32 / 5.0).min(2.0);
+        g[31] = (sim.lost_len() as f32 / 15.0).min(2.0);
+        g[32] = (total_drinks as f32 / 4.0).min(2.0);
+
+        // 33..47: core gauges & buffs
+        let conc = sim.concentration();
+        let rev = sim.review();
+        let agg = sim.aggressive();
+        let zeal = sim.zeal();
+        let pb_t = sim.nn_layer_turns(SK::parameterBuff);
+        let ex_t = sim.nn_layer_turns(SK::parameterBuffPerTurn);
+        let fpp = sim.full_power_point();
+        g[33] = ln1p_f(conc) / 5.0;
+        g[34] = ln1p_f(rev) / 5.0;
+        g[35] = ln1p_f(agg) / 5.0;
+        g[36] = ln1p_f(zeal) / 5.0;
+        g[37] = ln1p_f(pb_t) / 4.0;
+        g[38] = if pb_t > 0 { 1.0 } else { 0.0 };
+        g[39] = ln1p_f(ex_t) / 4.0;
+        g[40] = if ex_t > 0 { 1.0 } else { 0.0 };
+        g[41] = ln1p_f(fpp) / 3.0;
+        g[42] = (fpp.clamp(0, 10) as f32) / 10.0;
+        g[43] = (sim.full_power_point_sum() as f32 / 20.0).min(3.0);
+        g[44] = (conc as f32 / 30.0).min(5.0);
+        g[45] = (rev as f32 / 30.0).min(5.0);
+        g[46] = (agg as f32 / 30.0).min(5.0);
+
+        // 47..54: stance
+        let st_ty = sim.stance_ty();
+        g[47] = if st_ty == 0 { 1.0 } else { 0.0 };
+        g[48] = if st_ty == 1 { 1.0 } else { 0.0 };
+        g[49] = if st_ty == 2 { 1.0 } else { 0.0 };
+        g[50] = if st_ty == 3 { 1.0 } else { 0.0 };
+        g[51] = if st_ty == 4 { 1.0 } else { 0.0 };
+        g[52] = (sim.stance_step() as f32 / 2.0).min(2.0);
+        g[53] = if sim.nn_has_layer(SK::stanceLock)
+            || sim.nn_has_layer(SK::stanceLockConcentration)
+            || sim.nn_has_layer(SK::stanceLockFullPower)
+            || sim.nn_has_layer(SK::stanceLockPreservation)
+        {
+            1.0
+        } else {
+            0.0
+        };
+
+        // 54..64: multipliers & special flags
+        g[54] = (sim.nn_lesson_add_multiple() - 1.0).clamp(-1.0, 4.0);
+        g[55] = (sim.nn_lesson_buff_multiple() - 1.0).clamp(-1.0, 4.0);
+        g[56] = (sim.nn_review_multiple() - 1.0).clamp(-1.0, 4.0);
+        g[57] = (sim.nn_layer_val(SK::reviewCountAdd) as f32).min(4.0);
+        g[58] = if sim.nn_has_layer(SK::effectPlayCountBuff) { 1.0 } else { 0.0 };
+        g[59] = if sim.nn_has_layer(SK::staminaConsumptionDown) { 1.0 } else { 0.0 };
+        g[60] = if sim.nn_has_layer(SK::staminaConsumptionAdd) { 1.0 } else { 0.0 };
+        g[61] = (sim.nn_layer_val(SK::staminaConsumptionDownFix) as f32 / 3.0).min(3.0);
+        g[62] = if sim.nn_has_layer(SK::slump) { 1.0 } else { 0.0 };
+        g[63] = if sim.nn_has_layer(SK::pride) { 1.0 } else { 0.0 };
+        g
+    }
+
+    /// Extract a strictly blind-play public feature snapshot directly from `SimCore` (dense table lookups, zero string hashing per card).
+    pub fn extract_state_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+        &self,
+        sim: &mut crate::fast::SimCore<O, S>,
+        legal_filter: Option<&[i32]>,
+    ) -> ExtractedState {
+        let g = Self::global_features_sim(sim);
+
+        let legal_actions: Vec<i32> = if let Some(filt) = legal_filter {
+            filt.to_vec()
+        } else {
+            let mut leg = Vec::with_capacity(12);
+            let hn = sim.hand_len();
+            for i in 0..hn {
+                if sim.can_play_card(i) {
+                    leg.push(i as i32);
+                }
+            }
+            let nd = sim.drinks_len();
+            for di in 0..nd {
+                if sim.drink_uses(di) > 0 {
+                    leg.push(-2 - di as i32);
+                }
+            }
+            leg.push(-1);
+            leg
+        };
+
+        let hn = sim.hand_len();
+        let mut hand_ids = Vec::with_capacity(hn);
+        let mut hand_feats = Vec::with_capacity(hn);
+        for i in 0..hn {
+            let c = sim.pool_card_at(0, i);
+            let playable = legal_actions.contains(&(i as i32));
+            let (vid, feats) = self.card_features_sim(sim, c, playable);
+            hand_ids.push(vid);
+            hand_feats.push(feats);
+        }
+
+        let extract_pool = |sim: &mut crate::fast::SimCore<O, S>, pi: usize| -> (Vec<u16>, Vec<[f32; CARD_FEAT_DIM]>) {
+            let pn = sim.pool_len(pi);
+            let mut ids = Vec::with_capacity(pn);
+            let mut fts = Vec::with_capacity(pn);
+            for i in 0..pn {
+                let c = sim.pool_card_at(pi, i);
+                let (vid, feats) = self.card_features_sim(sim, c, false);
+                ids.push(vid);
+                fts.push(feats);
+            }
+            (ids, fts)
+        };
+        let (deck_ids, deck_feats) = extract_pool(sim, 1);
+        let (grave_ids, grave_feats) = extract_pool(sim, 2);
+        let (hold_ids, hold_feats) = extract_pool(sim, 4);
+
+        let mut drink_ids = Vec::new();
+        let nd = sim.drinks_len();
+        for di in 0..nd {
+            let uses = sim.drink_uses(di).max(0);
+            if uses > 0 {
+                let did = self.drink_idx(sim.drink_id(di));
+                for _ in 0..uses {
+                    drink_ids.push(did);
+                }
+            }
+        }
+
+        let mut ench_ids = Vec::new();
+        let ne = sim.nn_enchant_count();
+        for i in 0..ne {
+            if let Some((is_open, def_idx)) = sim.nn_enchant_ref(i) {
+                if let Some(vid) = self.ench_vocab_id_sim(sim, is_open, def_idx) {
+                    ench_ids.push(vid);
+                }
+            }
+        }
+
+        let mut legal_kinds = Vec::with_capacity(legal_actions.len());
+        let mut legal_ids = Vec::with_capacity(legal_actions.len());
+        let mut legal_hand_pos = Vec::with_capacity(legal_actions.len());
+        for &act in &legal_actions {
+            if act >= 0 {
+                let pos = act as usize;
+                legal_kinds.push(0u8);
+                legal_ids.push(hand_ids.get(pos).copied().unwrap_or(0));
+                legal_hand_pos.push(pos as u8);
+            } else if act <= -2 {
+                let slot = (-2_i64 - act as i64) as usize;
+                let did = if slot < nd { self.drink_idx(sim.drink_id(slot)) } else { 0 };
                 legal_kinds.push(1u8);
                 legal_ids.push(did);
                 legal_hand_pos.push(0u8);

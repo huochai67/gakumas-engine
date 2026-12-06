@@ -2,8 +2,11 @@
 //! Split the public roots, not the clock: every worker has the same deadline. Only a completed
 //! forest is a proof.
 use super::*;
+use crate::fast::{CapturedSelect, EndgameCaptureSelect, NoopObserver, SimCore};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+type EndgameSim = SimCore<NoopObserver, EndgameCaptureSelect>;
 
 const TT_CAP: usize = 262_144;
 
@@ -25,134 +28,9 @@ impl Hasher for PairHasher {
 }
 type ExactTt = HashMap<(u64, u64), (i32, u8), BuildHasherDefault<PairHasher>>;
 
-/// Sound 128-bit structural fingerprint of `Engine` excluding only additive score accumulators
-/// (`judge_parameter`, `turn_score`, `score_by_attr`, `boundary_card_score`). Two boards with
-/// the same key have identical future legal actions, RNG stream, draws, drinks, stamina,
-/// stances, buffs, enchants, and triggers; thus the one with `<= score` (at `>= depth`) is
-/// strictly dominated and can be pruned without losing optimality proofs.
-pub(super) fn exact_tt_key(b: &Engine) -> Option<(u64, u64)> {
-    if b.limit_border > 0
-        || b.config.judge_weights.is_some()
-        || !b.unsupported.is_empty()
-        || !b.x.turn_used_support_cards.is_empty()
-        || !b.x.deferred_play_after.is_empty()
-        || !b.x.pending_force_plays.is_empty()
-        || !b.x.pending_grows.is_empty()
-        || !b.x.pending_hand_arrivals.is_empty()
-    {
-        return None;
-    }
-    let stance_vals = b.stance_change_count.exact_values()?;
-    let (sh1, sh2) = b.statuses.exact_hash()?;
-    let (eh1, eh2) = b.enchantments.exact_hash()?;
-
-    #[inline(always)]
-    fn mix1(h: u64, v: u64) -> u64 {
-        (h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15)).rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb)
-    }
-    #[inline(always)]
-    fn mix2(h: u64, v: u64) -> u64 {
-        (h ^ v.wrapping_add(0x517c_c1b7_2722_0a95)).rotate_left(31).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-    }
-    let mut h1 = 0x428a_2f98_d728_ae22u64;
-    let mut h2 = 0x7137_4491_23ef_65cdu64;
-    let mut feed = |v: u64| {
-        h1 = mix1(h1, v);
-        h2 = mix2(h2, v);
-    };
-    let pair = |a: i32, c: i32| ((a as u32 as u64) << 32) | (c as u32 as u64);
-
-    feed(pair(b.turn, b.limit_turn));
-    feed(pair(b.play_count, b.play_per_turn));
-    feed(pair(b.draw_per_turn, b.max_stamina));
-    feed(pair(b.stamina, b.block));
-    feed(pair(b.full_power_point, b.full_power_point_sum));
-    feed(pair(b.total_consume_stamina, b.block_consumption_sum));
-    feed(pair(b.review_consumption_sum, b.concentration_consumption_sum));
-    feed(pair(b.gimmick_enthusiastic, b.gimmick_zeal));
-    feed(pair(b.base_plays_spent, b.rng as i32));
-    feed(pair(b.stance.ty, b.stance.step));
-    feed(pair(stance_vals[0], stance_vals[1]));
-    feed(pair(stance_vals[2], stance_vals[3]));
-    feed(pair(stance_vals[4], stance_vals[5]));
-    feed(pair(b.parameter.vocal, b.parameter.dance));
-    feed(pair(b.parameter.visual, b.played.len() as i32));
-    feed(pair(b.x.gimmick_aggressive, b.x.full_power_payout_additive_paid_turn.unwrap_or(i32::MIN)));
-    feed(
-        (b.x.full_power_payout_additive_paid as u64)
-            | ((b.x.turn_start_stance_transition as u64) << 1)
-            | ((b.x.turn_start_limit_turn.unwrap_or(i32::MIN) as u32 as u64) << 32),
-    );
-    if let Some(last_c) = b.x.last_played_card {
-        feed(b.card(last_c).exact_gameplay_hash()? ^ 0x1111_2222_3333_4444);
-    } else {
-        feed(0);
-    }
-    for &done in &b.x.gimmick_done { feed(u64::from(done)); }
-    for &fired in &b.x.gimmick_turn_fired { feed(u64::from(fired) ^ 0x200); }
-    for &uses in &b.x.gimmick_uses { feed(uses.unwrap_or(i32::MIN) as u32 as u64); }
-
-    feed(b.drinks.len() as u64);
-    for d in &b.drinks {
-        feed(d.id_hash() ^ ((d.uses as u32 as u64) << 1));
-    }
-
-    let has_bound_card = b.enchantments.iter().any(|e| !e.is_null() && e.rule().card.is_some());
-    let pools = [
-        &b.pools.hand,
-        &b.pools.deck,
-        &b.pools.grave,
-        &b.pools.lost,
-        &b.pools.hold,
-    ];
-    for (pi, pool) in pools.iter().enumerate() {
-        feed(((pi as u64) << 32) | (pool.len() as u64));
-        for &cid in *pool {
-            let ch = b.card(cid).exact_gameplay_hash()?;
-            if has_bound_card {
-                feed(ch ^ ((cid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-            } else {
-                feed(ch);
-            }
-        }
-    }
-    feed(b.future_deck.len() as u64);
-    for fd in &b.future_deck {
-        feed(fd.len() as u64 ^ 0x7777);
-        for &cid in fd {
-            feed(b.card(cid).exact_gameplay_hash()?);
-        }
-    }
-
-    feed(sh1); feed(sh2);
-    feed(eh1); feed(eh2);
-
-    feed(b.scheduled.len() as u64 ^ 0x9999);
-    for sc in &b.scheduled {
-        feed(sc.exact_hash()?);
-    }
-    Some((h1, h2))
-}
-
-// Capture the first unresolved Select directly from the engine, before serializing
-// card faces. A forced hosted hold and a caller-controlled prompt can occur in the
-// *same* command; sample neither. Outside a tail search the normal error is unchanged.
-enum Prompt { Off, Armed, Menu(usize, usize, usize), Fixed(Vec<usize>) }
-thread_local! { static REQUEST: RefCell<Prompt> = const { RefCell::new(Prompt::Off) }; }
-struct Scope(Prompt);
-impl Scope { fn enter() -> Self { Self(REQUEST.replace(Prompt::Armed)) } }
-impl Drop for Scope { fn drop(&mut self) { REQUEST.replace(std::mem::replace(&mut self.0, Prompt::Off)); } }
-
-pub(crate) fn capture(e: &Engine, candidates: &[C], min: i32, max: i32, effect: &Cell) -> bool {
-    REQUEST.with_borrow_mut(|p| {
-        if !matches!(p, Prompt::Armed) { return false; }
-        let hi = (max.max(0) as usize).min(candidates.len());
-        let lo = (min.max(0) as usize).min(hi);
-        *p = if let Some(len) = AUTO_DECK_HOLD_INIT_LEN.get().filter(|_| is_deck_hold_select(e, effect)) {
-            Prompt::Fixed(pick_online_auto_deck_hold(e, candidates, lo, hi, len))
-        } else { Prompt::Menu(candidates.len(), lo, hi) };
-        true
-    })
+// Retained as a no-op hook for legacy `Engine::pick_cards` until Phase 5 retires it.
+pub(crate) fn capture(_e: &Engine, _candidates: &[C], _min: i32, _max: i32, _effect: &Cell) -> bool {
+    false
 }
 
 struct Walk {
@@ -162,15 +40,52 @@ struct Walk {
     complete: bool,
     public: bool,
     stopped: bool,
+    hosted: Option<usize>,
     path: Vec<RecordedCommand>,
     best: BestLine,
     menus: Vec<Vec<i32>>,
-    boards: Vec<Engine>,
+    boards: Vec<EndgameSim>,
     tt: ExactTt,
 }
+/// Soundly prune duplicate legal actions at a single decision node on `SimCore`.
+pub(super) fn dedup_equivalent_actions_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    b: &SimCore<O, S>,
+    actions: &mut Vec<i32>,
+) {
+    if actions.len() <= 2 { return; }
+    let mut keep = 0usize;
+    for i in 0..actions.len() {
+        let a = actions[i];
+        let mut dup = false;
+        if a >= 0 {
+            let ca = b.hand_card_handle(a as usize);
+            for &prev in &actions[..keep] {
+                if prev >= 0 && b.cards_equivalent_for_play(ca, b.hand_card_handle(prev as usize)) {
+                    dup = true;
+                    break;
+                }
+            }
+        } else if a < -1 {
+            let da = b.drink_hash_and_uses((-2 - a) as usize);
+            for &prev in &actions[..keep] {
+                if prev < -1 && da == b.drink_hash_and_uses((-2 - prev) as usize) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if !dup {
+            actions[keep] = a;
+            keep += 1;
+        }
+    }
+    actions.truncate(keep);
+}
+
 /// Soundly prune duplicate legal actions at a single decision node:
 /// two hand cards with identical gameplay state (`Card::is_equivalent_for_play`)
 /// or two drinks with identical `(id, uses)` produce isomorphic subtrees.
+#[allow(dead_code)]
 pub(super) fn dedup_equivalent_actions(b: &Engine, actions: &mut Vec<i32>) {
     if actions.len() <= 2 { return; }
     let mut keep = 0usize;
@@ -206,38 +121,47 @@ pub(super) fn dedup_equivalent_actions(b: &Engine, actions: &mut Vec<i32>) {
 }
 
 impl Walk {
-    fn branch(&mut self, parent: &Engine, action: i32, picks: &mut Vec<Vec<usize>>) {
+    fn branch(&mut self, parent: &EndgameSim, action: i32, picks: &mut Vec<Vec<usize>>) {
         if self.stopped { return; }
-        if self.steps >= self.cap || self.deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.steps >= self.cap
+            || ((self.steps & 1023) == 0 && self.deadline.is_some_and(|d| Instant::now() >= d))
+        {
             self.complete = false; self.stopped = true; return;
         }
         if picks.len() > 4 { self.complete = false; return; }
         self.steps += 1;
         let mut child = self.boards.pop().map_or_else(
-            || parent.clone(),
+            || {
+                let mut c = parent.clone();
+                c.selector_mut().auto_deck_hold_init_len = self.hosted;
+                c
+            },
             |mut b| {
-                b.clone_from(parent);
+                b.reset_state_from(parent);
                 b
             },
         );
-        child.select_live = false;
-        let result = child.step_with_selects(action, picks.clone());
-        if self.public && !random_free(&child, parent.rng) {
+        child.selector_mut().arm_slice(picks);
+        let parent_u = parent.unmodeled_len();
+        let result = child.step(action);
+        let captured = child.selector_mut().take_captured();
+        child.selector_mut().disarm();
+        if self.public && child.rng() != parent.rng() {
             self.complete = false;
             self.stopped = true;
             self.boards.push(child);
             return;
         }
-        match (result, REQUEST.replace(Prompt::Armed)) {
-            (Ok(()), Prompt::Armed) => {
-                if child.unsupported.len() != parent.unsupported.len() {
+        match (result, captured) {
+            (Ok(()), None) => {
+                if child.unmodeled_len() != parent_u {
                     self.complete = false;
                     self.boards.push(child);
                     return;
                 }
                 self.path.push(RecordedCommand { action, selects: std::mem::take(picks) });
                 if child.is_finished() {
-                    let rank = LineRank::of(&child);
+                    let rank = LineRank::of_sim(&child);
                     if rank > self.best.rank {
                         self.best.rank = rank;
                         self.best.commands.clone_from(&self.path);
@@ -248,7 +172,7 @@ impl Walk {
                 } else {
                     let depth = self.path.len() as u8;
                     let sc = child.score_of();
-                    let pruned = if let Some(key) = exact_tt_key(&child) {
+                    let pruned = if let Some(key) = child.exact_tt_key() {
                         if let Some(&(prev_sc, prev_depth)) = self.tt.get(&key) {
                             if prev_sc >= sc && prev_depth <= depth {
                                 true
@@ -274,11 +198,11 @@ impl Walk {
                 *picks = self.path.pop().unwrap().selects;
                 self.boards.push(child);
             }
-            (Err(_), Prompt::Fixed(pick)) => {
+            (Err(_), Some(CapturedSelect::Fixed(pick))) => {
                 self.boards.push(child);
                 picks.push(pick); self.branch(parent, action, picks); picks.pop();
             }
-            (Err(_), Prompt::Menu(n, lo, hi)) => {
+            (Err(_), Some(CapturedSelect::Menu { len: n, min: lo, max: hi })) => {
                 self.boards.push(child);
                 let mut tried = 0;
                 // The engine filters its ordered candidate pool by membership;
@@ -302,19 +226,19 @@ impl Walk {
             }
         }
     }
-    fn visit(&mut self, b: &mut Engine) {
+    fn visit(&mut self, b: &mut EndgameSim) {
         let depth = self.path.len() - 1;
         if self.menus.len() <= depth { self.menus.resize_with(depth + 1, Vec::new); }
         let mut actions = std::mem::take(&mut self.menus[depth]);
-        let rng = b.rng;
-        self.complete &= legal_menu(b, &mut actions).1;
-        if self.public && !random_free(b, rng) {
+        let rng = b.rng();
+        self.complete &= legal_menu_sim(b, &mut actions).1;
+        if self.public && b.rng() != rng {
             self.complete = false;
             self.stopped = true;
             self.menus[depth] = actions;
             return;
         }
-        dedup_equivalent_actions(b, &mut actions);
+        dedup_equivalent_actions_sim(b, &mut actions);
         let mut picks = Vec::new();
         for &a in &actions {
             self.branch(b, a, &mut picks);
@@ -328,25 +252,25 @@ pub(super) fn solve(base: &Engine, deadline: Instant, root_filter: Option<&[i32]
     forest(base, Some(deadline), 8_000_000, root_filter, threads, false)
 }
 
-// Audit the transitions actually explored, including legal-menu probes. This catches
-// later recycling, random searches/creation and support upgrades without scanning
-// every master effect. The RNG comparison also covers support rolls, which are
-// deliberately excluded from DECK_AUDIT_RNG.
-fn random_free(b: &Engine, rng: u32) -> bool {
-    b.deck_audit_flags() & crate::DECK_AUDIT_RNG == 0 && b.rng == rng
+pub(super) fn solve_sim<S: crate::fast::SelectDriver>(
+    base: &SimCore<NoopObserver, S>,
+    deadline: Instant,
+    root_filter: Option<&[i32]>,
+    threads: usize,
+) -> (BestLine, u64, bool) {
+    let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
+    let root_sim = base.clone_with_selector(EndgameCaptureSelect::new(hosted));
+    forest_sim(root_sim, base.unmodeled_len() == 0, Some(deadline), 8_000_000, root_filter, threads, false, hosted)
 }
 
 /// Prove a public endgame only when the entire forest is independent of randomness.
 /// At most one initial deck card is known; future deck layers and the RNG are hidden.
+#[allow(dead_code)]
 pub(super) fn solve_public(base: &Engine, deadline: Instant, root_filter: Option<&[i32]>, threads: usize) -> (BestLine, u64, bool) {
     if base.pools.deck.len() > 1 {
         return (BestLine::empty(-1), 0, false);
     }
-    let mut public = base.clone();
-    public.future_deck.clear();
-    public.rng = 1;
-    public.clear_deck_audit();
-    forest(&public, Some(deadline), 8_000_000, root_filter, threads, true)
+    forest(base, Some(deadline), 8_000_000, root_filter, threads, true)
 }
 
 /// Deterministic single-worker DFS. An incomplete forest supplies only a feasible lower bound.
@@ -356,18 +280,47 @@ pub(super) fn fixed(base: &Engine, cap: u64, root_filter: Option<&[i32]>) -> (Be
 }
 
 /// Bounded single-worker DFS honoring both a step cap and a wall-clock deadline.
+#[allow(dead_code)]
 pub(super) fn fixed_before(base: &Engine, cap: u64, deadline: Instant, root_filter: Option<&[i32]>) -> (BestLine, u64, bool) {
     forest(base, Some(deadline), cap, root_filter, 1, false)
 }
 
+/// Bounded single-worker DFS directly on a `SimCore` (avoids `Engine -> SimCore` conversion).
+pub(super) fn fixed_before_sim<S: crate::fast::SelectDriver>(
+    base: &SimCore<NoopObserver, S>,
+    cap: u64,
+    deadline: Instant,
+    root_filter: Option<&[i32]>,
+) -> (BestLine, u64, bool) {
+    let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
+    let root_sim = base.clone_with_selector(EndgameCaptureSelect::new(hosted));
+    forest_sim(root_sim, base.unmodeled_len() == 0, Some(deadline), cap, root_filter, 1, false, hosted)
+}
+
+/// Prove a public endgame directly on a `SimCore`.
+pub(super) fn solve_public_sim<S: crate::fast::SelectDriver>(
+    base: &SimCore<NoopObserver, S>,
+    deadline: Instant,
+    root_filter: Option<&[i32]>,
+    threads: usize,
+) -> (BestLine, u64, bool) {
+    if base.deck_len() > 1 {
+        return (BestLine::empty(-1), 0, false);
+    }
+    let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
+    let mut root_sim = base.clone_with_selector(EndgameCaptureSelect::new(hosted));
+    root_sim.clear_future_deck_and_set_rng(1);
+    forest_sim(root_sim, base.unmodeled_len() == 0, Some(deadline), 8_000_000, root_filter, threads, true, hosted)
+}
+
 struct Task {
-    board: Engine,
+    board: EndgameSim,
     prefix: Vec<RecordedCommand>,
 }
 
-fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &mut Vec<Vec<usize>>,
+fn expand_one(parent: &EndgameSim, prefix: &[RecordedCommand], action: i32, picks: &mut Vec<Vec<usize>>,
               deadline: Option<Instant>, steps: &mut u64, cap: u64, complete: &mut bool,
-              tasks: &mut Vec<Task>, best: &mut BestLine, public: bool) {
+              tasks: &mut Vec<Task>, best: &mut BestLine, public: bool, hosted: Option<usize>) {
     if *steps >= cap || deadline.is_some_and(|d| Instant::now() >= d) {
         *complete = false;
         return;
@@ -378,15 +331,19 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
     }
     *steps += 1;
     let mut child = parent.clone();
-    child.select_live = false;
-    let result = child.step_with_selects(action, picks.clone());
-    if public && !random_free(&child, parent.rng) {
+    child.selector_mut().auto_deck_hold_init_len = hosted;
+    child.selector_mut().arm_slice(picks);
+    let parent_u = parent.unmodeled_len();
+    let result = child.step(action);
+    let captured = child.selector_mut().take_captured();
+    child.selector_mut().disarm();
+    if public && child.rng() != parent.rng() {
         *complete = false;
         return;
     }
-    match (result, REQUEST.replace(Prompt::Armed)) {
-        (Ok(()), Prompt::Armed) => {
-            if child.unsupported.len() != parent.unsupported.len() {
+    match (result, captured) {
+        (Ok(()), None) => {
+            if child.unmodeled_len() != parent_u {
                 *complete = false;
                 return;
             }
@@ -394,7 +351,7 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
             path.extend_from_slice(prefix);
             path.push(RecordedCommand { action, selects: picks.clone() });
             if child.is_finished() {
-                let rank = LineRank::of(&child);
+                let rank = LineRank::of_sim(&child);
                 if rank > best.rank {
                     best.rank = rank;
                     best.first_action = path[0].action;
@@ -406,12 +363,12 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
                 *complete = false;
             }
         }
-        (Err(_), Prompt::Fixed(pick)) => {
+        (Err(_), Some(CapturedSelect::Fixed(pick))) => {
             picks.push(pick);
-            expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best, public);
+            expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best, public, hosted);
             picks.pop();
         }
-        (Err(_), Prompt::Menu(n, lo, hi)) => {
+        (Err(_), Some(CapturedSelect::Menu { len: n, min: lo, max: hi })) => {
             let mut tried = 0;
             for k in (lo..=hi).rev() {
                 let mut pick: Vec<_> = (0..k).collect();
@@ -426,7 +383,7 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
                     }
                     tried += 1;
                     picks.push(pick);
-                    expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best, public);
+                    expand_one(parent, prefix, action, picks, deadline, steps, cap, complete, tasks, best, public, hosted);
                     pick = picks.pop().unwrap();
                     let Some(i) = (0..k).rfind(|&i| pick[i] < n - k + i) else { break; };
                     pick[i] += 1;
@@ -440,36 +397,54 @@ fn expand_one(parent: &Engine, prefix: &[RecordedCommand], action: i32, picks: &
 
 fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Option<&[i32]>, threads: usize, public: bool)
     -> (BestLine, u64, bool) {
+    let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
+    let Ok(mut root_sim) = EndgameSim::try_from_engine_with(base, NoopObserver, EndgameCaptureSelect::new(hosted)) else {
+        return (BestLine::empty(-1), 0, false);
+    };
+    if public {
+        root_sim.clear_future_deck_and_set_rng(1);
+    }
+    forest_sim(root_sim, base.unsupported.is_empty(), deadline, cap, root_filter, threads, public, hosted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forest_sim(
+    root_sim: EndgameSim,
+    base_clean: bool,
+    deadline: Option<Instant>,
+    cap: u64,
+    root_filter: Option<&[i32]>,
+    threads: usize,
+    public: bool,
+    hosted: Option<usize>,
+) -> (BestLine, u64, bool) {
     let mut roots = Vec::new();
-    let mut probe = base.clone();
-    let mut checked = legal_menu(&mut probe, &mut roots).1 && base.unsupported.is_empty();
-    if public && !random_free(&probe, base.rng) {
+    let mut probe = root_sim.clone();
+    let mut checked = legal_menu_sim(&mut probe, &mut roots).1 && base_clean;
+    if public && probe.rng() != root_sim.rng() {
         return (BestLine::empty(-1), 0, false);
     }
     drop(probe);
-    if let Some(public) = root_filter {
-        checked &= public.iter().all(|a| roots.contains(a));
-        roots.retain(|a| public.contains(a));
+    if let Some(pub_f) = root_filter {
+        checked &= pub_f.iter().all(|a| roots.contains(a));
+        roots.retain(|a| pub_f.contains(a));
     }
-    dedup_equivalent_actions(base, &mut roots);
+    dedup_equivalent_actions_sim(&root_sim, &mut roots);
     if roots.is_empty() { return (BestLine::empty(-1), 0, false); }
-    let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
     if threads <= 1 {
-        let _hosted = AutoDeckHoldGuard::set(hosted);
-        let _scope = Scope::enter();
         let mut w = Walk { deadline, cap, steps: 0, complete: true, public,
-            stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new(),
+            stopped: false, hosted, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new(),
             tt: ExactTt::default() };
         let mut picks = Vec::new();
         for &action in &roots {
-            w.branch(base, action, &mut picks);
+            w.branch(&root_sim, action, &mut picks);
             if w.stopped { break; }
         }
         let proven = checked && w.complete && !w.best.commands.is_empty();
         return (w.best, w.steps, proven);
     }
 
-    // Parallel work splitting: expand depth 1 (and depth 2 if still fewer than 2*threads tasks)
+    // Parallel work splitting: expand depth 1 (and depth 2 if still fewer than 3*threads tasks)
     // so all 16-24 CPU cores stay busy even when the root only has 3-5 legal actions.
     // Soundly deduplicate equivalent frontier boards so duplicate subtrees are never spawned.
     let mut prep_steps = 0u64;
@@ -477,11 +452,9 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
     let mut prep_best = BestLine::empty(-1);
     let mut frontier = Vec::with_capacity(roots.len() * 6);
     {
-        let _hosted = AutoDeckHoldGuard::set(hosted);
-        let _scope = Scope::enter();
         let mut picks = Vec::new();
         for &a in &roots {
-            expand_one(base, &[], a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut frontier, &mut prep_best, public);
+            expand_one(&root_sim, &[], a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut frontier, &mut prep_best, public, hosted);
             if public && !prep_complete {
                 return (prep_best, prep_steps, false);
             }
@@ -493,22 +466,22 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
             let mut layer_tt: ExactTt = ExactTt::default();
             let mut menu = Vec::with_capacity(12);
             for mut task in frontier {
-                let rng = task.board.rng;
-                prep_complete &= legal_menu(&mut task.board, &mut menu).1;
-                if public && !random_free(&task.board, rng) {
+                let rng = task.board.rng();
+                prep_complete &= legal_menu_sim(&mut task.board, &mut menu).1;
+                if public && task.board.rng() != rng {
                     return (prep_best, prep_steps, false);
                 }
-                dedup_equivalent_actions(&task.board, &mut menu);
+                dedup_equivalent_actions_sim(&task.board, &mut menu);
                 for &a in &menu {
                     picks.clear();
                     let before = next_layer.len();
-                    expand_one(&task.board, &task.prefix, a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut next_layer, &mut prep_best, public);
+                    expand_one(&task.board, &task.prefix, a, &mut picks, deadline, &mut prep_steps, cap, &mut prep_complete, &mut next_layer, &mut prep_best, public, hosted);
                     if public && !prep_complete {
                         return (prep_best, prep_steps, false);
                     }
                     let mut w_idx = before;
                     for r_idx in before..next_layer.len() {
-                        let keep = if let Some(key) = exact_tt_key(&next_layer[r_idx].board) {
+                        let keep = if let Some(key) = next_layer[r_idx].board.exact_tt_key() {
                             let sc = next_layer[r_idx].board.score_of();
                             let d = next_layer[r_idx].prefix.len() as u8;
                             match layer_tt.get(&key) {
@@ -541,17 +514,15 @@ fn forest(base: &Engine, deadline: Option<Instant>, cap: u64, root_filter: Optio
     let rem_cap = cap.saturating_sub(prep_steps);
     let next = AtomicUsize::new(0);
     let run = || {
-        let _hosted = AutoDeckHoldGuard::set(hosted);
-        let _scope = Scope::enter();
         let mut w = Walk { deadline, cap: rem_cap.div_ceil(workers as u64).max(1), steps: 0, complete: true, public,
-            stopped: false, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new(),
+            stopped: false, hosted, path: Vec::new(), best: BestLine::empty(-1), menus: Vec::new(), boards: Vec::new(),
             tt: ExactTt::default() };
         while !w.stopped {
             let idx = next.fetch_add(1, Ordering::Relaxed);
             let Some(task) = frontier.get(idx) else { break; };
             w.path.clear();
             w.path.extend_from_slice(&task.prefix);
-            let mut b = task.board.detach_for_thread();
+            let mut b = task.board.clone();
             w.visit(&mut b);
         }
         (w.best, w.steps, w.complete)

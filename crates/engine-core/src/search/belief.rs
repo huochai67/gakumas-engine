@@ -4,35 +4,37 @@ use super::*;
 
 // The prompt is part of the root intervention. Freeze its tape before looking at any
 // returns, including when the same board is used by several continuation searches.
-fn after(world: &Engine, action: i32, select_tape: u32) -> Option<Engine> {
-    let (mut child, picks) = sample_intervention(world, action, select_tape)?;
-    if child.select_fired {
-        child.clone_from(world);
-        child.select_live = false;
-        child.step_with_selects(action, picks).ok()?;
-    }
-    child.select_fired = false;
-    (child.unsupported.len() == world.unsupported.len()).then_some(child)
+fn after(world: &LiveSim, action: i32, select_tape: u32) -> Option<LiveSim> {
+    let (child, picks) = sample_intervention(world, action, select_tape)?;
+    let out = if child.selector.select_fired {
+        let mut strict = to_strict_sim(world, false);
+        strict.step_with_selects(action, picks).ok()?;
+        strict.clone_with_selector(live_selector(false))
+    } else {
+        let mut c = child;
+        c.selector.select_fired = false;
+        c
+    };
+    (out.unmodeled_len() == world.unmodeled_len()).then_some(out)
 }
 
 /// Exactly one command attempt. The caller can replay the frozen choices from
 /// the original world, either immediately or as part of a full terminal audit.
-pub(super) fn sample_intervention(world: &Engine, action: i32, select_tape: u32) -> Option<(Engine, Vec<Vec<usize>>)> {
+pub(super) fn sample_intervention(world: &LiveSim, action: i32, select_tape: u32) -> Option<(LiveSim, Vec<Vec<usize>>)> {
     let neutral = PolicyMap::default();
     LIVE_SELECT.with_borrow_mut(|ctx| *ctx = Some(LiveSelectCtx::new(&neutral, select_tape, None)));
     let _guard = LiveSelectGuard;
     let mut child = world.clone();
-    child.select_live = true;
-    child.select_fired = false;
+    child.selector = live_selector(true);
     child.step(action).ok()?;
-    child.select_live = false;
+    child.selector.active = false;
     let picks = LIVE_SELECT.with_borrow_mut(|s| std::mem::take(&mut s.as_mut().unwrap().recorded));
     Some((child, picks))
 }
 
 // No Engine copies in the matrix: each lane constructs only its active post-action board.
-fn batch<T: Send>(worlds: &[Engine], arms: &[i32], threads: usize, until: Instant, hold: Option<usize>,
-    work: impl Fn(&Engine, usize, i32, Instant) -> Option<T> + Sync) -> Vec<Option<T>> {
+fn batch<T: Send>(worlds: &[LiveSim], arms: &[i32], threads: usize, until: Instant, hold: Option<usize>,
+    work: impl Fn(&LiveSim, usize, i32, Instant) -> Option<T> + Sync) -> Vec<Option<T>> {
     let n = worlds.len() * arms.len();
     let workers = threads.clamp(1, 32).min(n);
     let mut slots: Vec<_> = (0..n).map(|_| None).collect();
@@ -66,10 +68,10 @@ struct Discovery {
     stats: SearchStats,
 }
 
-fn discover(child: &Engine, mut tape: u32, inner: usize, until: Instant) -> Discovery {
+fn discover(child: &LiveSim, mut tape: u32, inner: usize, until: Instant) -> Discovery {
     let mut stats = SearchStats { rollouts: 0, steps: 1 };
     if child.is_finished() {
-        let rank = LineRank::of(child);
+        let rank = LineRank::of_sim(child);
         return Discovery { marks: [rank.score; DEPTHS], rank, suffix: Default::default(), stats };
     }
     let mut marks = [i32::MIN; DEPTHS];
@@ -120,7 +122,7 @@ fn matched_depth(row: &[Option<Discovery>]) -> Option<usize> {
 struct Price { score: i32, warm: SearchStats, route_rollouts: u64 }
 
 #[allow(clippy::too_many_arguments)]
-fn confirm(child: &mut Engine, seed: u32, shared: Option<&PolicyMap>, deadline: Instant,
+fn confirm(child: &mut LiveSim, seed: u32, shared: Option<&PolicyMap>, deadline: Instant,
     level: u8, inner: usize, nn: Option<&NnGuidance<'_>>, hold: Option<usize>) -> Option<Price> {
     if child.is_finished() {
         return Some(Price { score: child.score_of(), warm: SearchStats { rollouts: 0, steps: 1 }, route_rollouts: 0 });
@@ -128,23 +130,21 @@ fn confirm(child: &mut Engine, seed: u32, shared: Option<&PolicyMap>, deadline: 
     let now = Instant::now();
     if now >= deadline { return None; }
     let mut legal = Vec::with_capacity(12);
-    legal_actions_into(child, &mut legal);
-    // Rediscover a reachable plan. The donor supplies phase/card preferences, never
-    // its literal slots, prompt answers or score. Price its actual successor route.
+    legal_actions_into_sim(child, &mut legal);
     let (line, mut warm) = search_world_gnrpa_cfg::<true>(child, seed, now + (deadline - now) / 3,
         1, inner.clamp(6, 16), 1.0, None, shared);
     warm.steps += 1;
     let ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
     if ms > 0 {
-        if let Some(route) = route::improve_route_with_auto_hold(child, &legal, &line.commands, ms, 1,
+        if let Some(route) = route::improve_route_sim(child, &legal, &line.commands, ms, 1,
             level, inner, seed ^ 0x5b24_dda7, nn, hold) {
             return Some(Price { score: route.score, warm, route_rollouts: route.rollouts });
         }
     }
-    // A timeout is not a partial-board estimate. Only accept a strict terminal replay.
-    let baseline = child.unsupported.len();
-    for c in line.commands { child.step_with_selects(c.action, c.selects).ok()?; }
-    (child.is_finished() && child.unsupported.len() == baseline && child.score_of() == line.rank.score)
+    let baseline = child.unmodeled_len();
+    let mut strict = to_strict_sim(child, false);
+    for c in line.commands { strict.step_with_selects(c.action, c.selects).ok()?; }
+    (strict.is_finished() && strict.unmodeled_len() == baseline && strict.score_of() == line.rank.score)
         .then_some(Price { score: line.rank.score, warm, route_rollouts: 0 })
 }
 
@@ -206,9 +206,11 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
     let mut prices = vec![Prices::default(); arms.len()];
     let mut donors = Vec::with_capacity(train_n);
     let (mut rollouts, mut steps, mut route_rollouts) = (0, 0, 0);
-    if train_n > 0 {
+    let world_sims: Vec<LiveSim> = worlds.iter().filter_map(to_live_sim).collect();
+    let has_all_sims = world_sims.len() == worlds.len();
+    if train_n > 0 && has_all_sims {
         let until = start + budget / if large { 4 } else if cross { 3 } else { 2 };
-        let mut cells = batch(&worlds[..train_n], arms, threads, until, hold, |b, w, a, until| {
+        let mut cells = batch(&world_sims[..train_n], arms, threads, until, hold, |b, w, a, until| {
             Some(discover(&after(b, a, select_tape)?, seeds[w], inner, until))
         });
         for row in cells.chunks_mut(arms.len()) {
@@ -259,10 +261,10 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
         }
     }
     let mut final_prices = vec![Prices::default(); arms.len()];
-    if deep && Instant::now() < end {
+    if deep && has_all_sims && Instant::now() < end {
         let menu: Vec<_> = active.iter().map(|&i| arms[i]).collect();
         let n = (worlds.len() - confirm_start).min((2 * threads.clamp(1,32)).div_ceil(menu.len()).clamp(2,8));
-        let cells = batch(&worlds[confirm_start..confirm_start+n], &menu, threads, end, hold, |b,w,a,until| {
+        let cells = batch(&world_sims[confirm_start..confirm_start+n], &menu, threads, end, hold, |b,w,a,until| {
             let mut child = after(b, a, select_tape)?;
             let index = if cross { 1 - w } else { w % donors.len().max(1) };
             let donor = donors.get(index).and_then(Option::as_ref);
@@ -341,12 +343,13 @@ mod tests {
         assert!(raw.is_finished());
         assert_eq!((raw.score_of(), raw.unsupported.len()), (75, 2));
 
-        let force = |a| playout_with_temp::<false>(&root, &PolicyMap::default(), &mut 17,
+        let root_sim = to_live_sim(&root).unwrap();
+        let force = |a| playout_with_temp::<false>(&root_sim, &PolicyMap::default(), &mut 17,
             Some(&[a]), 1.0, &mut SearchStats { steps: 0, rollouts: 0 }).rank;
         assert_eq!(force(-2), LineRank::MIN);
         assert_eq!(force(-1).score, 0);
-        assert!(after(&root, -2, 17).is_none());
-        assert!(after(&root, -1, 17).unwrap().is_finished());
+        assert!(after(&root_sim, -2, 17).is_none());
+        assert!(after(&root_sim, -1, 17).unwrap().is_finished());
         let fast = |a| route::eval_action_fast(&root, a, None, 17, 1, 4, Instant::now());
         assert!(fast(-2).is_none());
         assert_eq!(fast(-1).unwrap().0, 0);
@@ -391,15 +394,25 @@ mod tests {
         let mut other = root.clone();
         other.pools.deck.reverse();
         other.rng = 0xa81b_d7c3;
+        let root_sim = to_live_sim(&root).unwrap();
+        let other_sim = to_live_sim(&other).unwrap();
         let _hold = AutoDeckHoldGuard::set(Some(5));
         for tape in [1, 123_456, u32::MAX] {
-            let a = after(&root, -2, tape).unwrap();
-            let b = after(&other, -2, tape).unwrap();
-            assert_eq!(a.pools.hand, b.pools.hand);
-            assert_eq!(a.pools.grave, b.pools.grave);
-            assert!(a.pools.grave.len() <= 2);
-            assert_eq!(after(&root, -3, tape).unwrap().pools.hold, [high]);
-            assert_eq!(after(&other, -3, tape).unwrap().pools.hold, [high]);
+            let a = after(&root_sim, -2, tape).unwrap();
+            let b = after(&other_sim, -2, tape).unwrap();
+            let a_hand: Vec<u16> = (0..a.hand_len()).map(|i| a.pool_card_at(0, i)).collect();
+            let b_hand: Vec<u16> = (0..b.hand_len()).map(|i| b.pool_card_at(0, i)).collect();
+            let a_grave: Vec<u16> = (0..a.grave_len()).map(|i| a.pool_card_at(2, i)).collect();
+            let b_grave: Vec<u16> = (0..b.grave_len()).map(|i| b.pool_card_at(2, i)).collect();
+            assert_eq!(a_hand, b_hand);
+            assert_eq!(a_grave, b_grave);
+            assert!(a_grave.len() <= 2);
+            let h1 = after(&root_sim, -3, tape).unwrap();
+            let h2 = after(&other_sim, -3, tape).unwrap();
+            assert_eq!(h1.hold_len(), 1);
+            assert_eq!(h1.pool_card_at(4, 0), high as u16);
+            assert_eq!(h2.hold_len(), 1);
+            assert_eq!(h2.pool_card_at(4, 0), high as u16);
         }
         assert!(root.drinks.iter().all(|d| d.uses == 1));
     }

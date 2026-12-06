@@ -798,6 +798,7 @@ impl StatusList {
     /// Sound 128-bit fingerprint of the status list: order-preserving WITHIN each `Kind`
     /// (preserving `f32` multiple summation & finite charge consumption order) and order-independent
     /// ACROSS distinct `Kind`s so commuting plays/drinks that add different buff types merge cleanly.
+    #[allow(dead_code)]
     pub(crate) fn exact_hash(&self) -> Option<(u64, u64)> {
         #[inline(always)]
         fn mix1(h: u64, v: u64) -> u64 {

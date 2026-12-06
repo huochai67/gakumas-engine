@@ -31,128 +31,55 @@ type DagMap = HashMap<(u64, u64), i32, BuildHasherDefault<PairHasher>>;
 /// Separates strategic regimes (drinks remaining, stance/FPP phase, core buff tier,
 /// hold/deck phase) so short-sighted early-drink states never evict long-term setups.
 #[inline]
-pub(super) fn niche_key(b: &Engine, coarse: bool) -> u64 {
+pub(super) fn niche_key(b: &LiveSim, coarse: bool) -> u64 {
     let mut dmask = 0u64;
     let mut dcnt = 0u64;
-    for (i, d) in b.drinks.iter().enumerate().take(6) {
-        if d.uses > 0 {
+    let nd = b.drinks_len().min(6);
+    for i in 0..nd {
+        let u = b.drink_uses(i);
+        if u > 0 {
             dmask |= 1u64 << i;
-            dcnt += d.uses.min(2) as u64;
+            dcnt += u.min(2) as u64;
         }
     }
     let drink_part = if coarse { dcnt.min(7) } else { dmask };
 
-    // Detect Plan3 (stance/full_power) vs Plan1/Plan2 via live board gauges (zero hardcoded IDs).
-    let has_stance = b.stance.ty != 0 || b.full_power_point > 0 || b.full_power_point_sum > 0;
+    let has_stance = b.stance_ty() != 0 || b.full_power_point() > 0 || b.full_power_point_sum() > 0;
     let regime = if has_stance {
-        let fpp_bin = match b.full_power_point {
+        let fpp_bin = match b.full_power_point() {
             0..=3 => 0u64,
             4..=6 => 1,
             7..=9 => 2,
             _ => 3,
         };
-        (stance_code(b) << 2) | fpp_bin
+        (stance_code_sim(b) << 2) | fpp_bin
     } else {
-        let rev = b.status_value("review");
-        let lb = b.status_value("lessonBuff");
-        let pb = b.status_turns("parameterBuff");
+        let rev = b.review();
+        let lb = b.concentration();
+        let pb = b.nn_layer_turns(crate::status::Kind::parameterBuff);
         let rev_tier = if rev >= 80 { 3u64 } else if rev >= 30 { 2 } else if rev > 0 { 1 } else { 0 };
         let lb_tier = if lb >= 35 { 3u64 } else if lb >= 12 { 2 } else if lb > 0 { 1 } else { 0 };
         let pb_bit = u64::from(pb > 0);
         (pb_bit << 4) | (rev_tier << 2) | lb_tier
     };
 
-    let hold_bin = b.pools.hold.len().min(2) as u64;
+    let hold_bin = b.hold_len().min(2) as u64;
     let deck_bin = if coarse {
         0u64
     } else {
-        ((b.pools.deck.len() / 3) & 3) as u64
+        ((b.deck_len() / 3) & 3) as u64
     };
 
     (drink_part << 16) | (regime << 8) | (hold_bin << 4) | deck_bin
 }
 
-/// Fast macro-DAG state fingerprint at turn boundaries (and intra-turn deduplication).
-/// Order-independent on `grave`/`lost` multisets and cross-kind statuses, while preserving
-/// exact `deck` order, `rng`, `hand` multiset, `hold`, `drinks`, `stance`, `fpp`, `stamina`,
-/// `block`, and key status/enchant counts.
-fn macro_dag_key(b: &Engine) -> (u64, u64) {
-    #[inline(always)]
-    fn mix1(h: u64, v: u64) -> u64 {
-        (h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15)).rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb)
-    }
-    #[inline(always)]
-    fn mix2(h: u64, v: u64) -> u64 {
-        (h ^ v.wrapping_add(0x517c_c1b7_2722_0a95)).rotate_left(31).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-    }
-    let mut h1 = 0x517c_c1b7_2722_0a95u64;
-    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-    let mut feed = |v: u64| {
-        h1 = mix1(h1, v);
-        h2 = mix2(h2, v);
-    };
-    let pair = |a: i32, c: i32| ((a as u32 as u64) << 32) | (c as u32 as u64);
-
-    feed(pair(b.turn, b.play_count));
-    feed(pair(b.stamina, b.block));
-    feed(pair(b.full_power_point, b.rng as i32));
-    feed(pair(b.stance.ty, b.stance.step));
-    feed(pair(b.gimmick_zeal, b.gimmick_enthusiastic));
-    feed(pair(b.remaining_plays(), b.played.len() as i32));
-
-    for d in &b.drinks {
-        feed(d.id_hash() ^ ((d.uses as u32 as u64) << 1));
-    }
-
-    let card_sig = |cid: C| -> u64 {
-        let c = b.card(cid);
-        c.id_hash()
-            ^ ((c.upgrade_count() as u32 as u64) << 44)
-            ^ ((c.customize_count() as u32 as u64) << 40)
-            ^ ((c.added_grows().len() as u64) << 36)
-    };
-
-    // Ordered deck (determines exact upcoming draws!)
-    feed((b.pools.deck.len() as u64) ^ 0x1000_0000);
-    for &cid in &b.pools.deck {
-        feed(card_sig(cid));
-    }
-
-    // Order-independent multisets for hand, hold, grave, lost (XOR + wrapping sum)
-    for (tag, pool) in [
-        (0x2000_0000u64, &b.pools.hand),
-        (0x3000_0000u64, &b.pools.hold),
-        (0x4000_0000u64, &b.pools.grave),
-        (0x5000_0000u64, &b.pools.lost),
-    ] {
-        let mut x = tag ^ (pool.len() as u64);
-        let mut s = 0u64;
-        for &cid in pool {
-            let cs = card_sig(cid);
-            x ^= cs;
-            s = s.wrapping_add(cs);
-        }
-        feed(x);
-        feed(s);
-    }
-
-    if let Some((sh1, sh2)) = b.statuses.exact_hash() {
-        feed(sh1);
-        feed(sh2);
-    } else {
-        feed(b.statuses.len() as u64);
-    }
-    if let Some((eh1, eh2)) = b.enchantments.exact_hash() {
-        feed(eh1);
-        feed(eh2);
-    } else {
-        feed(b.enchantments.len() as u64);
-    }
-    (h1, h2)
+#[inline]
+fn macro_dag_key(b: &LiveSim) -> (u64, u64) {
+    b.macro_dag_key()
 }
 
 struct TurnNode {
-    board: Engine,
+    board: LiveSim,
     prefix: Vec<RecordedCommand>,
     est_rank: LineRank,
     expanded: bool,
@@ -224,7 +151,7 @@ impl TurnLayer {
     /// First prefers the highest-estimated unexpanded niche on initial passes, then cycles fairly
     /// across all active niches so no strategic regime (e.g., deferred drinks or alternate stance)
     /// is ever starved.
-    fn pop_next(&mut self, prefer_best: bool) -> Option<(Engine, Vec<RecordedCommand>, LineRank)> {
+    fn pop_next(&mut self, prefer_best: bool) -> Option<(LiveSim, Vec<RecordedCommand>, LineRank)> {
         let n = self.niche_order.len();
         if n == 0 {
             return None;
@@ -266,40 +193,38 @@ impl TurnLayer {
 
 /// Step one command with `LIVE_SELECT` driven by `policy`, returning `(next_board, recorded_selects)`.
 fn step_with_live_policy(
-    parent: &Engine,
+    parent: &LiveSim,
     action: i32,
     policy: &PolicyMap,
     rng: &mut u32,
-) -> Option<(Engine, Vec<Vec<usize>>)> {
+) -> Option<(LiveSim, Vec<Vec<usize>>)> {
     let mut b = parent.clone();
-    b.select_live = true;
-    b.select_fired = false;
+    b.selector = live_selector(true);
     let init_seed = sample_u32(rng);
     LIVE_SELECT.with(|slot| {
         *slot.borrow_mut() = Some(LiveSelectCtx::new(policy, init_seed, None));
     });
     let _guard = LiveSelectGuard;
-    if b.step(action).is_err() || b.unsupported.len() != parent.unsupported.len() {
+    if b.step(action).is_err() || b.unmodeled_len() != parent.unmodeled_len() {
         return None;
     }
     let selects = recorded_selects(&mut b);
-    b.select_live = false;
+    b.selector.active = false;
     Some((b, selects))
 }
 
 /// Complete the remainder of the current turn `turn` using `policy`, collecting the exact
 /// intra-turn command suffix and the resulting Turn `t+1` (or terminal) board.
 fn finish_turn_with_policy(
-    start: &Engine,
+    start: &LiveSim,
     turn: i32,
     policy: &PolicyMap,
     rng: &mut u32,
     drink_hold_bias: f32,
     out_cmds: &mut Vec<RecordedCommand>,
-) -> Option<Engine> {
+) -> Option<LiveSim> {
     let mut b = start.clone();
-    b.select_live = true;
-    b.select_fired = false;
+    b.selector = live_selector(true);
     let init_seed = sample_u32(rng);
     LIVE_SELECT.with(|slot| {
         *slot.borrow_mut() = Some(LiveSelectCtx::new(policy, init_seed, None));
@@ -307,14 +232,14 @@ fn finish_turn_with_policy(
     let _guard = LiveSelectGuard;
     let mut actions = Vec::with_capacity(12);
     let mut steps = 0usize;
-    while !b.is_finished() && b.turn == turn && steps < 20 {
+    while !b.is_finished() && b.turn() == turn && steps < 20 {
         let has_card = action_menu(&mut b, &mut actions, None);
         let act = match actions.as_slice() {
             [] => return None,
             [only] => *only,
             _ => {
                 let mctx = move_context_mode::<1>(&b);
-                let rem = b.limit_turn - b.turn;
+                let rem = b.limit_turn() - b.turn();
                 let d_bias = if drink_hold_bias != 0.0 {
                     if rem > 4 { drink_hold_bias } else if rem <= 2 { 0.8 } else { 0.0 }
                 } else { 0.0 };
@@ -323,9 +248,9 @@ fn finish_turn_with_policy(
                 let mut max_w = f32::NEG_INFINITY;
                 for i in 0..n {
                     let a = actions[i];
-                    let code = move_key(&b, a, mctx);
+                    let code = move_key_sim(&b, a, mctx);
                     let mut w = policy.get(&code).copied().unwrap_or(0.0)
-                        + move_bias(&b, a, has_card) * 0.25;
+                        + move_bias_sim(&b, a, has_card) * 0.25;
                     if a < -1 { w += d_bias; }
                     if w > max_w { max_w = w; }
                     weights[i] = w;
@@ -333,46 +258,42 @@ fn finish_turn_with_policy(
                 actions[sample_logits(&mut weights[..n], max_w, rng)]
             }
         };
-        if b.step(act).is_err() || b.unsupported.len() != start.unsupported.len() {
+        if b.step(act).is_err() || b.unmodeled_len() != start.unmodeled_len() {
             return None;
         }
         let selects = recorded_selects(&mut b);
         out_cmds.push(RecordedCommand { action: act, selects });
         steps += 1;
     }
-    b.select_live = false;
-    (b.is_finished() || b.turn != turn).then_some(b)
+    b.selector.active = false;
+    (b.is_finished() || b.turn() != turn).then_some(b)
 }
 
-/// Expand one macro-turn from `board` (at Turn `t`), producing diverse, deduplicated Turn `t+1`
-/// (or terminal) children. Guarantees every distinct legal first action of Turn `t` gets at least
-/// one complete turn-end representative so root collapse cannot occur.
 #[allow(clippy::too_many_arguments)]
 fn expand_one_turn(
-    board: &Engine,
+    board: &LiveSim,
     root_filter: Option<&[i32]>,
     policy: &PolicyMap,
     rng: &mut u32,
     drink_hold_bias: f32,
     max_children: usize,
     deadline: Instant,
-) -> Vec<(Vec<RecordedCommand>, Engine)> {
-    let turn = board.turn;
+) -> Vec<(Vec<RecordedCommand>, LiveSim)> {
+    let turn = board.turn();
     let mut first_actions = Vec::with_capacity(12);
-    legal_menu(&mut board.clone(), &mut first_actions);
+    legal_menu_sim(&mut board.clone(), &mut first_actions);
     if let Some(mask) = root_filter {
         first_actions.retain(|a| mask.contains(a));
     }
-    endgame::dedup_equivalent_actions(board, &mut first_actions);
+    endgame::dedup_equivalent_actions_sim(board, &mut first_actions);
     if first_actions.is_empty() {
         return Vec::new();
     }
 
-    let mut children: Vec<(Vec<RecordedCommand>, Engine)> = Vec::with_capacity(max_children);
+    let mut children: Vec<(Vec<RecordedCommand>, LiveSim)> = Vec::with_capacity(max_children);
     let mut intra_seen: DagMap = DagMap::default();
     let per_first_cap = (max_children / first_actions.len().max(1)).clamp(2, 6);
 
-    // Shuffle non-root order lightly so repeated passes explore evenly, while preserving all roots.
     for i in (1..first_actions.len()).rev() {
         first_actions.swap(i, index(rng, i + 1));
     }
@@ -383,7 +304,7 @@ fn expand_one_turn(
         }
         let Some((b1, sel0)) = step_with_live_policy(board, a0, policy, rng) else { continue; };
         let cmd0 = RecordedCommand { action: a0, selects: sel0 };
-        if b1.is_finished() || b1.turn != turn {
+        if b1.is_finished() || b1.turn() != turn {
             let k = macro_dag_key(&b1);
             let sc = b1.score_of();
             if intra_seen.get(&k).is_none_or(|&prev| sc > prev) {
@@ -393,17 +314,14 @@ fn expand_one_turn(
             continue;
         }
 
-        // Same turn continues (e.g. drank a bottle or gained extra plays):
-        // 1) Try immediate 1-step followups that end the turn or advance cleanly (bounded).
         let mut emitted_for_a0 = 0usize;
         let mut sub_actions = Vec::with_capacity(12);
-        legal_menu(&mut b1.clone(), &mut sub_actions);
-        endgame::dedup_equivalent_actions(&b1, &mut sub_actions);
+        legal_menu_sim(&mut b1.clone(), &mut sub_actions);
+        endgame::dedup_equivalent_actions_sim(&b1, &mut sub_actions);
         for i in (1..sub_actions.len()).rev() {
             sub_actions.swap(i, index(rng, i + 1));
         }
 
-        // First emit 1 policy-guided full completion of this turn from b1 (handles deep multi-play chains!).
         {
             let mut cmds = Vec::with_capacity(8);
             cmds.push(cmd0.clone());
@@ -418,7 +336,6 @@ fn expand_one_turn(
             }
         }
 
-        // Then enumerate distinct 2nd-step branches from b1 and complete their turns.
         for &a1 in &sub_actions {
             if emitted_for_a0 >= per_first_cap || children.len() >= max_children || Instant::now() >= deadline {
                 break;
@@ -427,7 +344,7 @@ fn expand_one_turn(
             let mut cmds = Vec::with_capacity(8);
             cmds.push(cmd0.clone());
             cmds.push(RecordedCommand { action: a1, selects: sel1 });
-            let end_b = if b2.is_finished() || b2.turn != turn {
+            let end_b = if b2.is_finished() || b2.turn() != turn {
                 Some(b2)
             } else {
                 finish_turn_with_policy(&b2, turn, policy, rng, drink_hold_bias, &mut cmds)
@@ -446,11 +363,9 @@ fn expand_one_turn(
     children
 }
 
-/// Price a TurnNode using adapted-policy rollouts (or bounded exact TT-endgame DFS at `rem <= 2`).
-/// Every returned `LineRank` is backed by a complete, strictly executable terminal continuation.
 #[allow(clippy::too_many_arguments)]
 fn price_node(
-    board: &Engine,
+    board: &LiveSim,
     prefix_len: usize,
     policy: &mut PolicyMap,
     rng: &mut u32,
@@ -461,16 +376,15 @@ fn price_node(
     stats: &mut SearchStats,
 ) -> (LineRank, Option<Vec<RecordedCommand>>, bool) {
     if board.is_finished() {
-        return (LineRank::of(board), Some(Vec::new()), true);
+        return (LineRank::of_sim(board), Some(Vec::new()), true);
     }
     if Instant::now() >= deadline {
         return (LineRank::MIN, None, false);
     }
-    let rem = board.limit_turn - board.turn;
-    // Near the endgame (`rem <= 1`), attempt ultra-fast deadline-bounded exact TT-DFS!
+    let rem = board.limit_turn() - board.turn();
     if rem <= 1 {
         let dfs_end = deadline.min(Instant::now() + Duration::from_millis(6));
-        let (tail, steps, proven) = endgame::fixed_before(board, 2_000, dfs_end, None);
+        let (tail, steps, proven) = endgame::fixed_before_sim(board, 2_000, dfs_end, None);
         stats.steps += steps;
         if tail.rank != LineRank::MIN && prefix_len + tail.commands.len() <= 120 {
             if tail.rank > *local_best {
@@ -539,7 +453,7 @@ fn price_node(
 /// with warm late-game combo knowledge instead of cold random rollouts.
 fn seed_policy_from_guide(policy: &mut PolicyMap, g: &Guide, weight: f32) {
     for (b, c) in g.before.iter().zip(&g.commands) {
-        let code = move_key(b, c.action, move_context_mode::<1>(b));
+        let code = move_key_sim(b, c.action, move_context_mode::<1>(b));
         let e = policy.entry(code).or_insert(0.0);
         if weight > *e {
             *e = weight;
@@ -547,11 +461,9 @@ fn seed_policy_from_guide(policy: &mut PolicyMap, g: &Guide, weight: f32) {
     }
 }
 
-/// Run Turn-Boundary Chokudai Search + MAP-Elites Behavioral Bucketing + DAG Dominance Pruning
-/// with live self-adapting continuation-policy pricing until `deadline`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search(
-    root: &Engine,
+    root: &LiveSim,
     legal: &[i32],
     elite: &std::sync::Mutex<Option<Arc<Guide>>>,
     best_score_ref: &std::sync::atomic::AtomicI32,
@@ -561,8 +473,8 @@ pub(super) fn search(
     drink_hold_bias: f32,
     variant: u8,
 ) -> u64 {
-    let start_turn = root.turn;
-    let limit_turn = root.limit_turn;
+    let start_turn = root.turn();
+    let limit_turn = root.limit_turn();
     if root.is_finished() || start_turn > limit_turn || legal.is_empty() {
         return 0;
     }
@@ -647,8 +559,8 @@ pub(super) fn search(
                 // Inject verified turn-boundary checkpoints from the new global champion into Chokudai layers
                 // so Chokudai can branch off any intermediate turn of the best known route!
                 for (i, b) in g.before.iter().enumerate() {
-                    if i > 0 && b.turn > start_turn && b.turn <= limit_turn && b.play_count == 0 {
-                        let li = (b.turn - start_turn) as usize;
+                    if i > 0 && b.turn() > start_turn && b.turn() <= limit_turn && b.play_count() == 0 {
+                        let li = (b.turn() - start_turn) as usize;
                         if li < span {
                             layers[li].admit_and_insert(
                                 macro_dag_key(b),
@@ -704,8 +616,8 @@ pub(super) fn search(
                     }
                     // Pre-pricing DAG domination check: avoid spending rollouts pricing a
                     // Turn `t+1` board that is already dominated in the target layer!
-                    let next_dag_key = if !next_board.is_finished() && next_board.turn <= limit_turn {
-                        let next_li = (next_board.turn - start_turn) as usize;
+                    let next_dag_key = if !next_board.is_finished() && next_board.turn() <= limit_turn {
+                        let next_li = (next_board.turn() - start_turn) as usize;
                         if next_li > li && next_li < span {
                             let k = macro_dag_key(&next_board);
                             if layers[next_li].is_dominated(&k, next_board.score_of()) {
@@ -854,9 +766,10 @@ mod tests {
         let best_sc = std::sync::atomic::AtomicI32::new(i32::MIN);
         let mut rng = 42;
         let deadline = Instant::now() + Duration::from_millis(250);
-        let _ = search(&root, &legal, &elite, &best_sc, None, &mut rng, deadline, 0.0, 0);
+        let root_sim = to_live_sim(&root).unwrap();
+        let _ = search(&root_sim, &legal, &elite, &best_sc, None, &mut rng, deadline, 0.0, 0);
         let g = elite.into_inner().unwrap().expect("chokudai should publish a verified guide");
-        assert_eq!(Guide::follow(&root, &g.commands, |_| ()), Some(g.rank));
+        assert_eq!(Guide::follow(&root_sim, &g.commands, |_| ()), Some(g.rank));
         // Saving mult for Turn 3 gives 3.0 * (30 + 20 + 20) = 210 (strictly > 70 without doubling).
         assert!(g.rank.score >= 210, "expected deferred-drink optimum >= 210, got {}", g.rank.score);
         // Must NOT burn drink on Turn 1!
@@ -866,11 +779,12 @@ mod tests {
     #[test]
     fn chokudai_handles_single_turn_juice_root() {
         let root = juice_root();
+        let root_sim = to_live_sim(&root).unwrap();
         let legal = vec![-2, -1];
         let elite = std::sync::Mutex::new(None);
         let best_sc = std::sync::atomic::AtomicI32::new(i32::MIN);
         let mut rng = 7;
-        let _ = search(&root, &legal, &elite, &best_sc, None, &mut rng, Instant::now() + Duration::from_millis(100), 0.0, 0);
+        let _ = search(&root_sim, &legal, &elite, &best_sc, None, &mut rng, Instant::now() + Duration::from_millis(100), 0.0, 0);
         let g = elite.into_inner().unwrap().unwrap();
         assert_eq!(g.rank.score, 75);
         assert_eq!(g.commands.iter().map(|c| c.action).collect::<Vec<_>>(), [-2, -1]);

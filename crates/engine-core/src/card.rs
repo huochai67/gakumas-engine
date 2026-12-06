@@ -168,6 +168,7 @@ impl Card {
     /// Sound gameplay equivalence for exact-tail symmetry pruning: ignores only
     /// per-copy identity/label metadata (`uid`, `guid`, `name`), requiring every
     /// physical card modifier, upgrade, grow, cost, and residual field to match.
+    #[allow(dead_code)]
     pub(crate) fn is_equivalent_for_play(&self, other: &Card) -> bool {
         if self.id_hash != other.id_hash
             || self.upgrade_count != other.upgrade_count
@@ -207,6 +208,7 @@ impl Card {
     }
     /// Sound 64-bit gameplay fingerprint matching `is_equivalent_for_play` (conservative on
     /// dynamic `Vec<Cell>` lists via `Arc` pointer identity so false merges are impossible).
+    #[allow(dead_code)]
     pub(crate) fn exact_gameplay_hash(&self) -> Option<u64> {
         if !self.object || self.exceptional != 0 || !self.residual.is_null() {
             return None;

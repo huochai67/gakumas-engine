@@ -1282,3 +1282,95 @@ fn simcore_audit_native_created_identity_applied() {
     assert_eq!(sim.observer().guid_of(h), Some("created-guid-1"));
     assert_eq!(sim.observer().fixed_deck_order_of(h), 0);
 }
+
+#[test]
+fn nn_extract_sim_parity_within_1e5() {
+    use crate::nn::NnVocab;
+
+    let mut tables = empty_tables();
+    tables["ProduceDrink"] = data!([
+        {"id": "d_rev", "produceDrinkEffectIds": ["ef_rev"]}
+    ]);
+    tables["ProduceExamTrigger"] = data!([
+        {"id": "tr_start", "phaseTypes": ["ProduceExamPhaseType_ExamStartTurn"]}
+    ]);
+    tables["ProduceExamStatusEnchant"] = data!([
+        {"id": "enc_1", "produceExamTriggerId": "tr_start", "produceExamEffectIds": ["ef_blk"]}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ef_rev", "effectType": "ProduceExamEffectType_ExamReview", "effectValue1": 4, "effectCount": 1},
+        {"id": "ef_blk", "effectType": "ProduceExamEffectType_ExamBlock", "effectValue1": 5, "effectCount": 1},
+        {"id": "ef_hit", "effectType": "ProduceExamEffectType_ExamLesson", "effectValue1": 12, "effectCount": 1},
+        {"id": "ef_enc", "effectType": "ProduceExamEffectType_ExamStatusEnchant", "produceExamStatusEnchantId": "enc_1", "effectTurn": -1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_hit", "upgradeCount": 0, "category": "ProduceCardCategory_ActiveSkill", "rarity": "ProduceCardRarity_Ssr", "stamina": 3, "playEffects": [{"produceExamEffectId": "ef_hit"}]},
+        {"id": "c_enc", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "rarity": "ProduceCardRarity_Sr", "stamina": 2, "playEffects": [{"produceExamEffectId": "ef_enc"}, {"produceExamEffectId": "ef_rev"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "examParameterBuffPermil": 1500}));
+    let vocab = NnVocab::from_master(&master);
+
+    let mut eng = Engine::empty(Arc::clone(&master), &mut data!({
+        "planType": "Plan2",
+        "noDraw": false,
+        "turnPermils": [1000, 1500, 2000, 1500, 2500, 3000]
+    }));
+    eng.turn = 1;
+    eng.limit_turn = 6;
+    eng.play_per_turn = 2;
+    eng.stamina = 25;
+    eng.max_stamina = 30;
+    eng.drinks.push(Drink::new(data!("d_rev")).unwrap());
+    let c1 = eng.add_card(data!({"id": "c_enc"}));
+    let c2 = eng.add_card(data!({"id": "c_hit"}));
+    let c3 = eng.add_card(data!({"id": "c_hit"}));
+    eng.pools.hand.push(c1);
+    eng.pools.hand.push(c2);
+    eng.pools.deck.push(c3);
+
+    let mut sim = FastEngine::try_from_engine(&eng).unwrap();
+    for step_act in [None, Some(0i32), Some(-2), Some(-1)] {
+        if let Some(a) = step_act {
+            eng.step(a).unwrap();
+            sim.step(a).unwrap();
+        }
+        let ea = vocab.extract_state(&mut eng, None);
+        let sa = vocab.extract_state_sim(&mut sim, None);
+        for i in 0..ea.global.len() {
+            assert!(
+                (ea.global[i] - sa.global[i]).abs() <= 1e-5,
+                "global[{i}] mismatch after {step_act:?}: eng={} sim={}",
+                ea.global[i],
+                sa.global[i]
+            );
+        }
+        assert_eq!(ea.hand_ids, sa.hand_ids);
+        assert_eq!(ea.deck_ids, sa.deck_ids);
+        assert_eq!(ea.grave_ids, sa.grave_ids);
+        assert_eq!(ea.hold_ids, sa.hold_ids);
+        assert_eq!(ea.drink_ids, sa.drink_ids);
+        assert_eq!(ea.ench_ids, sa.ench_ids);
+        assert_eq!(ea.legal_actions, sa.legal_actions);
+        assert_eq!(ea.legal_kinds, sa.legal_kinds);
+        assert_eq!(ea.legal_ids, sa.legal_ids);
+        assert_eq!(ea.legal_hand_pos, sa.legal_hand_pos);
+        for (name, ef, sf) in [
+            ("hand", &ea.hand_feats, &sa.hand_feats),
+            ("deck", &ea.deck_feats, &sa.deck_feats),
+            ("grave", &ea.grave_feats, &sa.grave_feats),
+            ("hold", &ea.hold_feats, &sa.hold_feats),
+        ] {
+            assert_eq!(ef.len(), sf.len(), "{name} len");
+            for (ci, (a, b)) in ef.iter().zip(sf.iter()).enumerate() {
+                for j in 0..a.len() {
+                    assert!(
+                        (a[j] - b[j]).abs() <= 1e-5,
+                        "{name}[{ci}][{j}] mismatch after {step_act:?}: eng={} sim={}",
+                        a[j],
+                        b[j]
+                    );
+                }
+            }
+        }
+    }
+}

@@ -68,64 +68,51 @@ const GUIDE_PICK_BIAS: f32 = 2.8;
 
 struct Guide {
     // before[i] and commands[i] refer to the same decision, including repeated plays in a turn.
-    before: Vec<Engine>,
+    before: Vec<LiveSim>,
     commands: Vec<RecordedCommand>,
     rank: LineRank,
 }
 
-fn playable(b: &mut Engine, a: i32) -> bool {
-    match a {
-        -1 => true,
-        n if n < -1 => b.drinks.get((-2_i64 - i64::from(n)) as usize).is_some_and(|d| d.uses > 0),
-        n => (n as usize) < b.pools.hand.len() && b.can_play_card(n as usize).unwrap_or(false),
-    }
+#[inline]
+fn playable(b: &mut LiveSim, a: i32) -> bool {
+    b.can_play_action(a)
 }
 
 // Both recorded routes and price-free wire prefixes borrow their ordered
 // answers here. Only the engine's strict Select queue needs an owned copy.
-fn follow_commands<'a>(b: &mut Engine, commands: impl IntoIterator<Item = (i32, &'a Vec<Vec<usize>>)>,
-                       mut admit: impl FnMut(&Engine) -> bool) -> Option<()> {
-    b.select_live = false;
-    let hosted = AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get).is_some();
+fn follow_commands<'a>(
+    b: &mut StrictSim,
+    commands: impl IntoIterator<Item = (i32, &'a Vec<Vec<usize>>)>,
+    mut admit: impl FnMut(&StrictSim) -> bool,
+) -> Option<()> {
+    let hosted_len = AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get);
     for (action, selects) in commands {
-        if b.is_finished() || !playable(b, action) || !admit(b) { return None; }
-        if hosted && !selects.is_empty() {
-            // Ordinary prompts use recorded hints; a stale but in-range answer
-            // must still match the host rule on every forced prompt.
-            PICKS.with_borrow_mut(|p| { p.actual.clear(); p.hint.clone_from(selects); });
-            b.select_live = true;
-            let ok = b.step(action).is_ok();
-            b.select_live = false;
-            b.select_fired = false;
-            let matches = PICKS.with_borrow_mut(|p| {
-                let matches = &p.actual == selects;
-                p.hint.clear();
-                p.actual.clear();
-                matches
-            });
-            if !ok || !matches { return None; }
-        } else {
-            b.step_with_selects(action, selects.clone()).ok()?;
+        if b.is_finished() || !b.can_play_action(action) || !admit(b) {
+            return None;
         }
+        let verify_hosted = hosted_len.is_some() && !selects.is_empty();
+        b.selector.verify_hosted_hold = verify_hosted;
+        b.selector.auto_deck_hold_init_len = if verify_hosted { hosted_len } else { None };
+        b.step_with_selects(action, selects.clone()).ok()?;
     }
     Some(())
 }
 
 impl Guide {
-    fn follow(root: &Engine, commands: &[RecordedCommand], mut checkpoint: impl FnMut(&Engine)) -> Option<LineRank> {
+    fn follow(root: &LiveSim, commands: &[RecordedCommand], mut checkpoint: impl FnMut(&StrictSim)) -> Option<LineRank> {
         Self::follow_while(root, commands, |b| { checkpoint(b); true })
     }
 
-    fn follow_while<'a>(root: &Engine, commands: impl IntoIterator<Item = &'a RecordedCommand>, admit: impl FnMut(&Engine) -> bool) -> Option<LineRank> {
-        let mut b = root.clone();
+    fn follow_while<'a>(root: &LiveSim, commands: impl IntoIterator<Item = &'a RecordedCommand>, admit: impl FnMut(&StrictSim) -> bool) -> Option<LineRank> {
+        let mut b = to_strict_sim(root, false);
         follow_commands(&mut b, commands.into_iter().map(|c| (c.action, &c.selects)), admit)?;
-        (b.is_finished() && b.unsupported.len() == root.unsupported.len()).then(|| LineRank::of(&b))
+        (b.is_finished() && b.unmodeled_len() == root.unmodeled_len()).then(|| LineRank::of_sim(&b))
     }
 
-    fn replay(root: &Engine, legal: &[i32], commands: Vec<RecordedCommand>) -> Option<Self> {
+    fn replay(root: &LiveSim, legal: &[i32], commands: Vec<RecordedCommand>) -> Option<Self> {
         if !legal.contains(&commands.first()?.action) { return None; }
         let mut before = Vec::with_capacity(commands.len());
-        let rank = Self::follow(root, &commands, |b| before.push(b.clone()))?;
+        let rank = Self::follow(root, &commands, |b| before.push(b.clone_with_selector(live_selector(false))))?;
         Some(Self { before, commands, rank })
     }
 
@@ -143,7 +130,7 @@ impl Guide {
         before.extend_from_slice(&self.before[..pivot]);
         if Self::follow_while(&self.before[pivot], suffix.iter(), |b| {
             if !admit() { return false; }
-            before.push(b.clone());
+            before.push(b.clone_with_selector(live_selector(false)));
             true
         })? != rank { return None; }
         let mut commands = Vec::with_capacity(n);
@@ -156,28 +143,33 @@ impl Guide {
     /// warm GNRPA can deviate yet still rediscover reachable parts of a long combo.
     fn prior(&self) -> PolicyMap {
         self.before.iter().zip(&self.commands)
-            .map(|(b, c)| (move_code(b, c.action), GUIDE_PICK_BIAS)).collect()
+            .map(|(b, c)| (move_code_sim(b, c.action), GUIDE_PICK_BIAS)).collect()
     }
 
     // The old slot is meaningless after a deviation. Try the same physical card first, then
     // a matching skill (possibly another copy). Newly generated handles may denote other cards.
-    fn rebind(&self, i: usize, b: &mut Engine) -> Option<i32> {
+    fn rebind(&self, i: usize, b: &mut LiveSim) -> Option<i32> {
         self.rebind_with(i, b, playable)
     }
 
-    fn rebind_with(&self, i: usize, b: &mut Engine, admit: impl Fn(&mut Engine, i32) -> bool) -> Option<i32> {
+    fn rebind_with(&self, i: usize, b: &mut LiveSim, admit: impl Fn(&mut LiveSim, i32) -> bool) -> Option<i32> {
         let a = self.commands[i].action;
         if a < 0 { return admit(b, a).then_some(a); }
         let old = &self.before[i];
-        let cid = old.pools.hand[a as usize];
-        let wanted = old.card(cid);
-        if let Some(slot) = b.pools.hand.iter().position(|&c| c == cid && b.card(c).id() == wanted.id()) {
-            if admit(b, slot as i32) { return Some(slot as i32); }
+        let (cid, wanted_hash, wanted_up, _, _) = old.hand_card_info(a as usize)?;
+        let hn = b.hand_len();
+        for slot in 0..hn {
+            if let Some((c, id_hash, _, _, _)) = b.hand_card_info(slot) {
+                if c == cid && id_hash == wanted_hash && admit(b, slot as i32) {
+                    return Some(slot as i32);
+                }
+            }
         }
-        for slot in 0..b.pools.hand.len() {
-            let card = b.card(b.pools.hand[slot]);
-            if card.id() == wanted.id() && card.upgrade_count() == wanted.upgrade_count() && admit(b, slot as i32) {
-                return Some(slot as i32);
+        for slot in 0..hn {
+            if let Some((_, id_hash, up, _, _)) = b.hand_card_info(slot) {
+                if id_hash == wanted_hash && up == wanted_up && admit(b, slot as i32) {
+                    return Some(slot as i32);
+                }
             }
         }
         None
@@ -197,7 +189,7 @@ fn install(elite: &std::sync::Mutex<Option<Arc<Guide>>>, rank: LineRank, _source
     false
 }
 
-fn offer(root: &Engine, legal: &[i32], prefix: &[RecordedCommand], tail: &[RecordedCommand], rank: LineRank,
+fn offer(root: &LiveSim, legal: &[i32], prefix: &[RecordedCommand], tail: &[RecordedCommand], rank: LineRank,
          elite: &std::sync::Mutex<Option<Arc<Guide>>>, deadline: Instant) {
     if prefix.len() + tail.len() > 120 || Instant::now() >= deadline ||
         elite.lock().unwrap().as_ref().is_some_and(|g| rank <= g.rank) { return; }
@@ -211,10 +203,10 @@ fn offer(root: &Engine, legal: &[i32], prefix: &[RecordedCommand], tail: &[Recor
 
 // Used when the guide cannot be followed or inside the mutation window. Only integer weights;
 // no policy-map allocations and no softmax for the thousands of unchanged suffix decisions.
-fn explore(b: &Engine, actions: &[i32], rng: &mut u32) -> i32 {
+fn explore(b: &LiveSim, actions: &[i32], rng: &mut u32) -> i32 {
     let has_card = actions.iter().any(|&a| a >= 0);
     let weight = |a| {
-        let bias = move_bias(b, a, has_card);
+        let bias = move_bias_sim(b, a, has_card);
         if bias < -2.0 { 1 } else if bias < -1.0 { 2 } else if bias < 0.0 { 5 }
         else if bias > 0.0 { 11 } else { 8 }
     };
@@ -246,15 +238,15 @@ fn repair_bounded(g: &Guide, pivot: usize, window: usize, first: Option<i32>, ro
 #[allow(clippy::too_many_arguments)]
 fn repair_window(g: &Guide, pivot: usize, window: usize, first: Option<i32>, root_legal: &[i32], rng: &mut u32,
                  actions: &mut Vec<i32>, suffix: &mut Vec<RecordedCommand>, bound: impl NrpaBound, stats: &mut SearchStats,
-                 propose: impl FnMut(&mut Engine, &[i32]) -> Option<i32>) -> Option<LineRank> {
+                 propose: impl FnMut(&mut LiveSim, &[i32]) -> Option<i32>) -> Option<LineRank> {
     repair_window_rebound(g, pivot, window, first, root_legal, rng, actions, suffix, bound, stats, propose, |_, _, _| None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn repair_window_rebound(g: &Guide, pivot: usize, window: usize, first: Option<i32>, root_legal: &[i32], rng: &mut u32,
                          actions: &mut Vec<i32>, suffix: &mut Vec<RecordedCommand>, bound: impl NrpaBound, stats: &mut SearchStats,
-                         propose: impl FnMut(&mut Engine, &[i32]) -> Option<i32>,
-                         replace: impl FnMut(&mut Engine, i32, &mut Vec<i32>) -> Option<i32>) -> Option<LineRank> {
+                         propose: impl FnMut(&mut LiveSim, &[i32]) -> Option<i32>,
+                         replace: impl FnMut(&mut LiveSim, i32, &mut Vec<i32>) -> Option<i32>) -> Option<LineRank> {
     repair_with_stranding::<false>(g, pivot, window, first, root_legal, rng, actions, suffix, bound, stats,
         propose, replace, |_, _, drawn| drawn)
 }
@@ -262,25 +254,24 @@ fn repair_window_rebound(g: &Guide, pivot: usize, window: usize, first: Option<i
 #[allow(clippy::too_many_arguments)]
 fn repair_with_stranding<const PROBE: bool>(g: &Guide, pivot: usize, window: usize, first: Option<i32>, root_legal: &[i32], rng: &mut u32,
                          actions: &mut Vec<i32>, suffix: &mut Vec<RecordedCommand>, bound: impl NrpaBound, stats: &mut SearchStats,
-                         mut propose: impl FnMut(&mut Engine, &[i32]) -> Option<i32>,
-                         mut replace: impl FnMut(&mut Engine, i32, &mut Vec<i32>) -> Option<i32>,
-                         mut stranded: impl FnMut(&Engine, &[i32], i32) -> i32) -> Option<LineRank> {
+                         mut propose: impl FnMut(&mut LiveSim, &[i32]) -> Option<i32>,
+                         mut replace: impl FnMut(&mut LiveSim, i32, &mut Vec<i32>) -> Option<i32>,
+                         mut stranded: impl FnMut(&LiveSim, &[i32], i32) -> i32) -> Option<LineRank> {
     let len = g.commands.len();
     let mut b = PlayoutBoard::acquire(&g.before[pivot]);
     let mut cursor = pivot;
     suffix.clear();
     while !b.is_finished() && pivot + suffix.len() < 120 {
         if (PROBE || bound.step_cap().is_some() || suffix.len() % 8 == 0) && bound.expired(stats) { return None; }
-        while cursor < len && g.before[cursor].turn < b.turn { cursor += 1; }
-        let turn = b.turn;
+        let b_turn = b.turn();
+        while cursor < len && g.before[cursor].turn() < b_turn { cursor += 1; }
+        let turn = b_turn;
         let guided = if suffix.len() >= window {
-            (cursor..len).take_while(|&i| g.before[i].turn == turn)
+            (cursor..len).take_while(|&i| g.before[i].turn() == turn)
                 .find_map(|i| g.rebind(i, &mut b).map(|a| (i, a)))
         } else { None };
         let (a, hint) = if let Some((i, a)) = guided {
             cursor = i + 1;
-            // Consume the matched guide entry even when replacing it. Its Select
-            // hints belong only to the original physical command.
             match replace(&mut b, a, actions) {
                 Some(other) => (other, &[][..]),
                 None => (a, g.commands[i].selects.as_slice()),
@@ -289,22 +280,19 @@ fn repair_with_stranding<const PROBE: bool>(g: &Guide, pivot: usize, window: usi
             if a == g.commands[pivot].action { cursor += 1; }
             (a, &[][..])
         } else {
-            let (_, complete) = legal_menu(&mut b, actions);
+            let (_, complete) = legal_menu_sim(&mut b, actions);
             if pivot == 0 && suffix.is_empty() { actions.retain(|a| root_legal.contains(a)); }
             if actions.is_empty() { return None; }
             if suffix.is_empty() && g.commands[pivot].selects.is_empty() {
-                // No alternative command or Select at this checkpoint: don't replay an identical line.
                 actions.retain(|&a| a != g.commands[pivot].action);
                 if actions.is_empty() { return None; }
             }
             let suggested = if suffix.len() < window { propose(&mut b, actions) } else { None };
             let a = suggested.unwrap_or_else(|| explore(&b, actions, rng));
-            // Only reached if no current-turn suffix command could bind. Observe
-            // the ordinary draw, not a second sample that would shift the move tape.
             let a = if PROBE && suffix.len() >= window && complete && actions.len() > 1 {
                 stranded(&b, actions, a)
             } else { a };
-            if cursor < len && g.before[cursor].turn == b.turn && g.rebind(cursor, &mut b) == Some(a) { cursor += 1; }
+            if cursor < len && g.before[cursor].turn() == b.turn() && g.rebind(cursor, &mut b) == Some(a) { cursor += 1; }
             (a, &[][..])
         };
         if !hint.is_empty() {
@@ -312,19 +300,17 @@ fn repair_with_stranding<const PROBE: bool>(g: &Guide, pivot: usize, window: usi
         }
         if PROBE || bound.count_repair_steps() { stats.steps += 1; }
         let ok = b.step(a).is_ok();
-        let selects = if b.select_fired || !hint.is_empty() {
-            b.select_fired = false;
+        let selects = if b.selector.select_fired || !hint.is_empty() {
+            b.selector.select_fired = false;
             PICKS.with_borrow_mut(|p| { p.hint.clear(); std::mem::take(&mut p.actual) })
         } else { Vec::new() };
         if !ok { return None; }
-        // The live prompt may be a forced/hosted pick. With no more mutations planned,
-        // an identical first command would just reproduce the original tail.
         if suffix.is_empty() && window == 1 && a == g.commands[pivot].action && selects == g.commands[pivot].selects {
             return None;
         }
         suffix.push(RecordedCommand { action: a, selects });
     }
-    b.is_finished().then(|| LineRank::of(&b))
+    (b.is_finished() && b.unmodeled_len() == g.before[pivot].unmodeled_len()).then(|| LineRank::of_sim(&b))
 }
 
 // A discrepancy tournament: try each sibling at a checkpoint once, then spend a small
@@ -353,8 +339,8 @@ impl Discrepancies {
             let i = self.pivots.pop()?;
             if i < g.commands.len() { break i; }
         };
-        let mut checkpoint = g.before[pivot].clone();
-        legal_actions_into(&mut checkpoint, &mut self.siblings);
+        let mut checkpoint = to_strict_sim(&g.before[pivot], false);
+        legal_actions_into_sim(&mut checkpoint, &mut self.siblings);
         let old = &g.commands[pivot];
         self.siblings.retain(|a| (pivot != 0 || legal.contains(a)) && (*a != old.action || !old.selects.is_empty()));
         let mut best_rank = LineRank::MIN;
@@ -371,31 +357,28 @@ impl Discrepancies {
         }
         if best_rank == LineRank::MIN { return None; }
         if self.best.len() > 1 && Instant::now() < deadline {
-            // Price the guide's actual actions on this divergent board, not their old slots
-            // or old move codes. Only the single checkpoint after the frozen move is needed.
             let first = &self.best[0];
-            checkpoint.select_live = false;
             if checkpoint.step_with_selects(first.action, first.selects.clone()).is_ok() {
                 let mut replay = checkpoint.clone();
                 self.policy.clear();
                 for c in &self.best[1..] {
-                    self.policy.insert(move_code(&replay, c.action), 2.8);
+                    self.policy.insert(move_code_sim(&replay, c.action), 2.8);
                     if replay.step_with_selects(c.action, c.selects.clone()).is_err() { break; }
                 }
                 if replay.is_finished() && Instant::now() < deadline {
+                    let checkpoint_live = checkpoint.clone_with_selector(live_selector(false));
                     let mut stats = SearchStats { rollouts: 0, steps: 0 };
                     let mut learned = Default::default();
                     for i in 0..inner.clamp(6, 16) {
                         if Instant::now() >= deadline { break; }
                         let temp = [1.0, 0.65, 1.35][i % 3];
-                        let alt = playout_with_temp::<false>(&checkpoint, &self.policy, rng, None, temp, &mut stats);
+                        let alt = playout_with_temp::<false>(&checkpoint_live, &self.policy, rng, None, temp, &mut stats);
                         if alt.rank > best_rank && pivot + 1 + alt.commands.len() <= 120 {
                             self.best.truncate(1);
                             self.best.extend(alt.commands);
                             learned = alt.seq;
                             best_rank = alt.rank;
                         }
-                        // Don't let a losing first sample overwrite the repaired suffix's prior.
                         if !learned.is_empty() { adapt(&mut self.policy, &learned, 1.0); }
                     }
                     *rollouts += stats.rollouts;
@@ -420,23 +403,22 @@ impl Discrepancies {
             _ => index(rng, len.saturating_sub(2).max(1)),
         }.min(len - 1);
         if index(rng, 3) != 0 {
-            let turn = g.before[pivot].turn;
-            while pivot > 0 && g.before[pivot - 1].turn == turn { pivot -= 1; }
+            let turn = g.before[pivot].turn();
+            while pivot > 0 && g.before[pivot - 1].turn() == turn { pivot -= 1; }
         }
-        let root = g.before[pivot].detach_for_thread();
-        let root = &root;
-        legal_actions_into(&mut root.clone(), &mut self.siblings);
+        let root = &g.before[pivot];
+        legal_actions_into_sim(&mut root.clone(), &mut self.siblings);
         if pivot == 0 { self.siblings.retain(|a| legal.contains(a)); }
         if self.siblings.len() < 2 { return None; }
         let mode = index(rng, 3); // 0: warm exact-turn, 1: cold exact-turn, 2: warm phase-GNRPA
         self.policy.clear();
         if mode == 0 {
             for (b, c) in g.before[pivot..].iter().zip(&g.commands[pivot..]) {
-                self.policy.insert(move_key(b, c.action, move_context_mode::<1>(b)), 1.2);
+                self.policy.insert(move_key_sim(b, c.action, move_context_mode::<1>(b)), 1.2);
             }
         } else if mode == 2 {
             for (b, c) in g.before[pivot..].iter().zip(&g.commands[pivot..]) {
-                self.policy.insert(move_key(b, c.action, move_context::<true>(b)), 1.4);
+                self.policy.insert(move_key_sim(b, c.action, move_context_sim::<true, _, _>(b)), 1.4);
             }
         }
         if index(rng, 2) == 0 { self.siblings.retain(|&a| a != g.commands[pivot].action); }
@@ -472,20 +454,18 @@ impl Discrepancies {
     }
 }
 
-// A few inexpensive teacher trajectories seed the search. Never rank two lines by NN
-// value: even a greedy teacher has to finish and replay under the actual simulator.
-fn teacher(base: &Engine, legal: &[i32], g: &NnGuidance<'_>, rng: &mut u32, noisy: bool, until: Instant) -> Option<Guide> {
+fn teacher(base: &LiveSim, legal: &[i32], g: &NnGuidance<'_>, rng: &mut u32, noisy: bool, until: Instant) -> Option<Guide> {
     let mut stats = SearchStats { rollouts: 0, steps: 0 };
     let line = sample_teacher(base, legal, g, rng, noisy, uniform_teacher_draw, until, &mut stats, &mut Default::default(), |_, _, _, _| {});
     Guide::replay(base, legal, line.commands).filter(|guide| guide.rank == line.rank)
 }
 
-fn raw_teacher_bids<'a>(g: &NnGuidance<'_>, board: &mut Engine, actions: &[i32], ws: &'a mut crate::nn::PolicyWorkspace) -> &'a [f32] {
+fn raw_teacher_bids<'a>(g: &NnGuidance<'_>, board: &mut LiveSim, actions: &[i32], ws: &'a mut crate::nn::PolicyWorkspace) -> &'a [f32] {
     let policy_weight = if g.net.has_adv_head { 0.1 } else { 1.0 };
-    g.net.action_scores(g.vocab, board, actions, 1.0, policy_weight, ws)
+    g.net.action_scores_sim(g.vocab, board, actions, 1.0, policy_weight, ws)
 }
 
-fn teacher_bids<'a>(g: &NnGuidance<'_>, board: &mut Engine, actions: &[i32], ws: &'a mut crate::nn::PolicyWorkspace) -> Option<&'a [f32]> {
+fn teacher_bids<'a>(g: &NnGuidance<'_>, board: &mut LiveSim, actions: &[i32], ws: &'a mut crate::nn::PolicyWorkspace) -> Option<&'a [f32]> {
     let bids = raw_teacher_bids(g, board, actions, ws);
     (bids.len() == actions.len() && bids.iter().all(|v| v.is_finite())).then_some(bids)
 }
@@ -494,16 +474,16 @@ fn teacher_bids<'a>(g: &NnGuidance<'_>, board: &mut Engine, actions: &[i32], ws:
 fn uniform_teacher_draw(draw: u32, _: f32) -> bool { bucket(draw, 6) == 0 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample_teacher(base: &Engine, legal: &[i32], g: &NnGuidance<'_>, rng: &mut u32, noisy: bool,
+fn sample_teacher(base: &LiveSim, legal: &[i32], g: &NnGuidance<'_>, rng: &mut u32, noisy: bool,
     mut challenge: impl FnMut(u32, f32) -> bool, bound: impl NrpaBound, stats: &mut SearchStats, ws: &mut crate::nn::PolicyWorkspace,
-    mut menu: impl FnMut(&Engine, &[i32], &[f32], usize)) -> BestLine {
+    mut menu: impl FnMut(&LiveSim, &[i32], &[f32], usize)) -> BestLine {
     let mut b = base.clone();
-    b.select_live = true;
+    b.selector = live_selector(true);
     let mut actions = Vec::with_capacity(12);
     let mut commands = Vec::with_capacity(40);
     stats.rollouts += 1;
     while !b.is_finished() && commands.len() < 120 && !bound.expired(stats) {
-        if !legal_menu(&mut b, &mut actions).1 { return BestLine::empty(-1); }
+        if !legal_menu_sim(&mut b, &mut actions).1 { return BestLine::empty(-1); }
         if commands.is_empty() { actions.retain(|a| legal.contains(a)); }
         let Some(mut chosen) = actions.first().copied() else { return BestLine::empty(-1); };
         if actions.len() > 1 {
@@ -519,35 +499,42 @@ fn sample_teacher(base: &Engine, legal: &[i32], g: &NnGuidance<'_>, rng: &mut u3
         }
         stats.steps += 1;
         let ok = b.step(chosen).is_ok();
-        let selects = if b.select_fired {
-            b.select_fired = false;
+        let selects = if b.selector.select_fired {
+            b.selector.select_fired = false;
             PICKS.with_borrow_mut(|p| std::mem::take(&mut p.actual))
         } else { Vec::new() };
-        if !ok || !b.unsupported.is_empty() { return BestLine::empty(-1); }
+        if !ok || b.unmodeled_len() != base.unmodeled_len() { return BestLine::empty(-1); }
         commands.push(RecordedCommand { action: chosen, selects });
     }
     if !b.is_finished() { return BestLine::empty(-1); }
-    BestLine { rank: LineRank::of(&b), first_action: commands.first().map_or(-1, |c| c.action), commands, seq: Default::default() }
+    BestLine { rank: LineRank::of_sim(&b), first_action: commands.first().map_or(-1, |c| c.action), commands, seq: Default::default() }
 }
 
-/// Fixed, explicitly supplied opening. Unlike a public root mask, the whole
-/// native legal menu is available; do not infer, shuffle or replace the board.
 pub fn solve_opening(base: &mut Engine, budget_ms: u64, threads: usize, level: u8, inner: usize,
                      search_seed: u32, nn: Option<&NnGuidance<'_>>) -> Option<RouteResult> {
     if base.is_finished() || !base.unsupported.is_empty() || budget_ms == 0 { return None; }
-    let mut legal = Vec::with_capacity(base.pools.hand.len() + base.drinks.len() + 1);
-    legal_actions_into(base, &mut legal);
-    improve_route(base, &legal, &[], budget_ms, threads, level, inner, search_seed, nn)
+    let mut root_sim = to_live_sim(base)?;
+    let mut legal = Vec::with_capacity(root_sim.hand_len() + root_sim.drinks_len() + 1);
+    legal_actions_into_sim(&mut root_sim, &mut legal);
+    improve_route_sim(&root_sim, &legal, &[], budget_ms, threads, level, inner, search_seed, nn, None)
 }
 
-/// Fast single-thread evaluation of one forced root action on one world:
-/// 1) Steps the forced root action ONCE (resolving any root `SELECT_REQUIRED` non-adaptively
-///    so hidden-deck selects like `DeckGrave -> Hold` cannot be clairvoyantly cherry-picked).
-/// 2) Seeds from a GKNet teacher trajectory (~2ms) to get a warm `PolicyMap` prior, then runs
-///    GNRPA (`level=1` on tight slices) from that warm prior so complex multi-play turns are
-///    properly valued instead of being starved by random level-2 rollouts.
+#[cfg(test)]
 pub(super) fn eval_action_fast(
     world: &Engine,
+    forced_action: i32,
+    nn: Option<&NnGuidance<'_>>,
+    seed: u32,
+    level: u8,
+    inner_iter: usize,
+    deadline: Instant,
+) -> Option<(i32, u64, u64)> {
+    let sim = to_live_sim(world)?;
+    eval_action_fast_sim(&sim, forced_action, nn, seed, level, inner_iter, deadline)
+}
+
+pub(super) fn eval_action_fast_sim(
+    world: &LiveSim,
     forced_action: i32,
     nn: Option<&NnGuidance<'_>>,
     seed: u32,
@@ -561,17 +548,14 @@ pub(super) fn eval_action_fast(
         p.hint.clear();
         p.actual.clear();
     });
-    // Step the forced root action once. If it triggers SELECT_REQUIRED (e.g. DeckGrave Hold),
-    // `select_live = true` with `LIVE_SELECT = None` resolves it via one fair uniform draw
-    // (`route::select`) without letting NRPA adapt to cherry-pick hidden deck cards.
     let mut child = world.clone();
-    child.select_live = true;
-    if child.step(forced_action).is_err() || child.unsupported.len() != world.unsupported.len() {
+    child.selector = live_selector(true);
+    if child.step(forced_action).is_err() || child.unmodeled_len() != world.unmodeled_len() {
         return None;
     }
-    child.select_live = false;
-    if child.select_fired {
-        child.select_fired = false;
+    child.selector.active = false;
+    if child.selector.select_fired {
+        child.selector.select_fired = false;
         PICKS.with_borrow_mut(|p| p.actual.clear());
     }
     if child.is_finished() {
@@ -585,17 +569,15 @@ pub(super) fn eval_action_fast(
 
     if let Some(t) = nn.and_then(|g| {
         let mut legal = Vec::with_capacity(12);
-        legal_actions_into(&mut child, &mut legal);
+        legal_actions_into_sim(&mut child, &mut legal);
         teacher(&child, &legal, g, &mut rng, false, deadline)
     }) {
         best_score = t.rank.score;
         rollouts += 1;
         steps += t.commands.len() as u64;
-        // Moderate warm prior (1.4 instead of 2.8) so GNRPA keeps the NN combo backbone
-        // while remaining free to discover superior lines in this specific world.
         let mut p: PolicyMap = HashMap::with_hasher(BuildHasherDefault::default());
         for (b, c) in t.before.iter().zip(&t.commands) {
-            p.insert(move_key(b, c.action, move_context::<true>(b)), 1.4);
+            p.insert(move_key_sim(b, c.action, move_context_sim::<true, _, _>(b)), 1.4);
         }
         warm = Some(p);
     }
@@ -630,16 +612,18 @@ pub(super) fn eval_action_fast(
 /// legality is checked by the caller; this checks native legality and every Select.
 pub fn replay_route_score(base: &Engine, commands: &[RecordedCommand], online_auto_deck_hold: Option<usize>) -> Option<i32> {
     if commands.is_empty() || commands.len() > 120 || !base.unsupported.is_empty() { return None; }
+    let root_sim = to_live_sim(base)?;
     let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
-    Guide::follow(base, commands, |_| ()).map(|r| r.score)
+    Guide::follow(&root_sim, commands, |_| ()).map(|r| r.score)
 }
 
 /// Price at most one complete route. A cutoff before, during or after replay is not a quote.
 pub fn replay_route_score_before(base: &Engine, commands: &[RecordedCommand], online_auto_deck_hold: Option<usize>,
                                  deadline: Instant) -> Option<i32> {
     if Instant::now() >= deadline || commands.is_empty() || commands.len() > 120 || !base.unsupported.is_empty() { return None; }
+    let root_sim = to_live_sim(base)?;
     let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
-    let rank = Guide::follow_while(base, commands, |_| Instant::now() < deadline)?;
+    let rank = Guide::follow_while(&root_sim, commands, |_| Instant::now() < deadline)?;
     (Instant::now() < deadline).then_some(rank.score)
 }
 
@@ -651,7 +635,7 @@ pub fn improve_route(base: &Engine, legal: &[i32], incumbent: &[RecordedCommand]
     improve_route_with_auto_hold(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, None)
 }
 
-fn timed_discovery(root: &Engine, legal: &[i32], blank: drink_timing::Timing, rng: &mut u32,
+fn timed_discovery(root: &LiveSim, legal: &[i32], blank: drink_timing::Timing, rng: &mut u32,
     elite: &std::sync::Mutex<Option<Arc<Guide>>>, deadline: Instant) -> u64 {
     let mut inherited = blank;
     let mut seen = LineRank::MIN;
@@ -728,6 +712,15 @@ pub fn improve_route_with_auto_hold(
     base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
     level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
 ) -> Option<RouteResult> {
+    let root_sim = to_live_sim(base)?;
+    improve_route_sim(&root_sim, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn improve_route_sim(
+    base: &LiveSim, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
+    level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
+) -> Option<RouteResult> {
     if threads >= 16 && budget_ms >= 200 {
         improve_lanes::<2>(base, legal, incumbent, budget_ms, threads, level, inner, seed, nn, online_auto_deck_hold)
     } else {
@@ -786,7 +779,7 @@ fn v5_discovery_cfg(ti: usize, budget_ms: u64, rem: i32, drink_hold_bias: f32) -
 
 #[allow(clippy::too_many_arguments)]
 fn improve_lanes<const GROUPS: usize>(
-    base: &Engine, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
+    base: &LiveSim, legal: &[i32], incumbent: &[RecordedCommand], budget_ms: u64, threads: usize,
     level: u8, inner: usize, seed: u32, nn: Option<&NnGuidance<'_>>, online_auto_deck_hold: Option<usize>,
 ) -> Option<RouteResult> {
     let _adh_main = AutoDeckHoldGuard::set(online_auto_deck_hold);
@@ -794,9 +787,9 @@ fn improve_lanes<const GROUPS: usize>(
     let budget = Duration::from_millis(budget_ms);
     let deadline = start + budget;
     let mut initial = Guide::replay(base, legal, incumbent.to_vec());
-    let rem = base.limit_turn - base.turn;
+    let rem = base.limit_turn() - base.turn();
     let use_v5 = threads >= 4 && budget_ms >= 120;
-    let short_hand = base.pools.hand.len() <= 4 && base.drinks.iter().all(|d| d.uses == 0);
+    let short_hand = base.hand_len() <= 4 && base.drinks_remaining() == 0;
     if rem <= 2 || (rem == 3 && (use_v5 || short_hand)) {
         let slice = if use_v5 {
             if rem <= 1 { (budget * 3 / 4).min(Duration::from_millis(1600)) }
@@ -805,7 +798,7 @@ fn improve_lanes<const GROUPS: usize>(
         } else if rem <= 1 { budget / 2 }
         else if rem == 2 { (budget / 5).min(Duration::from_millis(75)) }
         else { (budget / 12).min(Duration::from_millis(24)) };
-        let (tail, _, exhausted) = endgame::solve(base, deadline.min(start + slice), Some(legal), threads);
+        let (tail, _, exhausted) = endgame::solve_sim(base, deadline.min(start + slice), Some(legal), threads);
         if initial.as_ref().is_none_or(|g| tail.rank >= g.rank) {
             if let Some(g) = Guide::replay(base, legal, tail.commands) {
                 if exhausted && g.rank == tail.rank {
@@ -856,8 +849,6 @@ fn improve_lanes<const GROUPS: usize>(
             ok
         };
         let _adh = AutoDeckHoldGuard::set(online_auto_deck_hold);
-        let thread_base_owned = if workers >= 4 && budget_ms >= 80 { Some(base.detach_for_thread()) } else { None };
-        let base = thread_base_owned.as_ref().unwrap_or(base);
         let mut rng = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
         let mut rollouts = 0;
         let mut local = island_seeds[grp].clone();
@@ -871,7 +862,7 @@ fn improve_lanes<const GROUPS: usize>(
             p.actual.clear();
             p.hint.clear();
         });
-        let has_drinks = base.drinks.iter().any(|d| d.uses > 0);
+        let has_drinks = base.drinks_remaining() > 0;
         // Orthogonal Dual-Island Drink Timing:
         // - Island 0 (`grp == 0`, 12 threads) stays 100% unbiased (finds early-drink lines when optimal).
         // - Island 1 (`grp == 1`, 12 threads) searches deferred-drink basins (`drink_hold_bias = -3.5 / -2.5`)
@@ -933,7 +924,7 @@ fn improve_lanes<const GROUPS: usize>(
         let do_firstlock_alt = multi_island && island_cold && initial.is_none() && budget_ms >= 4000 && legal.len() >= 3 && matches!(local_ti, 2 | 10);
         if do_firstlock_alt {
             let mut roots = legal.to_vec();
-            endgame::dedup_equivalent_actions(base, &mut roots);
+            endgame::dedup_equivalent_actions_sim(base, &mut roots);
             let my_parity = usize::from(local_ti == 10);
             let lane_dh = if local_ti == 10 { island_disc_hold } else { 0.0 };
             // Stage 1: Give every assigned root action an equal isolated stabilized L2 probe (~280ms each).
@@ -1248,8 +1239,9 @@ mod tests {
     fn discrepancy_freezes_a_public_sibling_and_returns_a_replayable_terminal_line() {
         let mut root = juice_root();
         root.drinks.push(Drink::new(data!("juice")).unwrap());
+        let root_sim = to_live_sim(&root).unwrap();
         let pass = RecordedCommand { action: -1, selects: Vec::new() };
-        let guide = Guide::replay(&root, &[-1], vec![pass]).unwrap();
+        let guide = Guide::replay(&root_sim, &[-1], vec![pass]).unwrap();
         let mut search = Discrepancies::default();
         let (mut rng, mut rollouts) = (17, 0);
         let (mut actions, mut suffix) = (Vec::new(), Vec::new());
@@ -1259,7 +1251,7 @@ mod tests {
         assert_eq!(pivot, 0);
         assert_eq!(suffix[0].action, -2); // -3 is native legal, but not a public root sibling.
         assert!(rank.score >= 75);
-        assert_eq!(Guide::replay(&root, &[-1, -2], suffix).unwrap().rank, rank);
+        assert_eq!(Guide::replay(&root_sim, &[-1, -2], suffix).unwrap().rank, rank);
         assert!(search.search(&guide, &[-1], &mut rng, &mut actions, &mut Vec::new(),
                               8, deadline, &mut rollouts).is_none());
     }
@@ -1285,15 +1277,17 @@ mod tests {
         }
         let line = |pick| vec![RecordedCommand { action: -2, selects: vec![vec![pick]] },
                                RecordedCommand { action: -1, selects: Vec::new() }];
+        let root_sim = to_live_sim(&root).unwrap();
         // Both indices are legal for a caller-controlled Select.
-        assert!(Guide::replay(&root, &[-2], line(0)).is_some());
-        assert!(Guide::replay(&root, &[-2], line(1)).is_some());
+        assert!(Guide::replay(&root_sim, &[-2], line(0)).is_some());
+        assert!(Guide::replay(&root_sim, &[-2], line(1)).is_some());
         let _hosted = AutoDeckHoldGuard::set(Some(2));
         // Swapping physically distinct deck cards reverses the deterministic answer.
-        let first = Guide::replay(&root, &[-2], line(0)).is_some();
-        assert_ne!(Guide::replay(&root, &[-2], line(1)).is_some(), first);
+        let first = Guide::replay(&root_sim, &[-2], line(0)).is_some();
+        assert_ne!(Guide::replay(&root_sim, &[-2], line(1)).is_some(), first);
         root.pools.deck.reverse();
-        assert_ne!(Guide::replay(&root, &[-2], line(0)).is_some(), first);
+        let rev_sim = to_live_sim(&root).unwrap();
+        assert_ne!(Guide::replay(&rev_sim, &[-2], line(0)).is_some(), first);
     }
 
     #[test]

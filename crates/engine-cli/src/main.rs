@@ -1243,13 +1243,16 @@ fn run_bench(
     threads_csv: &str,
 ) -> R<()> {
     let master = Arc::new(Master::open(master_path)?);
-    let mut boards: Vec<Engine> = Vec::new();
+    let mut boards: Vec<engine_core::fast::FastEngine> = Vec::new();
     if input.is_file() && input.extension().and_then(|e| e.to_str()) == Some("gkc") {
         let arc = GkcArchive::open(input)?;
         for entry in arc.entries.iter().take(num_openings) {
             let bundle = arc.read_bundle(&entry.id)?;
             if let Ok(cell) = extract_clean_opening(&bundle, &master) {
-                if let Ok(b) = Engine::new(Arc::clone(&master), cell) {
+                if let Ok(b) = engine_core::fast::FastEngine::from_opening_cell(
+                    Arc::clone(&master),
+                    cell,
+                ) {
                     boards.push(b);
                 }
             }
@@ -1259,7 +1262,10 @@ fn run_bench(
         for d in dirs.into_iter().take(num_openings) {
             let bundle = engine_corpus::pack::read_capture_dir(&d)?;
             if let Ok(cell) = extract_clean_opening(&bundle, &master) {
-                if let Ok(b) = Engine::new(Arc::clone(&master), cell) {
+                if let Ok(b) = engine_core::fast::FastEngine::from_opening_cell(
+                    Arc::clone(&master),
+                    cell,
+                ) {
                     boards.push(b);
                 }
             }
@@ -1269,17 +1275,17 @@ fn run_bench(
         return Err("no valid openings loaded for benchmark".into());
     }
 
-    // Build deterministic greedy reference lines + parent states per opening.
+    // Build deterministic greedy reference lines + parent states per opening on SimCore.
     let mut lines: Vec<Vec<i32>> = Vec::with_capacity(boards.len());
-    let mut positions: Vec<(Engine, i32)> = Vec::new();
+    let mut positions: Vec<(engine_core::fast::FastEngine, i32)> = Vec::new();
     let mut expected_scores: Vec<i32> = Vec::with_capacity(boards.len());
     for root in &boards {
         let mut b = root.clone();
         let mut line = Vec::new();
         while !b.is_finished() && line.len() < 120 {
             let mut chosen = -1;
-            for idx in 0..b.pools.hand.len() {
-                if b.can_play_card(idx).unwrap_or(false) {
+            for idx in 0..b.hand_len() {
+                if b.can_play_card(idx) {
                     chosen = idx as i32;
                     break;
                 }
@@ -1300,7 +1306,7 @@ fn run_bench(
         .filter(|&n| n >= 1)
         .collect();
     println!(
-        "Bench: {} openings, {} actions/rep, {} reps ({} actions/run)",
+        "Bench (SimCore): {} openings, {} actions/rep, {} reps ({} actions/run)",
         boards.len(),
         total_actions_per_rep,
         reps,
@@ -1309,7 +1315,7 @@ fn run_bench(
     println!("threads | fork+step (act/s) | fork+line (act/s)");
     println!("--------+-------------------+------------------");
     for &t in &thread_counts {
-        // 1. fork+step
+        // 1. fork+step (zero-alloc reset_from + step)
         let t0 = Instant::now();
         std::thread::scope(|s| {
             let chunk = (reps + t - 1) / t;
@@ -1319,11 +1325,14 @@ fn run_bench(
                 let pos_ref = &positions;
                 s.spawn(move || {
                     let mut sum = 0i64;
-                    for _ in start..end {
-                        for (parent, act) in pos_ref {
-                            let mut c = parent.clone();
-                            let _ = c.step(*act);
-                            sum += c.score_of() as i64;
+                    if let Some((first, _)) = pos_ref.first() {
+                        let mut scratch = first.clone();
+                        for _ in start..end {
+                            for (parent, act) in pos_ref {
+                                scratch.reset_from(parent);
+                                let _ = scratch.step(*act);
+                                sum += scratch.score_of() as i64;
+                            }
                         }
                     }
                     std::hint::black_box(sum);
@@ -1333,7 +1342,7 @@ fn run_bench(
         let step_s = t0.elapsed().as_secs_f64();
         let step_rate = (positions.len() * reps) as f64 / step_s;
 
-        // 2. fork+line
+        // 2. fork+line (zero-alloc reset_from + full line)
         let t1 = Instant::now();
         std::thread::scope(|s| {
             let chunk = (reps + t - 1) / t;
@@ -1344,15 +1353,16 @@ fn run_bench(
                 let lines_ref = &lines;
                 let exp_ref = &expected_scores;
                 s.spawn(move || {
+                    let mut scratch = boards_ref[0].clone();
                     for _ in start..end {
                         for ((root, line), &exp) in
                             boards_ref.iter().zip(lines_ref.iter()).zip(exp_ref.iter())
                         {
-                            let mut c = root.clone();
+                            scratch.reset_from(root);
                             for &act in line {
-                                let _ = c.step(act);
+                                let _ = scratch.step(act);
                             }
-                            debug_assert_eq!(c.score_of(), exp);
+                            debug_assert_eq!(scratch.score_of(), exp);
                         }
                     }
                 });

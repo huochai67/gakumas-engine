@@ -177,6 +177,7 @@ impl Scheduled {
     pub fn reschedule_at(&mut self, turn: i32) {
         self.at = turn;
     }
+    #[allow(dead_code)]
     pub(crate) fn exact_hash(&self) -> Option<u64> {
         let idx = match self.effect {
             EffectBinding::Master(i) => i as u64,
@@ -604,6 +605,7 @@ impl Enchantments {
     /// Sound 128-bit fingerprint of all enchant slots (rules + mutable latches/charges).
     /// Returns `None` if any live enchant contains inline/unknown effects whose identity cannot
     /// be cheaply verified by master index.
+    #[allow(dead_code)]
     pub(crate) fn exact_hash(&self) -> Option<(u64, u64)> {
         #[inline(always)]
         fn mix1(h: u64, v: u64) -> u64 {

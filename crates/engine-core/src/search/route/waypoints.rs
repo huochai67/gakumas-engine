@@ -14,61 +14,52 @@ pub(super) fn lane(ti: usize, workers: usize) -> bool {
 struct Cut { turn: i32, within: usize }
 
 impl Cut {
-    fn reached(&self, board: &Engine, spent: usize) -> bool {
-        board.turn > self.turn || (board.turn == self.turn && spent >= self.within)
+    fn reached(&self, board: &LiveSim, spent: usize) -> bool {
+        board.turn() > self.turn || (board.turn() == self.turn && spent >= self.within)
     }
 
     fn from_guide(&self, guide: &Guide) -> Option<Setup> {
         let mut spent = 0;
         let i = guide.before.iter().position(|b| {
             let reached = self.reached(b, spent);
-            spent += usize::from(b.turn == self.turn);
+            spent += usize::from(b.turn() == self.turn);
             reached
         })?;
         (i > 0).then(|| Setup::new(guide.before[i].clone(), guide.commands[..i].to_vec(), guide.rank, guide.prior()))
     }
 
-    fn from_line(&self, root: &Engine, mut line: BestLine, deadline: Instant) -> Option<Setup> {
-        let mut board = root.clone();
-        board.select_live = false;
+    fn from_line(&self, root: &LiveSim, mut line: BestLine, deadline: Instant) -> Option<Setup> {
+        let mut board = to_strict_sim(root, false);
         let mut spent = 0;
         for (i, c) in line.commands.iter().enumerate() {
             if Instant::now() >= deadline { return None; }
-            if self.reached(&board, spent) {
+            let live_turn = board.turn();
+            if live_turn > self.turn || (live_turn == self.turn && spent >= self.within) {
                 if i == 0 { return None; }
                 line.commands.truncate(i);
-                // Distil this sample, not its parent's accumulated preferences. This also
-                // learns the identities chosen at every non-forced Select in the sample.
                 let mut policy = PolicyMap::default();
                 adapt(&mut policy, &line.seq, 2.8);
-                return Some(Setup::new(board, line.commands, line.rank, policy));
+                return Some(Setup::new(
+                    board.clone_with_selector(live_selector(false)),
+                    line.commands,
+                    line.rank,
+                    policy,
+                ));
             }
-            spent += usize::from(board.turn == self.turn);
+            spent += usize::from(live_turn == self.turn);
             board.step_with_selects(c.action, c.selects.clone()).ok()?;
         }
-        None // game finished before the boundary; the full line was still offered
+        None
     }
 }
 
-// A diversity bucket, deliberately NOT a state identity or a bound on other states'
-// values. Never reuse a score, continuation, or legality result by this fingerprint.
-fn niche(b: &Engine) -> u64 {
-    fn band(n: i32) -> u32 { n.unsigned_abs().checked_ilog2().map_or(0, |p| 1 + p) | (u32::from(n < 0) << 8) }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    for x in [b.turn, b.stance.ty, b.remaining_plays(), b.full_power_point, b.stamina / 8, b.block / 8] {
-        h = fnv1a(h, &x.to_le_bytes());
-    }
-    for d in &b.drinks { h = fnv1a(h, &d.uses.to_le_bytes()); }
-    for s in b.statuses.iter() {
-        h = fnv1a(h, s.kind().as_bytes());
-        h = fnv1a(h, &band(s.value()).to_le_bytes());
-        h = fnv1a(h, &band(s.turns()).to_le_bytes());
-    }
-    h
+#[inline]
+fn niche(b: &LiveSim) -> u64 {
+    b.waypoints_niche()
 }
 
 struct Setup {
-    board: Engine,
+    board: LiveSim,
     prefix: Vec<RecordedCommand>,
     niche: u64,
     rank: LineRank,
@@ -77,7 +68,7 @@ struct Setup {
 }
 
 impl Setup {
-    fn new(board: Engine, prefix: Vec<RecordedCommand>, rank: LineRank, proposal: PolicyMap) -> Self {
+    fn new(board: LiveSim, prefix: Vec<RecordedCommand>, rank: LineRank, proposal: PolicyMap) -> Self {
         Self { niche: niche(&board), board, prefix, rank, proposal, conversion: PolicyMap::default() }
     }
     fn converter(&self) -> &PolicyMap {
@@ -105,7 +96,7 @@ fn tournament(bank: &[Setup], rng: &mut u32) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn convert(s: &mut Setup, donor: Option<&PolicyMap>, depth: u8, root: &Engine, legal: &[i32],
+fn convert(s: &mut Setup, donor: Option<&PolicyMap>, depth: u8, root: &LiveSim, legal: &[i32],
            elite: &Mutex<Option<Arc<Guide>>>, rng: &mut u32, deadline: Instant, stats: &mut SearchStats) {
     if Instant::now() >= deadline { return; }
     // Short nested batches; release the lane to the population before another level of
@@ -123,21 +114,21 @@ fn convert(s: &mut Setup, donor: Option<&PolicyMap>, depth: u8, root: &Engine, l
     }
 }
 
-pub(super) fn calendar_turn(root: &Engine, ti: usize) -> i32 {
-    let third = (root.limit_turn - root.turn) / 3;
-    root.turn + (third + i32::from(ti % 2 != 0) * third).max(1)
+pub(super) fn calendar_turn(root: &LiveSim, ti: usize) -> i32 {
+    let third = (root.limit_turn() - root.turn()) / 3;
+    root.turn() + (third + i32::from(ti % 2 != 0) * third).max(1)
 }
 
-pub(super) fn search(root: &Engine, legal: &[i32], elite: &Mutex<Option<Arc<Guide>>>, rng: &mut u32,
+pub(super) fn search(root: &LiveSim, legal: &[i32], elite: &Mutex<Option<Arc<Guide>>>, rng: &mut u32,
                      ti: usize, deadline: Instant) -> u64 {
     search_at(root, legal, elite, rng, ti, calendar_turn(root, ti), deadline, |_| {}).rollouts
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn search_at(root: &Engine, legal: &[i32], elite: &Mutex<Option<Arc<Guide>>>, rng: &mut u32,
+pub(super) fn search_at(root: &LiveSim, legal: &[i32], elite: &Mutex<Option<Arc<Guide>>>, rng: &mut u32,
                         ti: usize, cut_turn: i32, deadline: Instant, mut imported_prefix: impl FnMut(usize)) -> SearchStats {
     let mut allowed = Vec::new();
-    legal_actions_into(&mut root.clone(), &mut allowed);
+    legal_actions_into_sim(&mut root.clone(), &mut allowed);
     allowed.retain(|a| legal.contains(a));
     if allowed.is_empty() { return SearchStats { rollouts: 0, steps: 0 }; }
     let cut = Cut {
@@ -195,31 +186,32 @@ mod tests {
     fn conversion_donor_reprices_the_exact_same_turn_prefix() {
         let mut root = super::super::tests::juice_root();
         root.drinks.push(Drink::new(data!("juice")).unwrap());
+        let root_sim = to_live_sim(&root).unwrap();
         let cmd = |action| RecordedCommand { action, selects: Vec::new() };
-        let cut = Cut { turn: root.turn, within: 1 };
-        let incumbent = Guide::replay(&root, &[-2], vec![cmd(-2), cmd(-1)]).unwrap();
-        let other = Guide::replay(&root, &[-3], vec![cmd(-3), cmd(-1)]).unwrap();
+        let cut = Cut { turn: root_sim.turn(), within: 1 };
+        let incumbent = Guide::replay(&root_sim, &[-2], vec![cmd(-2), cmd(-1)]).unwrap();
+        let other = Guide::replay(&root_sim, &[-3], vec![cmd(-3), cmd(-1)]).unwrap();
         let mut setup = cut.from_guide(&incumbent).unwrap();
         let other_setup = cut.from_guide(&other).unwrap();
         assert_eq!(setup.rank, other_setup.rank);
         assert_ne!(setup.niche, other_setup.niche); // same score/turn, different drink stock
-        let donor = [(move_code(&setup.board, -3), 16.0)].into_iter().collect();
+        let donor = [(move_code_sim(&setup.board, -3), 16.0)].into_iter().collect();
         let elite = Mutex::new(Some(Arc::new(incumbent)));
         let mut stats = SearchStats { steps: 0, rollouts: 0 };
         let mut rng = 17;
-        let cold = playout_with_temp::<false>(&root, &donor, &mut rng, Some(&[-2]), 1.0, &mut stats);
-        let sampled = cut.from_line(&root, cold, Instant::now() + Duration::from_secs(1)).unwrap();
+        let cold = playout_with_temp::<false>(&root_sim, &donor, &mut rng, Some(&[-2]), 1.0, &mut stats);
+        let sampled = cut.from_line(&root_sim, cold, Instant::now() + Duration::from_secs(1)).unwrap();
         assert_eq!(sampled.prefix.len(), 1);
         assert_eq!(sampled.prefix[0].action, -2);
         assert_eq!(sampled.niche, setup.niche);
-        convert(&mut setup, Some(&donor), 1, &root, &[-2], &elite, &mut rng,
+        convert(&mut setup, Some(&donor), 1, &root_sim, &[-2], &elite, &mut rng,
                 Instant::now() + Duration::from_secs(1), &mut stats);
         let winner = elite.into_inner().unwrap().unwrap();
         assert_eq!(winner.commands.iter().map(|c| c.action).collect::<Vec<_>>(), [-2, -3, -1]);
         assert_eq!(winner.rank.score, 150);
         assert_eq!(root.drinks.iter().map(|d| d.uses).collect::<Vec<_>>(), [1, 1]);
         let masked = Mutex::new(None);
-        offer(&root, &[-1], &[], &winner.commands, winner.rank, &masked, Instant::now() + Duration::from_secs(1));
+        offer(&root_sim, &[-1], &[], &winner.commands, winner.rank, &masked, Instant::now() + Duration::from_secs(1));
         assert!(masked.into_inner().unwrap().is_none());
     }
 }

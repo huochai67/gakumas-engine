@@ -23,8 +23,10 @@ pub(crate) const CARD_HAS_CUSTOM_PLAYS: u8 = 1 << 4;
 pub(crate) const CARD_HAS_CUST_MOD: u8 = 1 << 5;
 pub(crate) const CARD_INITIAL_GROW: u8 = 1 << 6;
 pub(crate) const CARD_HAS_SEARCH_GROW: u8 = 1 << 7;
+pub(crate) const GROW_COUNT_MASK: u8 = 0x7F;
+pub(crate) const GROW_CUSTOM_LESSON_UNAPPLIED: u8 = 0x80;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FastCard {
     pub form_idx: u16,
     pub base_up: i8,      // -1 if unset
@@ -65,6 +67,7 @@ pub(crate) struct FastCard {
     pub support_ids: [u8; 4],
     pub growth_enchant: u16, // NONE16 if none
     pub grown_slot: u8,      // index into FastRound::grown_cards, NONE8 if none
+    pub added_grow_count: u8, // mirrors Card::added_grows().len() (fills 1B trailing padding)
 }
 
 impl Default for FastCard {
@@ -109,6 +112,7 @@ impl Default for FastCard {
             support_ids: [0; 4],
             growth_enchant: NONE16,
             grown_slot: NONE8,
+            added_grow_count: 0,
         }
     }
 }
@@ -758,9 +762,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         &mut self.overflow.as_deref_mut().unwrap().extra_layers[idx - MAX_LAYERS]
     }
 
-    /// Zero-allocation in-place reset from a sibling/root `FastEngine` (~80–140 ns, zero atomics!).
+    /// Zero-allocation in-place reset of simulation state ONLY (preserves `self.observer` and `self.selector` buffers).
     #[inline]
-    pub fn reset_from(&mut self, src: &Self) {
+    pub fn reset_state_from(&mut self, src: &Self) {
         if !Arc::ptr_eq(&self.master, &src.master) {
             self.master = Arc::clone(&src.master);
             self.fm = src.fm;
@@ -771,13 +775,379 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if self.overflow.is_some() || src.overflow.is_some() {
             self.reset_overflow_from(src);
         }
+        self.st.copy_active_from(&src.st);
+    }
+
+    /// Zero-allocation in-place reset from a sibling/root `FastEngine` (~80–140 ns, zero atomics!).
+    #[inline]
+    pub fn reset_from(&mut self, src: &Self) {
+        self.reset_state_from(src);
         if O::ENABLED {
             self.observer = src.observer.clone();
         }
         if S::HAS_HOOK || S::HAS_MOVE_TARGETS {
             self.selector = src.selector.clone();
         }
-        self.st.copy_active_from(&src.st);
+    }
+
+    #[inline(always)]
+    pub fn drinks_remaining(&self) -> i32 {
+        let mut tot = 0i32;
+        let nd = self.drinks_len();
+        for i in 0..nd {
+            tot += self.drink_uses(i).max(0);
+        }
+        tot
+    }
+
+    #[inline(always)]
+    pub fn drink_hash_and_uses(&self, slot: usize) -> (u64, i32) {
+        let h = if slot < MAX_DRINKS {
+            self.round.drink_hashes[slot]
+        } else {
+            self.round.extra_drink_hashes.get(slot - MAX_DRINKS).copied().unwrap_or(0)
+        };
+        (h, self.drink_uses(slot))
+    }
+
+    #[inline(always)]
+    pub fn unmodeled_len(&self) -> usize {
+        self.overflow.as_deref().map_or(0, |o| o.unmodeled.len())
+    }
+
+    pub fn clear_future_deck_and_set_rng(&mut self, rng: u32) {
+        self.st.rng = rng;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.future_deck.clear();
+        }
+    }
+
+    /// Replace deck ordering (same length), clear `future_deck`, and set `rng`.
+    /// Used by `DrawStrata::world_sim` for zero-Engine-clone stratified world sampling.
+    pub fn set_deck_order_and_rng(&mut self, deck: &[u16], rng: u32) {
+        self.st.rng = rng;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.future_deck.clear();
+            if let Some(pools) = ov.pools.as_mut() {
+                pools.deck.clear();
+                pools.deck.extend_from_slice(deck);
+                return;
+            }
+        }
+        debug_assert_eq!(self.st.deck_len as usize, deck.len());
+        for (dst, &c) in self.st.deck[..deck.len()].iter_mut().zip(deck) {
+            *dst = c as u8;
+        }
+    }
+
+    /// Clone simulation state into a `SimCore` with a different `SelectDriver` (e.g., `AutoSelect` -> `EndgameCaptureSelect`).
+    pub fn clone_with_selector<S2: SelectDriver>(&self, selector: S2) -> SimCore<O, S2>
+    where
+        O: Clone,
+    {
+        SimCore {
+            master: Arc::clone(&self.master),
+            fm: self.fm,
+            round: Arc::clone(&self.round),
+            select_rec: std::ptr::null_mut(),
+            overflow: self.overflow.clone(),
+            observer: self.observer.clone(),
+            selector,
+            st: self.st.clone(),
+        }
+    }
+
+    /// Soundly compare two physical cards for action deduplication at a decision node.
+    #[inline]
+    pub fn cards_equivalent_for_play(&self, a: u16, b: u16) -> bool {
+        if a == b {
+            return true;
+        }
+        let ca = self.card_ref(a);
+        let cb = self.card_ref(b);
+        if ca != cb {
+            return false;
+        }
+        if let Some(ov) = self.overflow.as_deref() {
+            if !ov.dyn_search_grows.is_empty()
+                || !ov.dyn_play_rules.is_empty()
+                || !ov.post_play_grows.is_empty()
+                || !ov.grown_slot_ov.is_empty()
+            {
+                return false;
+            }
+        }
+        // If either card is bound as the physical owner of an active enchant, they are not interchangeable.
+        let ne = self.enchant_count();
+        for i in 0..ne {
+            let e = self.enchant_ref(i);
+            if (e.flags & ENC_DEAD) == 0 {
+                let ow = self.enchant_owner(i);
+                if ow == a || ow == b {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Sound 128-bit semantic structural fingerprint of `SimCore` excluding only additive score
+    /// accumulators (`judge_parameter`, `turn_score`, `score_by_attr`, `boundary_card_score`).
+    /// Explicitly feeds every non-score gameplay field (never raw struct bytes) and returns `None`
+    /// if `overflow.is_some()` or any non-standard/pending state is active.
+    pub fn exact_tt_key(&self) -> Option<(u64, u64)> {
+        if self.overflow.is_some()
+            || self.st.limit_border > 0
+            || self.round.judge_weights.is_some()
+            || self.st.unsupported
+            || self.st.turn_used_supports != 0
+            || self.st.deferred_after_len != 0
+            || self.st.force_play_len != 0
+            || self.st.pending_grows_len != 0
+            || self.st.pending_arrivals_len != 0
+        {
+            return None;
+        }
+
+        #[inline(always)]
+        fn mix1(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15))
+                .rotate_left(27)
+                .wrapping_mul(0x94d0_49bb_1331_11eb)
+        }
+        #[inline(always)]
+        fn mix2(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x517c_c1b7_2722_0a95))
+                .rotate_left(31)
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        }
+        #[inline(always)]
+        fn pair(a: i32, c: i32) -> u64 {
+            ((a as u32 as u64) << 32) | (c as u32 as u64)
+        }
+        #[inline(always)]
+        fn card_hash(c: &FastCard) -> u64 {
+            let mut h = 0x243f_6a88_85a3_08d3u64;
+            h = mix1(
+                h,
+                (c.form_idx as u64)
+                    | ((c.base_up as u8 as u64) << 16)
+                    | ((c.up as u8 as u64) << 24)
+                    | ((c.effect_levels as u8 as u64) << 32)
+                    | ((c.cust_count as u8 as u64) << 40)
+                    | ((c.move_used_turn as u8 as u64) << 48)
+                    | ((c.flags as u64) << 56),
+            );
+            h = mix1(
+                h,
+                (c.lesson_val_add as u16 as u64)
+                    | ((c.lesson_hit_add as u8 as u64) << 16)
+                    | ((c.cost_custom_delta as u16 as u64) << 24)
+                    | ((c.cost_pen_custom_reduce as u16 as u64) << 40)
+                    | ((c.cost_stam_delta as u8 as u64) << 56),
+            );
+            h = mix1(
+                h,
+                (c.cost_pen_reduce as u8 as u64)
+                    | ((c.cost_review_reduce as u8 as u64) << 8)
+                    | ((c.cost_conc_reduce as u8 as u64) << 16)
+                    | ((c.cost_aggr_reduce as u8 as u64) << 24)
+                    | ((c.cost_good_reduce as u8 as u64) << 32)
+                    | ((c.cost_excl_reduce as u8 as u64) << 40)
+                    | ((c.cost_fpp_delta as u8 as u64) << 48)
+                    | ((c.dur_param_delta as u8 as u64) << 56),
+            );
+            h = mix1(
+                h,
+                (c.block_add as u16 as u64)
+                    | ((c.review_add as u16 as u64) << 16)
+                    | ((c.aggr_add as u16 as u64) << 32)
+                    | ((c.conc_add as u16 as u64) << 48),
+            );
+            h = mix1(
+                h,
+                (c.fpp_add as u16 as u64)
+                    | ((c.dep_block_add as u16 as u64) << 16)
+                    | ((c.dep_review_add as u16 as u64) << 32)
+                    | ((c.dep_aggr_add as u16 as u64) << 48),
+            );
+            h = mix1(
+                h,
+                (c.dur_pt_delta as u8 as u64)
+                    | ((c.dur_stam_down_delta as u8 as u64) << 8)
+                    | ((c.dur_stam_add_delta as u8 as u64) << 16)
+                    | ((c.play_trigger_override as u64) << 24)
+                    | ((c.play_move_override as u8 as u64) << 40)
+                    | ((c.custom_plays_len as u64) << 48)
+                    | ((c.support_len as u64) << 56),
+            );
+            let sup = u32::from_le_bytes(c.support_ids) as u64;
+            h = mix1(
+                h,
+                (c.custom_plays_start as u64)
+                    | ((c.growth_enchant as u64) << 16)
+                    | ((c.grown_slot as u64) << 32)
+                    | ((c.added_grow_count as u64) << 40)
+                    | (sup << 48),
+            );
+            h
+        }
+
+        let st = &self.st;
+        let mut h1 = 0x428a_2f98_d728_ae22u64;
+        let mut h2 = 0x7137_4491_23ef_65cdu64;
+        let mut feed = |v: u64| {
+            h1 = mix1(h1, v);
+            h2 = mix2(h2, v);
+        };
+
+        feed(pair(st.turn, st.limit_turn));
+        feed(pair(st.play_count, st.play_per_turn));
+        feed(pair(st.draw_per_turn, st.max_stamina));
+        feed(pair(st.stamina, st.block));
+        feed(pair(st.full_power_point, st.full_power_point_sum));
+        feed(pair(st.total_consume_stamina, st.block_consumption_sum));
+        feed(pair(st.review_consumption_sum, st.concentration_consumption_sum));
+        feed(pair(st.gimmick_enthusiastic, st.gimmick_zeal));
+        feed(pair(st.base_plays_spent, st.rng as i32));
+        feed(pair(st.stance_ty as i32, st.stance_step as i32));
+        feed(pair(st.stance_counts[0] as i32, st.stance_counts[1] as i32));
+        feed(pair(st.stance_counts[2] as i32, st.stance_counts[3] as i32));
+        feed(pair(st.stance_counts[4] as i32, st.stance_counts[5] as i32));
+        feed(pair(st.param[0], st.param[1]));
+        feed(pair(st.param[2], st.played_len as i32));
+        feed(pair(st.concentration, st.review));
+        feed(pair(st.aggressive, st.review_grant_turn as i32));
+        feed(pair(
+            (st.playable_add as i32) | ((st.playable_add_tick as i32) << 16),
+            st.playable_add_grant as i32,
+        ));
+        feed(
+            (st.turn_start_stance_trans as u64)
+                | ((st.turn_start_limit_turn as u16 as u64) << 8)
+                | ((st.fp_payout_paid_turn as u16 as u64) << 24)
+                | ((st.gimmick_done as u64) << 40)
+                | ((st.gimmick_turn_fired as u64) << 56),
+        );
+        feed((st.gimmick_turn_fired as u64) | ((st.gimmick_done as u64) << 16));
+        let ng = self.round.gimmicks.len().min(16);
+        if ng > 0 {
+            let mut g_lo = 0u64;
+            let mut g_hi = 0u64;
+            for i in 0..ng {
+                let b = st.gimmick_uses[i] as u8 as u64;
+                if i < 8 {
+                    g_lo |= b << (i * 8);
+                } else {
+                    g_hi |= b << ((i - 8) * 8);
+                }
+            }
+            feed(g_lo);
+            if ng > 8 {
+                feed(g_hi);
+            }
+        }
+
+        if st.last_played_card != NONE8 {
+            feed(card_hash(&st.cards[st.last_played_card as usize]) ^ 0x1111_2222_3333_4444);
+        } else {
+            feed(0);
+        }
+
+        let nd = st.n_drinks as usize;
+        feed(nd as u64);
+        for i in 0..nd {
+            feed(self.round.drink_hashes[i] ^ ((st.drinks[i].uses as u8 as u64) << 1));
+        }
+
+        let ne = st.n_enchants as usize;
+        let mut has_bound_card = false;
+        for i in 0..ne {
+            let e = &st.enchants[i];
+            if (e.flags & ENC_DEAD) == 0 && e.owner_card != NONE8 {
+                has_bound_card = true;
+                break;
+            }
+        }
+
+        let pools: [&[u8]; 5] = [
+            &st.hand[..st.hand_len as usize],
+            &st.deck[..st.deck_len as usize],
+            &st.grave[..st.grave_len as usize],
+            &st.lost[..st.lost_len as usize],
+            &st.hold[..st.hold_len as usize],
+        ];
+        for (pi, pool) in pools.iter().enumerate() {
+            feed(((pi as u64) << 32) | (pool.len() as u64));
+            for &cid in *pool {
+                let ch = card_hash(&st.cards[cid as usize]);
+                if has_bound_card {
+                    feed(ch ^ ((cid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                } else {
+                    feed(ch);
+                }
+            }
+        }
+
+        let nl = st.n_layers as usize;
+        feed(((nl as u64) << 32) ^ st.layer_mask ^ 0x5555_aaaa);
+        for i in 0..nl {
+            let l = &st.layers[i];
+            feed(
+                (l.kind as u64)
+                    | ((l.flags as u64) << 8)
+                    | ((l.search_idx as u64) << 16)
+                    | ((l.value as u32 as u64) << 32),
+            );
+            feed(
+                (l.turns as u16 as u64)
+                    | ((l.grant_turn as u16 as u64) << 16)
+                    | ((l.uses as u16 as u64) << 32)
+                    | ((l.used as u16 as u64) << 48),
+            );
+        }
+
+        feed((ne as u64) ^ 0x3333_cccc);
+        for i in 0..ne {
+            let e = &st.enchants[i];
+            if (e.flags & ENC_DEAD) != 0 {
+                feed(0xdead_0000 | (i as u64));
+                continue;
+            }
+            feed(
+                (e.def_idx as u64)
+                    | ((e.phase as u64) << 16)
+                    | ((e.flags as u64) << 24)
+                    | ((e.owner_card as u64) << 32)
+                    | ((e.per_turn_limit as u8 as u64) << 40)
+                    | ((e.charges as u16 as u64) << 48),
+            );
+            feed(
+                (e.count as u16 as u64)
+                    | ((e.reg_turn as u16 as u64) << 16)
+                    | ((e.fired_turn as u16 as u64) << 32)
+                    | ((e.fired_this_turn as u8 as u64) << 48)
+                    | ((e.count_turn as u8 as u64) << 56),
+            );
+            feed(
+                (e.last_start_turn as u8 as u64)
+                    | ((e.expires_turn as u16 as u64) << 8)
+                    | ((e.fire_turns_mask as u64) << 24),
+            );
+        }
+
+        let ns = st.n_sched as usize;
+        feed((ns as u64) ^ 0x9999);
+        for i in 0..ns {
+            let sc = &st.sched[i];
+            feed(
+                (sc.at_turn as u16 as u64)
+                    | ((sc.phase as u64) << 16)
+                    | ((sc.src as u64) << 24)
+                    | ((sc.effect_idx as u64) << 32),
+            );
+        }
+        Some((h1, h2))
     }
 
     #[inline(always)]
@@ -1079,9 +1449,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub fn try_from_engine_diag(e: &Engine) -> Result<Self, String> {
-        if e.audit { return Err("audit".into()); }
-        if e.has_selector() { return Err("selector".into()); }
-        if !e.x.native_created_cards.is_empty() { return Err("native_created_cards".into()); }
+        Self::try_from_engine_with(e, O::default(), S::default())
+    }
+
+    pub fn try_from_engine_with(e: &Engine, observer: O, selector: S) -> Result<Self, String> {
+        if e.audit && !O::ENABLED { return Err("audit".into()); }
+        if e.has_selector() && !S::HAS_HOOK { return Err("selector".into()); }
+        if !e.x.native_created_cards.is_empty() && !O::ENABLED { return Err("native_created_cards".into()); }
         let fm_ref = e.master.fast();
         let fm_ptr = fm_ref as *const FastMaster;
         let mut round = FastRound::from_config(&e.config, e.strict, &e.master, fm_ref);
@@ -1388,7 +1762,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             let custom_mods = arr(&custom["modifiers"]);
             let added_mods = card.added_grows();
+            fc.added_grow_count = added_mods.len().min(GROW_COUNT_MASK as usize) as u8;
             let custom_lesson_already = card.custom_lesson_key().is_some();
+            let mut unapplied_lval: i16 = 0;
+            let mut unapplied_lhit: i8 = 0;
             if !custom_mods.is_empty() || !added_mods.is_empty() || !card.dynamic_ids().is_empty() || card.captured_ids().is_some_and(|a| !a.is_empty()) {
                 fc.flags |= CARD_HAS_CUST_MOD;
                 let mut has_rewrite = false;
@@ -1402,6 +1779,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             GrowKind::LessonAdd => {
                                 if !is_custom || !custom_lesson_already {
                                     fc.lesson_val_add = fc.lesson_val_add.saturating_add(val as i16);
+                                    unapplied_lval = unapplied_lval.saturating_add(val as i16);
                                 }
                             }
                             GrowKind::LessonReduce
@@ -1421,6 +1799,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             GrowKind::LessonCountAdd => {
                                 if !is_custom || !custom_lesson_already {
                                     fc.lesson_hit_add = fc.lesson_hit_add.saturating_add(val as i8);
+                                    unapplied_lhit = unapplied_lhit.saturating_add(val as i8);
                                 }
                             }
                             GrowKind::CostReduce => {
@@ -1515,6 +1894,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             }
                         }
                     }
+                }
+                if unapplied_lval != 0 || unapplied_lhit != 0 {
+                    if round.custom_lesson_unapplied.len() <= ci {
+                        round.custom_lesson_unapplied.resize(ci + 1, (0, 0));
+                    }
+                    round.custom_lesson_unapplied[ci] = (unapplied_lval, unapplied_lhit);
+                    fc.added_grow_count |= GROW_CUSTOM_LESSON_UNAPPLIED;
                 }
                 if has_rewrite || has_add_only {
                     let start = round.custom_play_rules.len();
@@ -1834,6 +2220,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 }
                 let grows_len = (round.opening_enchant_grows.len() as u32 - grows_start) as u16;
                 let open_idx = round.opening_enchants.len() as u16;
+                round.opening_enchant_ids.push(Arc::from(r.id.as_ref()));
                 round.opening_enchants.push(FastEnchantDef {
                     trigger_idx: NONE16,
                     phase: ph,
@@ -1947,14 +2334,20 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         }
 
+        if !e.unsupported.is_empty() {
+            overflow
+                .get_or_insert_with(|| Box::new(OverflowState::default()))
+                .unmodeled = e.unsupported.clone();
+        }
+
         Ok(Self {
             master: Arc::clone(&e.master),
             fm: fm_ptr,
             round: Arc::new(round),
             select_rec: std::ptr::null_mut(),
             overflow,
-            observer: O::default(),
-            selector: S::default(),
+            observer,
+            selector,
             st,
         })
     }

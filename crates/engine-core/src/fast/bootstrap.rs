@@ -1028,6 +1028,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
 
         let mut growth_enchant_override: Option<u16> = None;
+        fc.added_grow_count = added_mods.len().min(255) as u8;
         if (!ambiguous && !custom_mods.is_empty())
             || !added_mods.is_empty()
             || !dynamic_ids.is_empty()
@@ -1672,6 +1673,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
         let wk = WatchKind::parse(watch_str);
         let open_idx = round.opening_enchants.len() as u16;
+        round.opening_enchant_ids.push(Arc::from(id));
         round.opening_enchants.push(FastEnchantDef {
             trigger_idx: NONE16,
             phase: ph,

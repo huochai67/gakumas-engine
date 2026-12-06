@@ -1,7 +1,6 @@
 //! Lightweight in-process multi-threaded GNRPA + PIMC search (both open-info and blind-play).
 //! Supports live Select sampling inside rollouts (strictly recorded for independent replay)
 //! and cap-aware secondary ranking (save drinks -> keep stamina -> fewer turns).
-use crate::model::next_rand;
 mod belief;
 mod drink_timing;
 pub(crate) mod endgame;
@@ -10,7 +9,39 @@ pub mod route;
 pub(crate) mod strata;
 
 use crate::*;
+use crate::fast::{
+    ExplicitQueueSelect, LiveSamplingSelect, NoopObserver, SelectCand, SelectMeta, SimCore,
+};
 use std::cell::RefCell;
+
+pub(crate) type LiveSim = SimCore<NoopObserver, LiveSamplingSelect>;
+pub(crate) type StrictSim = SimCore<NoopObserver, ExplicitQueueSelect>;
+
+#[inline]
+fn live_selector(active: bool) -> LiveSamplingSelect {
+    LiveSamplingSelect {
+        active,
+        select_fired: false,
+        auto_deck_hold_init_len: AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get),
+        sampler: Some(sample_select_live_sim),
+        ctx: std::ptr::null_mut(),
+    }
+}
+
+#[inline]
+fn to_live_sim(e: &Engine) -> Option<LiveSim> {
+    LiveSim::try_from_engine_with(e, NoopObserver, live_selector(false)).ok()
+}
+
+#[inline]
+fn to_strict_sim(sim: &LiveSim, hosted_verify: bool) -> StrictSim {
+    let mut sel = ExplicitQueueSelect::default();
+    if hosted_verify {
+        sel.auto_deck_hold_init_len = AUTO_DECK_HOLD_INIT_LEN.with(std::cell::Cell::get);
+        sel.verify_hosted_hold = true;
+    }
+    sim.clone_with_selector(sel)
+}
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
@@ -61,11 +92,121 @@ fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
 }
 
 #[inline]
+fn stance_code_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>) -> u64 {
+    match (e.stance_ty(), e.stance_step()) {
+        (0, _) => 0,
+        (1, s) if s <= 1 => 1,
+        (1, _) => 2,
+        (2, s) if s <= 1 => 3,
+        (2, _) => 4,
+        (3, _) => 5,
+        (4, _) => 6,
+        _ => 7,
+    }
+}
+
+#[inline]
+fn move_code_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>, action: i32) -> u64 {
+    move_key_sim(e, action, move_context_sim::<false, O, S>(e))
+}
+
+#[inline]
+fn move_context_sim<const PHASE: bool, O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>) -> u64 {
+    let (time, slot) = if PHASE {
+        let left = e.limit_turn() - e.turn();
+        let phase = if left <= 1 { 2 } else if e.turn() <= e.limit_turn() / 2 { 0 } else { 1 };
+        (phase, e.remaining_plays().clamp(0, 2))
+    } else {
+        (e.turn().clamp(0, 63), e.play_count().clamp(0, 7))
+    };
+    ((time as u64) << 57)
+        | (stance_code_sim(e) << 54)
+        | ((slot as u64) << 51)
+        | ((e.nn_has_layer(crate::status::Kind::effectPlayCountBuff) as u64) << 50)
+        | (((e.full_power_point() >= 7) as u64) << 49)
+}
+
+#[inline]
+fn move_key_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>, action: i32, context: u64) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    let tag = if action == -1 {
+        END_ACTION_TAG
+    } else if action >= 0 {
+        if let Some((_, id_hash, up, cust, _)) = e.hand_card_info(action as usize) {
+            id_hash
+                ^ ((up.clamp(0, 15) as u64) << 44)
+                ^ ((cust.clamp(0, 15) as u64) << 40)
+        } else {
+            FNV_OFFSET ^ (action as u64)
+        }
+    } else {
+        let slot = (-2_i64 - action as i64) as usize;
+        if slot < e.drinks_len() {
+            e.drink_id_hash(slot)
+        } else {
+            FNV_OFFSET ^ 0x9999_aaaa_bbbb_cccc
+        }
+    };
+    (tag & 0x0001_ffff_ffff_ffff) | context
+}
+
+#[inline]
+fn move_bias_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(e: &SimCore<O, S>, action: i32, has_playable_card: bool) -> f32 {
+    use crate::fast::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
+    if action == -1 {
+        if has_playable_card { -2.8 } else { 0.0 }
+    } else if action <= -2 {
+        let rem = e.limit_turn() - e.turn();
+        if rem > 2 { -0.5 } else { 0.15 }
+    } else {
+        let Some((_, _, _, _, flags)) = e.hand_card_info(action as usize) else {
+            return 0.0;
+        };
+        if (flags & FORM_IS_TRB) != 0 {
+            return -1.8;
+        }
+        if e.turn() + 1 >= e.limit_turn() {
+            if (flags & FORM_IS_ACT) != 0 { return 0.45; }
+            if (flags & FORM_IS_MEN) != 0 { return -0.25; }
+        } else if e.turn() * 2 <= e.limit_turn() && (flags & FORM_IS_MEN) != 0 {
+            return 0.25;
+        }
+        0.0
+    }
+}
+
+#[inline]
+fn select_candidate_code_sim(turn: i32, effect_tag: u64, c: SelectCand) -> u64 {
+    let t = (turn.clamp(0, 63) as u64) << 57;
+    let h = (effect_tag ^ c.id_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((c.up.clamp(0, 15) as u64) << 44)
+        ^ ((c.cust_count.clamp(0, 15) as u64) << 40);
+    (h & 0x01ff_ffff_ffff_ffff) | (1u64 << 63) | t
+}
+
+#[inline]
+fn select_stop_code_sim(turn: i32, effect_tag: u64, picked_so_far: usize) -> u64 {
+    let t = (turn.clamp(0, 63) as u64) << 57;
+    let h = effect_tag ^ 0x5709_5709_0000_0000 ^ (picked_so_far as u64);
+    (h & 0x01ff_ffff_ffff_ffff) | (1u64 << 63) | t
+}
+
+#[inline]
+fn legal_actions_into_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    e: &mut SimCore<O, S>,
+    out: &mut Vec<i32>,
+) -> bool {
+    legal_menu_sim(e, out).0
+}
+
+#[inline]
+#[allow(dead_code)]
 fn move_code(e: &Engine, action: i32) -> u64 {
     move_key(e, action, move_context::<false>(e))
 }
 
 #[inline]
+#[allow(dead_code)]
 fn stance_code(e: &Engine) -> u64 {
     // Distinguish all 8 meaningful stance states (incl. step 1 vs step 2 for Concentration
     // and Preservation!) in the exact same 3 bits.
@@ -84,6 +225,7 @@ fn stance_code(e: &Engine) -> u64 {
 // Keep the learned weights separate: the fine policy can memorize a particular
 // turn; the phase policy transfers a setup/conversion preference to other draws.
 #[inline]
+#[allow(dead_code)]
 fn move_context<const PHASE: bool>(e: &Engine) -> u64 {
     let (time, slot) = if PHASE {
         let left = e.limit_turn - e.turn;
@@ -96,6 +238,7 @@ fn move_context<const PHASE: bool>(e: &Engine) -> u64 {
 }
 
 #[inline]
+#[allow(dead_code)]
 fn move_key(e: &Engine, action: i32, context: u64) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     let tag = if action == -1 {
@@ -198,6 +341,7 @@ pub fn heuristic_choose_action(base: &Engine, legal_actions: &[i32]) -> Option<i
 }
 
 #[inline]
+#[allow(dead_code)]
 fn legal_actions_into(e: &mut Engine, out: &mut Vec<i32>) -> bool {
     legal_menu(e, out).0
 }
@@ -205,6 +349,37 @@ fn legal_actions_into(e: &mut Engine, out: &mut Vec<i32>) -> bool {
 /// The rollout policy needs to know whether there is a card; an exhaustive
 /// search also needs to know whether a failed predicate hid any legal move.
 #[inline]
+fn legal_menu_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+    e: &mut crate::fast::SimCore<O, S>,
+    out: &mut Vec<i32>,
+) -> (bool, bool) {
+    out.clear();
+    let u0 = e.unmodeled_len();
+    let mut buf = [0i32; 28];
+    if e.overflow.is_none() {
+        let (n, has_card) = e.legal_actions(&mut buf, None);
+        out.extend_from_slice(&buf[..n]);
+        return (has_card, e.unmodeled_len() == u0);
+    }
+    let mut has_card = false;
+    let hn = e.hand_len();
+    for i in 0..hn {
+        if e.can_play_card(i) {
+            out.push(i as i32);
+            has_card = true;
+        }
+    }
+    let nd = e.drinks_len();
+    for di in 0..nd {
+        if e.drink_uses(di) > 0 {
+            out.push(-2 - di as i32);
+        }
+    }
+    out.push(-1);
+    (has_card, e.unmodeled_len() == u0)
+}
+
+#[allow(dead_code)]
 fn legal_menu(e: &mut Engine, out: &mut Vec<i32>) -> (bool, bool) {
     out.clear();
     let mut complete = true;
@@ -246,6 +421,19 @@ impl LineRank {
         neg_turn: i32::MIN,
     };
 
+    #[inline]
+    fn of_sim<O: crate::fast::SimObserver, S: crate::fast::SelectDriver>(
+        e: &crate::fast::SimCore<O, S>,
+    ) -> Self {
+        Self {
+            score: e.score_of(),
+            drinks_remaining: e.drinks_remaining(),
+            stamina: e.stamina(),
+            neg_turn: -e.turn(),
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     fn of(e: &Engine) -> Self {
         let score = e.score_of();
@@ -644,8 +832,112 @@ pub(crate) fn sample_select_live(
     })
 }
 
+/// Live Select sampler for `LiveSim = SimCore<NoopObserver, LiveSamplingSelect>`.
+/// Zero `Cell`/string overhead: operates directly on integer `SelectCand` + `SelectMeta`.
+fn sample_select_live_sim(
+    _ctx: *mut (),
+    candidates: &[SelectCand],
+    min_u: usize,
+    max_u: usize,
+    meta: SelectMeta,
+    auto_deck_hold_init_len: Option<usize>,
+) -> Vec<usize> {
+    let k = candidates.len();
+    if let Some(init_len) = auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+        let picked = crate::fast::pick_auto_deck_hold(candidates, min_u, max_u, init_len);
+        let mut recorded_in_live = false;
+        LIVE_SELECT.with(|slot| {
+            if let Some(ctx) = slot.borrow_mut().as_mut() {
+                ctx.recorded.push(picked.clone());
+                recorded_in_live = true;
+            }
+        });
+        if !recorded_in_live {
+            route::record_fixed_select(&picked);
+        }
+        return picked;
+    }
+
+    LIVE_SELECT.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(ctx) = borrow.as_mut() else {
+            return route::select(k, min_u, max_u);
+        };
+
+        if max_u == 0 {
+            ctx.recorded.push(Vec::new());
+            return Vec::new();
+        }
+        if min_u == k {
+            let all: Vec<usize> = (0..k).collect();
+            ctx.recorded.push(all.clone());
+            return all;
+        }
+
+        // SAFETY: policy_ptr points to the immutable `&PolicyMap` alive on the calling
+        // playout stack frame for the exact synchronous duration of `playout`.
+        let policy = unsafe { &*ctx.policy_ptr };
+        let etag = meta.effect_tag;
+        let destructive = meta.destructive;
+
+        let mut prior_bias = [0.0f32; 32];
+        if k > 1 {
+            let limit_k = k.min(32);
+            for (i, &c) in candidates.iter().take(limit_k).enumerate() {
+                let quality = if c.is_trouble {
+                    -1.0
+                } else {
+                    (c.up.clamp(0, 3) as f32) * 0.25 + (c.cust_count.clamp(0, 3) as f32) * 0.2
+                };
+                prior_bias[i] = if destructive { -quality } else { quality };
+            }
+        }
+
+        let mut used = [false; 64];
+        let mut picked = Vec::with_capacity(max_u);
+        let weights = &mut ctx.weights;
+        let indexes = &mut ctx.indexes;
+
+        for pick_no in 0..max_u {
+            weights.clear();
+            indexes.clear();
+            let mut max_w = f32::NEG_INFINITY;
+            let mut offer = |index, code, bias| {
+                let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
+                if w > max_w { max_w = w; }
+                if let Some(seq) = &mut ctx.seq { seq.options.push((code, bias)); }
+                weights.push(w);
+                indexes.push(index);
+            };
+
+            for (i, &c) in candidates.iter().enumerate() {
+                if used.get(i).copied().unwrap_or_else(|| picked.contains(&i)) {
+                    continue;
+                }
+                let code = select_candidate_code_sim(meta.turn, etag, c);
+                let bias = if i < 32 { prior_bias[i] } else { 0.0 };
+                offer(i, code, bias);
+            }
+            if pick_no >= min_u {
+                let code = select_stop_code_sim(meta.turn, etag, pick_no);
+                let bias = if destructive { 0.2 } else { -0.35 };
+                offer(k, code, bias);
+            }
+            let chosen = sample_logits(weights, max_w, &mut ctx.prng);
+            if let Some(seq) = &mut ctx.seq { seq.finish_menu(chosen); }
+            let idx = indexes[chosen];
+            if idx == k { break; }
+            if idx < used.len() { used[idx] = true; }
+            picked.push(idx);
+        }
+        picked.sort_unstable();
+        ctx.recorded.push(picked.clone());
+        picked
+    })
+}
+
 fn playout_with_temp<const PHASE: bool>(
-    root: &Engine,
+    root: &LiveSim,
     policy: &PolicyMap,
     prng: &mut u32,
     root_filter: Option<&[i32]>,
@@ -656,27 +948,27 @@ fn playout_with_temp<const PHASE: bool>(
 }
 
 fn playout_with_bias<const PHASE: bool>(
-    root: &Engine, policy: &PolicyMap, prng: &mut u32, root_filter: Option<&[i32]>,
-    inv_temp: f32, stats: &mut SearchStats, extra: impl Fn(&Engine, i32) -> f32,
+    root: &LiveSim, policy: &PolicyMap, prng: &mut u32, root_filter: Option<&[i32]>,
+    inv_temp: f32, stats: &mut SearchStats, extra: impl Fn(&LiveSim, i32) -> f32,
 ) -> BestLine {
     playout_bounded::<PHASE, false>(root, policy, prng, root_filter, inv_temp, stats, 0, extra, &mut DirectPath)
 }
 
-fn action_menu(b: &mut Engine, actions: &mut Vec<i32>, filter: Option<&[i32]>) -> bool {
+fn action_menu(b: &mut LiveSim, actions: &mut Vec<i32>, filter: Option<&[i32]>) -> bool {
     if let Some(allowed) = filter {
         actions.clear();
         actions.extend_from_slice(allowed);
         allowed.iter().any(|&a| a >= 0)
     } else {
-        legal_actions_into(b, actions)
+        legal_actions_into_sim(b, actions)
     }
 }
 
 fn action_options<'a, const PHASE: bool>(
-    b: &'a Engine, actions: &'a [i32], has_card: bool, extra: &'a impl Fn(&Engine, i32) -> f32,
+    b: &'a LiveSim, actions: &'a [i32], has_card: bool, extra: &'a impl Fn(&LiveSim, i32) -> f32,
 ) -> impl Iterator<Item = (u64, f32)> + 'a {
-    let context = move_context::<PHASE>(b);
-    actions.iter().map(move |&a| (move_key(b, a, context), move_bias(b, a, has_card) + extra(b, a)))
+    let context = move_context_sim::<PHASE, _, _>(b);
+    actions.iter().map(move |&a| (move_key_sim(b, a, context), move_bias_sim(b, a, has_card) + extra(b, a)))
 }
 
 fn draw_action<I: Iterator<Item = (u64, f32)>>(
@@ -709,16 +1001,16 @@ fn draw_action<I: Iterator<Item = (u64, f32)>>(
 }
 
 fn choose_direct<const PHASE: bool>(
-    b: &mut Engine, actions: &mut Vec<i32>, filter: Option<&[i32]>, policy: &PolicyMap,
-    prng: &mut u32, inv_temp: f32, extra: &impl Fn(&Engine, i32) -> f32,
+    b: &mut LiveSim, actions: &mut Vec<i32>, filter: Option<&[i32]>, policy: &PolicyMap,
+    prng: &mut u32, inv_temp: f32, extra: &impl Fn(&LiveSim, i32) -> f32,
 ) -> Option<i32> {
     let has_card = action_menu(b, actions, filter);
     draw_action(actions, || action_options::<PHASE>(b, actions, has_card, extra), policy, prng, inv_temp)
 }
 
-fn recorded_selects(b: &mut Engine) -> Vec<Vec<usize>> {
-    if b.select_fired {
-        b.select_fired = false;
+fn recorded_selects(b: &mut LiveSim) -> Vec<Vec<usize>> {
+    if b.selector.select_fired {
+        b.selector.select_fired = false;
         LIVE_SELECT.with_borrow_mut(|s| std::mem::take(&mut s.as_mut().unwrap().recorded))
     } else {
         Vec::new()
@@ -729,51 +1021,50 @@ fn recorded_selects(b: &mut Engine) -> Vec<Vec<usize>> {
 // allocations, cursor tags, or indirect calls in the sampling loop.
 trait RolloutPath {
     type Position;
-    fn start(&mut self, root: &Engine) -> Self::Position;
-    fn board<'a>(&'a self, pos: &'a Self::Position) -> &'a Engine;
+    fn start(&mut self, root: &LiveSim) -> Self::Position;
+    fn board<'a>(&'a self, pos: &'a Self::Position) -> &'a LiveSim;
     fn finished(&self, pos: &Self::Position) -> bool { self.board(pos).is_finished() }
     fn choose<const PHASE: bool>(
         &mut self, pos: &mut Self::Position, actions: &mut Vec<i32>, filter: Option<&[i32]>,
-        policy: &PolicyMap, prng: &mut u32, inv_temp: f32, extra: &impl Fn(&Engine, i32) -> f32,
+        policy: &PolicyMap, prng: &mut u32, inv_temp: f32, extra: &impl Fn(&LiveSim, i32) -> f32,
     ) -> Option<i32>;
-    fn step(&mut self, pos: &mut Self::Position, act: i32) -> R<Vec<Vec<usize>>>;
+    fn step(&mut self, pos: &mut Self::Position, act: i32) -> Result<Vec<Vec<usize>>, crate::fast::FastErr>;
     fn learn(&mut self, policy: &mut PolicyMap, seq: &PolicySequence, alpha: f32) { adapt(policy, seq, alpha); }
     fn terminal(&mut self, _line: &BestLine, _policy: &PolicyMap) {}
 }
 
 thread_local! {
-    static PLAYOUT_BOARD: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static PLAYOUT_BOARD: RefCell<Option<LiveSim>> = const { RefCell::new(None) };
 }
 
-struct PlayoutBoard(Option<Engine>);
+struct PlayoutBoard(Option<LiveSim>);
 
 impl PlayoutBoard {
     #[inline]
-    fn acquire(root: &Engine) -> Self {
+    fn acquire(root: &LiveSim) -> Self {
         let mut b = PLAYOUT_BOARD.with_borrow_mut(Option::take).map_or_else(
             || root.clone(),
             |mut recycled| {
-                recycled.reset_from(root);
+                recycled.reset_state_from(root);
                 recycled
             },
         );
-        b.select_live = true;
-        b.select_fired = false;
+        b.selector = live_selector(true);
         Self(Some(b))
     }
 }
 
 impl std::ops::Deref for PlayoutBoard {
-    type Target = Engine;
+    type Target = LiveSim;
     #[inline]
-    fn deref(&self) -> &Engine {
+    fn deref(&self) -> &LiveSim {
         self.0.as_ref().unwrap()
     }
 }
 
 impl std::ops::DerefMut for PlayoutBoard {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Engine {
+    fn deref_mut(&mut self) -> &mut LiveSim {
         self.0.as_mut().unwrap()
     }
 }
@@ -793,29 +1084,26 @@ impl Drop for PlayoutBoard {
 
 struct DirectPath;
 impl RolloutPath for DirectPath {
-    type Position = Engine;
-    fn start(&mut self, root: &Engine) -> Engine {
-        let mut b = root.clone();
-        b.select_live = true;
-        b.select_fired = false;
-        b
+    type Position = PlayoutBoard;
+    fn start(&mut self, root: &LiveSim) -> PlayoutBoard {
+        PlayoutBoard::acquire(root)
     }
-    fn board<'a>(&'a self, pos: &'a Engine) -> &'a Engine { pos }
+    fn board<'a>(&'a self, pos: &'a PlayoutBoard) -> &'a LiveSim { pos }
     fn choose<const PHASE: bool>(
-        &mut self, b: &mut Engine, actions: &mut Vec<i32>, filter: Option<&[i32]>,
-        policy: &PolicyMap, prng: &mut u32, inv_temp: f32, extra: &impl Fn(&Engine, i32) -> f32,
+        &mut self, b: &mut PlayoutBoard, actions: &mut Vec<i32>, filter: Option<&[i32]>,
+        policy: &PolicyMap, prng: &mut u32, inv_temp: f32, extra: &impl Fn(&LiveSim, i32) -> f32,
     ) -> Option<i32> {
         choose_direct::<PHASE>(b, actions, filter, policy, prng, inv_temp, extra)
     }
-    fn step(&mut self, b: &mut Engine, act: i32) -> R<Vec<Vec<usize>>> {
+    fn step(&mut self, b: &mut PlayoutBoard, act: i32) -> Result<Vec<Vec<usize>>, crate::fast::FastErr> {
         b.step(act)?;
         Ok(recorded_selects(b))
     }
 }
 
 fn playout_bounded<const PHASE: bool, const METERED: bool>(
-    root: &Engine, policy: &PolicyMap, prng: &mut u32, root_filter: Option<&[i32]>,
-    inv_temp: f32, stats: &mut SearchStats, end_steps: u64, extra: impl Fn(&Engine, i32) -> f32,
+    root: &LiveSim, policy: &PolicyMap, prng: &mut u32, root_filter: Option<&[i32]>,
+    inv_temp: f32, stats: &mut SearchStats, end_steps: u64, extra: impl Fn(&LiveSim, i32) -> f32,
     path: &mut impl RolloutPath,
 ) -> BestLine {
     let max_depth = if METERED { end_steps.saturating_sub(stats.steps).min(120) as usize } else { 120 };
@@ -858,11 +1146,11 @@ fn playout_bounded<const PHASE: bool, const METERED: bool>(
     }
     PLAYOUT_ACTIONS.with_borrow_mut(|buf| if actions.capacity() > buf.capacity() { *buf = actions; });
     let b = path.board(&pos);
-    if !path.finished(&pos) || b.unsupported.len() != root.unsupported.len() {
+    if !path.finished(&pos) || b.unmodeled_len() != root.unmodeled_len() {
         return BestLine::empty(-1);
     }
     let line = BestLine {
-        rank: LineRank::of(b),
+        rank: LineRank::of_sim(b),
         first_action,
         commands,
         seq: LIVE_SELECT.with_borrow_mut(|s| s.as_mut().unwrap().seq.take().unwrap()),
@@ -941,7 +1229,7 @@ impl NrpaBound for Instant {
 }
 
 fn nrpa_alpha<const PHASE: bool>(
-    level: u8, policy: &PolicyMap, root: &Engine, prng: &mut u32, deadline: Instant,
+    level: u8, policy: &PolicyMap, root: &LiveSim, prng: &mut u32, deadline: Instant,
     n_iter: usize, alpha: f32, root_filter: Option<&[i32]>, stats: &mut SearchStats,
 ) -> BestLine {
     nrpa_batches::<PHASE, 1>(level, policy, root, prng, deadline, n_iter, alpha, root_filter, stats, &mut DirectPath)
@@ -950,7 +1238,7 @@ fn nrpa_alpha<const PHASE: bool>(
 fn nrpa_batches<const PHASE: bool, const BATCH: usize>(
     level: u8,
     policy: &PolicyMap,
-    root: &Engine,
+    root: &LiveSim,
     prng: &mut u32,
     bound: impl NrpaBound,
     n_iter: usize,
@@ -1020,30 +1308,27 @@ fn nrpa_batches<const PHASE: bool, const BATCH: usize>(
 }
 
 #[inline]
-fn move_context_mode<const CTX: u8>(e: &Engine) -> u64 {
+fn move_context_mode<const CTX: u8>(e: &LiveSim) -> u64 {
     match CTX {
         0 => {
-            // Exact fine: (turn, stance8, play_count, has_encore, fpp>=7)
-            ((e.turn.clamp(0, 63) as u64) << 57)
-                | (stance_code(e) << 54)
-                | ((e.play_count.clamp(0, 7) as u64) << 51)
-                | ((e.has("effectPlayCountBuff") as u64) << 50)
-                | (((e.full_power_point >= 7) as u64) << 49)
+            ((e.turn().clamp(0, 63) as u64) << 57)
+                | (stance_code_sim(e) << 54)
+                | ((e.play_count().clamp(0, 7) as u64) << 51)
+                | ((e.nn_has_layer(crate::status::Kind::effectPlayCountBuff) as u64) << 50)
+                | (((e.full_power_point() >= 7) as u64) << 49)
         }
         1 => {
-            // Exact turn-generalized: (turn, stance8, remaining_plays.min(2), has_encore, fpp>=7)
-            ((e.turn.clamp(0, 63) as u64) << 57)
-                | (stance_code(e) << 54)
+            ((e.turn().clamp(0, 63) as u64) << 57)
+                | (stance_code_sim(e) << 54)
                 | ((e.remaining_plays().clamp(0, 2) as u64) << 51)
-                | ((e.has("effectPlayCountBuff") as u64) << 50)
-                | (((e.full_power_point >= 7) as u64) << 49)
+                | ((e.nn_has_layer(crate::status::Kind::effectPlayCountBuff) as u64) << 50)
+                | (((e.full_power_point() >= 7) as u64) << 49)
         }
         2 => {
-            // Exact turn + stance8 only (fast intra-turn generalization)
-            ((e.turn.clamp(0, 63) as u64) << 57)
-                | (stance_code(e) << 54)
+            ((e.turn().clamp(0, 63) as u64) << 57)
+                | (stance_code_sim(e) << 54)
         }
-        _ => move_context::<true>(e),
+        _ => move_context_sim::<true, _, _>(e),
     }
 }
 
@@ -1060,7 +1345,7 @@ struct NrpaLaneCfg {
 
 #[allow(clippy::too_many_arguments)]
 fn playout_portfolio<const CTX: u8>(
-    root: &Engine,
+    root: &LiveSim,
     policy: &PolicyMap,
     prng: &mut u32,
     root_filter: Option<&[i32]>,
@@ -1107,21 +1392,21 @@ fn playout_portfolio<const CTX: u8>(
                 let mctx = move_context_mode::<CTX>(&b);
                 if bias_scale == 0.0 && drink_hold_bias == 0.0 {
                     for &a in &actions {
-                        let code = move_key(&b, a, mctx);
+                        let code = move_key_sim(&b, a, mctx);
                         let w = policy.get(&code).copied().unwrap_or(0.0);
                         if w > max_w { max_w = w; }
                         seq.options.push((code, 0.0));
                         weights.push(w);
                     }
                 } else {
-                    let rem = b.limit_turn - b.turn;
+                    let rem = b.limit_turn() - b.turn();
                     let d_bias = if drink_hold_bias != 0.0 {
                         if rem > 4 { drink_hold_bias } else if rem <= 2 { 0.8 } else { 0.0 }
                     } else { 0.0 };
                     for &a in &actions {
-                        let code = move_key(&b, a, mctx);
+                        let code = move_key_sim(&b, a, mctx);
                         let mut bias = if bias_scale != 0.0 {
-                            move_bias(&b, a, has_card) * bias_scale
+                            move_bias_sim(&b, a, has_card) * bias_scale
                         } else { 0.0 };
                         if a < -1 && d_bias != 0.0 {
                             bias += d_bias;
@@ -1148,11 +1433,11 @@ fn playout_portfolio<const CTX: u8>(
         depth += 1;
     }
     PLAYOUT_ACTIONS.with_borrow_mut(|buf| if actions.capacity() > buf.capacity() { *buf = actions; });
-    if !b.is_finished() || b.unsupported.len() != root.unsupported.len() {
+    if !b.is_finished() || b.unmodeled_len() != root.unmodeled_len() {
         return BestLine::empty(-1);
     }
     BestLine {
-        rank: LineRank::of(&b),
+        rank: LineRank::of_sim(&b),
         first_action,
         commands,
         seq: LIVE_SELECT.with_borrow_mut(|s| s.as_mut().unwrap().seq.take().unwrap()),
@@ -1163,7 +1448,7 @@ fn playout_portfolio<const CTX: u8>(
 fn nrpa_portfolio_rec<const CTX: u8>(
     level: u8,
     policy: &PolicyMap,
-    root: &Engine,
+    root: &LiveSim,
     prng: &mut u32,
     deadline: Instant,
     n_iter: usize,
@@ -1227,7 +1512,7 @@ fn nrpa_portfolio_rec<const CTX: u8>(
 }
 
 fn search_nrpa_portfolio_lane(
-    root: &Engine,
+    root: &LiveSim,
     legal: &[i32],
     deadline: Instant,
     prng_seed: u32,
@@ -1275,7 +1560,7 @@ fn search_nrpa_portfolio_lane(
 }
 
 fn search_world_gnrpa_cfg<const PHASE: bool>(
-    world: &Engine,
+    world: &LiveSim,
     prng_seed: u32,
     deadline: Instant,
     level: u8,
@@ -1290,7 +1575,7 @@ fn search_world_gnrpa_cfg<const PHASE: bool>(
 }
 
 fn search_world_gnrpa_batched<const PHASE: bool, const BATCH: usize>(
-    world: &Engine,
+    world: &LiveSim,
     prng_seed: u32,
     deadline: Instant,
     level: u8,
@@ -1303,14 +1588,14 @@ fn search_world_gnrpa_batched<const PHASE: bool, const BATCH: usize>(
 }
 
 fn search_world_bounded<const PHASE: bool, const BATCH: usize>(
-    world: &Engine, prng_seed: u32, bound: impl NrpaBound, level: u8, inner_iter: usize,
+    world: &LiveSim, prng_seed: u32, bound: impl NrpaBound, level: u8, inner_iter: usize,
     alpha: f32, root_filter: Option<&[i32]>, warm_policy: Option<&PolicyMap>,
 ) -> (BestLine, SearchStats) {
     search_world_path::<PHASE, BATCH>(world, prng_seed, bound, level, inner_iter, alpha, root_filter, warm_policy, &mut DirectPath)
 }
 
 fn search_world_path<const PHASE: bool, const BATCH: usize>(
-    world: &Engine, prng_seed: u32, bound: impl NrpaBound, level: u8, inner_iter: usize,
+    world: &LiveSim, prng_seed: u32, bound: impl NrpaBound, level: u8, inner_iter: usize,
     alpha: f32, root_filter: Option<&[i32]>, warm_policy: Option<&PolicyMap>, path: &mut impl RolloutPath,
 ) -> (BestLine, SearchStats) {
     let mut prng = if prng_seed == 0 { 0x6d2b_79f5 } else { prng_seed };
@@ -1442,9 +1727,10 @@ fn stabilized_leaf_uses_one_fixed_policy_tape_and_never_prices_a_cutoff() {
     let mut root = score_drink_test_root();
 
     let batch = |b: &Engine, allowed: &[i32]| {
+        let sim = to_live_sim(b).unwrap();
         let mut stats = SearchStats { rollouts: 0, steps: 0 };
         let mut tape = 0x1234_5678;
-        let line = nrpa_batches::<true, 3>(0, &PolicyMap::default(), b, &mut tape,
+        let line = nrpa_batches::<true, 3>(0, &PolicyMap::default(), &sim, &mut tape,
             Instant::now() + Duration::from_secs(2), 4, 0.8, Some(allowed), &mut stats, &mut DirectPath);
         (line, stats)
     };
@@ -1469,7 +1755,7 @@ fn stabilized_leaf_uses_one_fixed_policy_tape_and_never_prices_a_cutoff() {
 }
 
 fn search_world_gnrpa_warm(
-    world: &Engine,
+    world: &LiveSim,
     prng_seed: u32,
     deadline: Instant,
     level: u8,
@@ -1481,7 +1767,7 @@ fn search_world_gnrpa_warm(
 }
 
 fn search_world_gnrpa(
-    world: &Engine,
+    world: &LiveSim,
     prng_seed: u32,
     deadline: Instant,
     level: u8,
@@ -1491,18 +1777,9 @@ fn search_world_gnrpa(
     search_world_gnrpa_warm(world, prng_seed, deadline, level, inner_iter, root_filter, None)
 }
 
-fn sample_world(base: &Engine, world_seed: u32) -> Engine {
+fn sample_world_sim(base: &LiveSim, world_seed: u32) -> LiveSim {
     let mut w = base.clone();
-    let mut rng_state = if world_seed == 0 { 1 } else { world_seed };
-    let n = w.pools.deck.len();
-    if n > 1 {
-        for i in (1..n).rev() {
-            let j = next_rand(&mut rng_state, (i + 1) as u32) as usize;
-            w.pools.deck.swap(i, j);
-        }
-    }
-    let next_r = next_rand(&mut rng_state, u32::MAX);
-    w.rng = if next_r == 0 { 1 } else { next_r };
+    w.shuffle_deck_and_rng(world_seed);
     w
 }
 
@@ -1725,6 +2002,7 @@ pub fn eval_boards_across_worlds(
     let workers = threads.clamp(1, 32).min(scores.len());
     let chunk_size = scores.len().div_ceil(workers);
     let overall_deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let cand_sims: Vec<Option<LiveSim>> = candidates.iter().map(to_live_sim).collect();
     let run = |lane: usize, chunk: &mut [i32]| {
         let mut rollouts = 0;
         let mut steps = 0;
@@ -1732,7 +2010,7 @@ pub fn eval_boards_across_worlds(
         for (k, slot) in chunk.iter_mut().enumerate() {
             let j = lane * chunk_size + k;
             let (wi, ci) = (j / n_c, j % n_c);
-            let candidate = &candidates[ci];
+            let Some(candidate) = cand_sims[ci].as_ref() else { continue; };
             if candidate.is_finished() {
                 *slot = candidate.score_of();
                 continue;
@@ -1741,7 +2019,7 @@ pub fn eval_boards_across_worlds(
             if now >= overall_deadline { break; }
             let remaining = overall_deadline.saturating_duration_since(now);
             let slice = (remaining / (n - k) as u32).max(Duration::from_millis(5)).min(remaining);
-            let world = sample_world(candidate, seeds[wi]);
+            let world = sample_world_sim(candidate, seeds[wi]);
             let seed = seeds[wi].wrapping_mul(2654435761) ^ (ci as u32 + 1).wrapping_mul(0x9e37_79b9);
             let (best, st) = search_world_gnrpa(&world, seed, now + slice, level, inner_iter, None);
             rollouts += st.rollouts;
@@ -1817,6 +2095,7 @@ fn eval_actions_across_worlds(
     let budget = Duration::from_millis(budget_ms.max(1));
     let deadline = Instant::now() + budget;
     let slice = budget / jobs.div_ceil(workers) as u32;
+    let world_sims: Vec<Option<LiveSim>> = worlds.iter().map(to_live_sim).collect();
     let run = |lane: usize| {
         let _adh = AutoDeckHoldGuard::set(online_auto_deck_hold);
         let mut cells = Vec::with_capacity(jobs.div_ceil(workers));
@@ -1826,12 +2105,12 @@ fn eval_actions_across_worlds(
             if now >= deadline { break; }
             let (wi, ai) = (j / actions.len(), j % actions.len());
             let forced = [actions[ai]];
-            let world = &worlds[wi];
+            let Some(world) = world_sims[wi].as_ref() else { continue; };
             let mut seed = world_seeds[wi].wrapping_mul(2654435761);
             if !belief { seed ^= (ai as u32 + 1).wrapping_mul(0x9e37_79b9); }
             let cell_deadline = (now + slice).min(deadline);
             if belief {
-                if let Some((sc, r, s)) = route::eval_action_fast(
+                if let Some((sc, r, s)) = route::eval_action_fast_sim(
                     world, forced[0], nn, seed, level, inner_iter, cell_deadline,
                 ) {
                     rollouts += r;
@@ -1844,20 +2123,25 @@ fn eval_actions_across_worlds(
             }
             // When no Select is encountered, this forced transition is common to every
             // rollout in the cell. An interactive root must still sample its Selects.
-            let mut child = world.clone();
-            let applies = child.step_with_selects(forced[0], Vec::new()).is_ok();
+            let mut child_strict = to_strict_sim(world, false);
+            let applies = child_strict.step_with_selects(forced[0], Vec::new()).is_ok();
             // A skipped root rule must not become the suffix search's baseline.
-            if applies && child.unsupported.len() != world.unsupported.len() {
+            if applies && child_strict.unmodeled_len() != world.unmodeled_len() {
                 steps += 1;
                 continue;
             }
-            if applies && child.is_finished() {
-                cells.push((j, child.score_of()));
+            if applies && child_strict.is_finished() {
+                cells.push((j, child_strict.score_of()));
                 steps += 1;
                 continue;
             }
+            let child_live = if applies {
+                Some(child_strict.clone_with_selector(live_selector(false)))
+            } else {
+                None
+            };
             let (line, st) = search_world_gnrpa(
-                if applies { &child } else { world }, seed, cell_deadline,
+                child_live.as_ref().unwrap_or(world), seed, cell_deadline,
                 level, inner_iter, if applies { None } else { Some(&forced) },
             );
             rollouts += st.rollouts;
@@ -1916,8 +2200,11 @@ pub fn eval_actions_fast_pimc(
     let slice_ms = ms_per_action_world.max(2);
     let mut sum_ln = vec![0.0f64; n_act];
     let mut cnt = vec![0usize; n_act];
+    let Some(base_sim) = to_live_sim(base) else {
+        return vec![0.0; n_act];
+    };
     for &wsd in world_seeds {
-        let world = sample_world(base, wsd);
+        let world = sample_world_sim(&base_sim, wsd);
         for (ai, &act) in legal_actions.iter().enumerate() {
             let forced = [act];
             let deadline = Instant::now() + Duration::from_millis(slice_ms);
@@ -2158,7 +2445,11 @@ pub fn choose_on_world_bank_with_auto_hold(
     }
     let start = Instant::now();
     let prior = nn.map(|g| {
-        let st = g.vocab.extract_state(&mut worlds[0].clone(), Some(actions));
+        let st = if let Some(mut sim) = to_live_sim(&worlds[0]) {
+            g.vocab.extract_state_sim(&mut sim, Some(actions))
+        } else {
+            g.vocab.extract_state(&mut worlds[0].clone(), Some(actions))
+        };
         let (logits, adv, _) = g.net.forward_v2(&st);
         let logp = crate::nn::GkNet::log_softmax(&logits);
         logp.into_iter().enumerate().map(|(i, p)| {
@@ -2206,8 +2497,12 @@ pub fn nn_choose_action(
             "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
         }));
     }
-    let mut root_clone = base.clone();
-    let st = g.vocab.extract_state(&mut root_clone, Some(legal_actions));
+    let st = if let Some(mut sim) = to_live_sim(base) {
+        g.vocab.extract_state_sim(&mut sim, Some(legal_actions))
+    } else {
+        let mut root_clone = base.clone();
+        g.vocab.extract_state(&mut root_clone, Some(legal_actions))
+    };
     let (logits, advs, root_v) = g.net.forward_v2(&st);
     let logp = crate::nn::GkNet::log_softmax(&logits);
     let mut best_i = 0usize;
@@ -2256,9 +2551,9 @@ pub fn endgame_solve_board(base: &Engine, budget_ms: u64, threads: usize) -> (i3
     (line.rank.score, nodes, proven)
 }
 
-/// Same as `gnrpa_solve_board`, restricting the root move to `root_filter` when provided.
-pub fn gnrpa_solve_board_filtered(
-    base: &Engine,
+/// Same as `gnrpa_solve_board`, operating directly on `FastEngine` (zero `Engine` conversion).
+pub fn gnrpa_solve_sim(
+    base: &crate::fast::FastEngine,
     budget_ms: u64,
     threads: usize,
     level: u8,
@@ -2269,8 +2564,8 @@ pub fn gnrpa_solve_board_filtered(
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(budget_ms.max(10));
     let t_count = threads.clamp(1, 32);
-    let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
-    let rem_turns = base.limit_turn - base.turn;
+    let initial_drinks = base.drinks_remaining();
+    let rem_turns = base.limit_turn() - base.turn();
     let rf_opt = root_filter.filter(|rf| !rf.is_empty());
 
     let mut total_rollouts = 0u64;
@@ -2278,15 +2573,18 @@ pub fn gnrpa_solve_board_filtered(
     let mut best = BestLine::empty(-1);
     let mut proven_optimal = false;
 
-    // Last <=2 turns: try exhaustive DFS; the deadline and truncated Selects preclude a proof.
-    // If proved globally optimal within budget, return immediately (0ms on remaining steps!).
     if rem_turns <= 1 {
         let tail_ms = if rem_turns <= 0 {
             (budget_ms * 75 / 100).min(1500).max(20)
         } else {
             (budget_ms * 45 / 100).min(1000).max(20)
         };
-        let (tail_line, tail_nodes, proven) = endgame::solve(base, deadline.min(t0 + Duration::from_millis(tail_ms)), rf_opt, t_count);
+        let (tail_line, tail_nodes, proven) = endgame::solve_sim(
+            base,
+            deadline.min(t0 + Duration::from_millis(tail_ms)),
+            rf_opt,
+            t_count,
+        );
         total_steps += tail_nodes;
         if tail_line.rank > best.rank && !tail_line.commands.is_empty() {
             best = tail_line;
@@ -2297,73 +2595,72 @@ pub fn gnrpa_solve_board_filtered(
     }
 
     if !proven_optimal && Instant::now() < deadline {
-        let mut fast_done = false;
-        if let Some(fast_root) = crate::fast::FastEngine::try_from_engine(base) {
-            let rem_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            if let Some((f_rank, f_acts, f_selects, f_rollouts, f_steps)) =
-                crate::fast::gnrpa_solve_fast_engine(
-                    &fast_root,
-                    rem_ms.max(10),
-                    t_count,
-                    level,
-                    inner_iter,
-                    seed,
-                    rf_opt,
-                )
-            {
-                total_rollouts += f_rollouts;
-                total_steps += f_steps;
-                if f_rank != crate::fast::gnrpa::FastRank::MIN {
-                    let rank = LineRank {
-                        score: f_rank.score,
-                        drinks_remaining: f_rank.drinks_remaining,
-                        stamina: f_rank.stamina,
-                        neg_turn: f_rank.neg_turn,
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if let Some((f_rank, f_acts, f_selects, f_rollouts, f_steps)) =
+            crate::fast::gnrpa_solve_fast_engine(
+                base,
+                rem_ms.max(10),
+                t_count,
+                level,
+                inner_iter,
+                seed,
+                rf_opt,
+            )
+        {
+            total_rollouts += f_rollouts;
+            total_steps += f_steps;
+            if f_rank != crate::fast::gnrpa::FastRank::MIN {
+                let rank = LineRank {
+                    score: f_rank.score,
+                    drinks_remaining: f_rank.drinks_remaining,
+                    stamina: f_rank.stamina,
+                    neg_turn: f_rank.neg_turn,
+                };
+                if rank > best.rank {
+                    let first_action = f_acts.first().copied().unwrap_or(-1);
+                    best = BestLine {
+                        rank,
+                        first_action,
+                        commands: f_acts
+                            .into_iter()
+                            .zip(f_selects)
+                            .map(|(action, selects)| RecordedCommand { action, selects })
+                            .collect(),
+                        seq: PolicySequence::default(),
                     };
-                    if rank > best.rank {
-                        let first_action = f_acts.first().copied().unwrap_or(-1);
-                        best = BestLine {
-                            rank,
-                            first_action,
-                            commands: f_acts
-                                .into_iter()
-                                .zip(f_selects)
-                                .map(|(action, selects)| RecordedCommand { action, selects })
-                                .collect(),
-                            seq: PolicySequence::default(),
-                        };
-                    }
                 }
-                fast_done = true;
             }
-        }
-        if !fast_done {
-            // Diversify worker threads across `(alpha, inner_iter, level)` for deeper combo discovery!
+        } else {
+            let root_sim = base.clone_with_selector(live_selector(false));
             let alphas = [1.0f32, 0.70, 1.30, 0.85];
             let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
-                vec![search_world_gnrpa_cfg::<false>(base, seed, deadline, level, inner_iter, 1.0, rf_opt, None)]
+                vec![search_world_gnrpa_cfg::<false>(
+                    &root_sim, seed, deadline, level, inner_iter, 1.0, rf_opt, None,
+                )]
             } else {
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(t_count);
                     for ti in 0..t_count {
                         let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
                         let alpha = alphas[ti % alphas.len()];
-                        // On high-budget early/mid-game (>=1200ms, >=3 turns left), assign 4 of 16 threads
-                        // to level-3 nested NRPA (inner=10) to uncover deeper multi-turn Logic/Anomaly combos!
-                        let (t_lvl, t_iter) = if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
-                            (3u8, 10usize)
-                        } else {
-                            let it = match ti % 3 {
-                                0 => inner_iter,
-                                1 => (inner_iter * 3 / 2).min(36),
-                                _ => (inner_iter * 4 / 5).max(12),
+                        let (t_lvl, t_iter) =
+                            if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
+                                (3u8, 10usize)
+                            } else {
+                                let it = match ti % 3 {
+                                    0 => inner_iter,
+                                    1 => (inner_iter * 3 / 2).min(36),
+                                    _ => (inner_iter * 4 / 5).max(12),
+                                };
+                                (level, it)
                             };
-                            (level, it)
-                        };
+                        let sim_ref = &root_sim;
                         handles.push(scope.spawn(move || {
-                            search_world_gnrpa_cfg::<false>(base, s, deadline, t_lvl, t_iter, alpha, rf_opt, None)
+                            search_world_gnrpa_cfg::<false>(
+                                sim_ref, s, deadline, t_lvl, t_iter, alpha, rf_opt, None,
+                            )
                         }));
                     }
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2399,11 +2696,11 @@ pub fn gnrpa_solve_board_filtered(
         (initial_drinks - best.rank.drinks_remaining).max(0)
     };
     let best_turn = if best.rank == LineRank::MIN {
-        base.turn
+        base.turn()
     } else {
         -best.rank.neg_turn
     };
-    let capped = base.limit_border > 0 && best.rank.score >= base.limit_border;
+    let capped = base.limit_border() > 0 && best.rank.score >= base.limit_border();
     data!({
         "score": best.rank.score,
         "provenOptimal": proven_optimal,
@@ -2416,6 +2713,45 @@ pub fn gnrpa_solve_board_filtered(
         "selects": Cell::array(selects),
         "rollouts": total_rollouts as i64,
         "steps": total_steps as i64,
+        "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
+    })
+}
+
+/// Same as `gnrpa_solve_board`, restricting the root move to `root_filter` when provided.
+pub fn gnrpa_solve_board_filtered(
+    base: &Engine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+) -> Cell {
+    if let Some(fast_root) = crate::fast::FastEngine::try_from_engine(base) {
+        return gnrpa_solve_sim(
+            &fast_root,
+            budget_ms,
+            threads,
+            level,
+            inner_iter,
+            seed,
+            root_filter,
+        );
+    }
+    let t0 = Instant::now();
+    let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
+    data!({
+        "score": i32::MIN,
+        "provenOptimal": false,
+        "drinksUsed": 0,
+        "drinksRemaining": initial_drinks,
+        "stamina": base.stamina,
+        "turn": base.turn,
+        "capped": false,
+        "actions": Cell::array(Vec::new()),
+        "selects": Cell::array(Vec::new()),
+        "rollouts": 0i64,
+        "steps": 0i64,
         "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
     })
 }

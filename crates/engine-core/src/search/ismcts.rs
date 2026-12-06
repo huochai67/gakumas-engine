@@ -24,6 +24,7 @@
 
 use super::strata::DrawStrata;
 use super::*;
+use crate::fast::{gnrpa_solve_fast_deadline, FastEngine};
 
 /// Base per-screen budget before contention fan-out ("Fan-Budget").
 pub fn fan_budget_ms(base: &Engine, legal: &[i32], nominal_ms: u64, step_cap_ms: u64) -> u64 {
@@ -90,17 +91,16 @@ pub fn fan_budget_ms(base: &Engine, legal: &[i32], nominal_ms: u64, step_cap_ms:
     scaled.clamp(60, cap.max(60))
 }
 
-/// Non-clairvoyant rollout driven strictly by `GKNet` (100% neutral across root actions).
-fn nn_public_rollout(
-    b: &mut Engine,
-    policy: &PolicyMap,
+/// Non-clairvoyant rollout driven strictly by `GKNet` on `SimCore` (100% neutral across root actions).
+fn nn_public_rollout_sim(
+    b: &mut FastEngine,
     g: &NnGuidance<'_>,
     menu: &mut Vec<i32>,
     nn_ws: &mut crate::nn::PolicyWorkspace,
 ) -> (i32, u64) {
     let mut steps = 0u64;
     while !b.is_finished() && steps < 140 {
-        let _ = legal_actions_into(b, menu);
+        let _ = legal_menu_sim(b, menu);
         if menu.is_empty() {
             break;
         }
@@ -109,22 +109,12 @@ fn nn_public_rollout(
         } else {
             let scores = g
                 .net
-                .action_scores(g.vocab, b, menu, g.val_weight, g.pol_weight, nn_ws);
-            let ctx_fine = move_context::<false>(b);
+                .action_scores_sim(g.vocab, b, menu, g.val_weight, g.pol_weight, nn_ws);
             let mut best_i = 0usize;
             let mut best_s = f32::NEG_INFINITY;
             for (i, &v) in scores.iter().enumerate() {
-                let p_adj = if policy.is_empty() {
-                    0.0
-                } else {
-                    0.03 * policy
-                        .get(&move_key(b, menu[i], ctx_fine))
-                        .copied()
-                        .unwrap_or(0.0)
-                };
-                let s = v + p_adj;
-                if s > best_s {
-                    best_s = s;
+                if v > best_s {
+                    best_s = v;
                     best_i = i;
                 }
             }
@@ -134,34 +124,26 @@ fn nn_public_rollout(
             break;
         }
         steps += 1;
-        if b.select_fired {
-            b.select_fired = false;
-            LIVE_SELECT.with(|s| {
-                if let Some(ctx) = s.borrow_mut().as_mut() {
-                    ctx.recorded.clear();
-                }
-            });
-        }
     }
     (b.score_of(), steps)
 }
 
 /// Stage 0: Exact Endgame DFS on deterministic boards and Belief-Expectimax on tiny-deck endings.
 fn try_exact_endgame(
-    base: &Engine,
+    root_sim: &FastEngine,
     actions: &[i32],
     seed: u32,
     deadline: Instant,
     threads: usize,
 ) -> Option<(i32, Vec<f32>, u64, &'static str)> {
-    let deck_len = base.pools.deck.len();
-    let grave_len = base.pools.grave.len();
-    let rem = (base.limit_turn - base.turn).max(0);
+    let deck_len = root_sim.deck_len();
+    let grave_len = root_sim.grave_len();
+    let rem = (root_sim.limit_turn() - root_sim.turn()).max(0);
 
     // Small initial pools are only candidates: later discards, recovery and random
     // effects can still introduce uncertainty. The public DFS audits every transition.
     if deck_len <= 1 && grave_len == 0 && rem <= 2 {
-        let (best, steps, proven) = endgame::solve_public(base, deadline, Some(actions), threads);
+        let (best, steps, proven) = endgame::solve_public_sim(root_sim, deadline, Some(actions), threads);
         if proven && !best.commands.is_empty() && actions.contains(&best.commands[0].action) {
             let winner = best.commands[0].action;
             let best_ln = (best.rank.score.max(1) as f32).ln();
@@ -178,8 +160,8 @@ fn try_exact_endgame(
         let n_worlds = (threads * 2).clamp(12, 24);
         let mut strata = DrawStrata::new(deck_len);
         let mut rng = seed ^ 0x51a7_33c1;
-        let worlds: Vec<Engine> = (0..n_worlds)
-            .map(|_| strata.world(base, &mut rng))
+        let worlds: Vec<FastEngine> = (0..n_worlds)
+            .map(|_| strata.world_sim(root_sim, &mut rng))
             .collect();
         if deadline.saturating_duration_since(Instant::now()).as_millis() < 30 {
             return None;
@@ -210,7 +192,7 @@ fn try_exact_endgame(
                             }
                             let sub_dl = (Instant::now() + Duration::from_millis(22)).min(deadline);
                             let (line, st, proven) =
-                                endgame::fixed_before(w, 12_000, sub_dl, Some(&[act]));
+                                endgame::fixed_before_sim(w, 12_000, sub_dl, Some(&[act]));
                             total_steps += st;
                             if proven {
                                 proven_cnt += 1;
@@ -339,11 +321,13 @@ fn solve_core(
     let base_budget_ms = budget_ms.max(40);
     let workers = threads.clamp(1, 24);
     let rem_turns = (base.limit_turn - base.turn).max(0);
+    let root_sim = FastEngine::try_from_engine(base)
+        .ok_or_else(|| "ismcts: SimCore import failed".to_string())?;
 
     // --- Stage 0: Exact Endgame / Belief-Expectimax ---
     let exact_dl = start + Duration::from_millis(base_budget_ms.min(600));
     if let Some((winner, vals, steps, mode_tag)) =
-        try_exact_endgame(base, &actions, seed, exact_dl, workers)
+        try_exact_endgame(&root_sim, &actions, seed, exact_dl, workers)
     {
         return Ok((
             winner,
@@ -359,10 +343,10 @@ fn solve_core(
         ));
     }
 
-    // --- Optional Root NN Prior & Counterfactual Advantage (0.06–0.12 ms) ---
+    // --- Optional Root NN Prior & Counterfactual Advantage (0.02–0.05 ms on SimCore) ---
     let (nn_root_score, nn_top_idx): (Vec<f32>, Option<usize>) = if let Some(g) = nn {
-        let mut root_clone = base.clone();
-        let st = g.vocab.extract_state(&mut root_clone, Some(&actions));
+        let mut root_clone = root_sim.clone();
+        let st = g.vocab.extract_state_sim(&mut root_clone, Some(&actions));
         let (logits, advs, _) = g.net.forward_v2(&st);
         let logp = crate::nn::GkNet::log_softmax(&logits);
         let scores: Vec<f32> = (0..na)
@@ -403,27 +387,28 @@ fn solve_core(
         let w1 = workers.clamp(12, 24);
         let stage1_ms = ((base_budget_ms * 26) / 100).clamp(45, 115);
         let stage1_dl = start + Duration::from_millis(stage1_ms);
-        let mut strata = DrawStrata::new(base.pools.deck.len());
-        let s1_worlds: Vec<(Engine, u32)> = (0..w1)
-            .map(|_| (strata.world(base, &mut rng), sample_u32(&mut rng)))
+        let mut strata = DrawStrata::new(root_sim.deck_len());
+        let s1_worlds: Vec<(FastEngine, u32)> = (0..w1)
+            .map(|_| (strata.world_sim(&root_sim, &mut rng), sample_u32(&mut rng)))
             .collect();
 
         let batches = w1.div_ceil(workers);
         let world_slice = stage1_dl.saturating_duration_since(Instant::now()) / batches as u32;
         let s1_res = bounded_world_map(&s1_worlds, workers, |(w, sd)| {
             let world_dl = (Instant::now() + world_slice).min(stage1_dl);
-            search_world_gnrpa(w, *sd ^ 0x2468_ace0, world_dl, 2, 14, Some(&actions))
+            gnrpa_solve_fast_deadline(w, world_dl, 2, 14, *sd ^ 0x2468_ace0, Some(&actions))
+                .unwrap_or((crate::fast::FastRank::MIN, -1, 0, 0))
         });
 
         let mut votes = vec![0u32; na];
         let mut sum_ln = vec![0.0f64; na];
-        for (line, st) in s1_res {
-            total_rollouts += st.rollouts;
-            total_steps += st.steps;
-            if line.rank.score > i32::MIN {
-                if let Some(ai) = actions.iter().position(|&a| a == line.first_action) {
+        for (rank, first_act, r, st) in s1_res {
+            total_rollouts += r;
+            total_steps += st;
+            if rank.score > i32::MIN {
+                if let Some(ai) = actions.iter().position(|&a| a == first_act) {
                     votes[ai] += 1;
-                    sum_ln[ai] += (line.rank.score.max(1) as f64).ln();
+                    sum_ln[ai] += (rank.score.max(1) as f64).ln();
                 }
             }
         }
@@ -550,9 +535,9 @@ fn solve_core(
     } else {
         12
     };
-    let mut strata2 = DrawStrata::new(base.pools.deck.len());
-    let s2_worlds: Vec<(Engine, u32)> = (0..nw)
-        .map(|_| (strata2.world(base, &mut rng), sample_u32(&mut rng)))
+    let mut strata2 = DrawStrata::new(root_sim.deck_len());
+    let s2_worlds: Vec<(FastEngine, u32)> = (0..nw)
+        .map(|_| (strata2.world_sim(&root_sim, &mut rng), sample_u32(&mut rng)))
         .collect();
 
     // Allocate ~86% of Stage 2 to Unbiased Deep Paired-CRN when NN is present (14% to neutral
@@ -598,18 +583,22 @@ fn solve_core(
                     let act = fin_ref[fi];
                     let j_dl = (now + Duration::from_millis(per_job_ms)).min(track1_dl);
                     let (sc, r, s) = if rem_turns == 0 {
-                        let (line, st, proven) = endgame::fixed_before(w, 20_000, j_dl, Some(&[act]));
+                        let (line, st, proven) = endgame::fixed_before_sim(w, 20_000, j_dl, Some(&[act]));
                         if proven && line.rank.score > i32::MIN {
                             (line.rank.score, 1, st)
                         } else {
-                            let (gline, gst) =
-                                search_world_gnrpa(w, *wseed ^ 0x55aa_33cc, j_dl, 2, 16, Some(&[act]));
-                            (gline.rank.score.max(line.rank.score), gst.rollouts, gst.steps + st)
+                            let (grank, _, gr, gst) = gnrpa_solve_fast_deadline(
+                                w, j_dl, 2, 16, *wseed ^ 0x55aa_33cc, Some(&[act]),
+                            )
+                            .unwrap_or((crate::fast::FastRank::MIN, -1, 0, 0));
+                            (grank.score.max(line.rank.score), gr, gst + st)
                         }
                     } else {
-                        let (gline, gst) =
-                            search_world_gnrpa(w, *wseed ^ 0x55aa_33cc, j_dl, 2, 16, Some(&[act]));
-                        (gline.rank.score, gst.rollouts, gst.steps)
+                        let (grank, _, gr, gst) = gnrpa_solve_fast_deadline(
+                            w, j_dl, 2, 16, *wseed ^ 0x55aa_33cc, Some(&[act]),
+                        )
+                        .unwrap_or((crate::fast::FastRank::MIN, -1, 0, 0));
+                        (grank.score, gr, gst)
                     };
                     local.push((wi, fi, sc, r, s));
                 }
@@ -693,7 +682,6 @@ fn solve_core(
     let mut pub_paired_n = 0u32;
     if run_nn_track2 && Instant::now() < stage2_dl {
         let g = nn.unwrap();
-        let empty_pol = PolicyMap::default();
         let t2_nw = nw.min(16);
         let t2_workers = workers.min(t2_nw).max(1);
         let chunk = t2_nw.div_ceil(t2_workers);
@@ -703,7 +691,6 @@ fn solve_core(
                 let wi_end = (wi_start + chunk).min(t2_nw);
                 let slice = &s2_worlds[wi_start..wi_end];
                 let fin_ref = &finalists;
-                let pol_ref = &empty_pol;
                 hs.push(scope.spawn(move || {
                     let mut sum_ln = vec![0.0f64; nf];
                     let mut paired_n = 0u32;
@@ -711,8 +698,9 @@ fn solve_core(
                     let mut steps = 0u64;
                     let mut menu = Vec::with_capacity(16);
                     let mut nn_ws = crate::nn::PolicyWorkspace::default();
+                    let mut b = slice[0].0.clone();
 
-                    for (w, wseed) in slice {
+                    for (w, _wseed) in slice {
                         if Instant::now() >= stage2_dl {
                             break;
                         }
@@ -723,14 +711,7 @@ fn solve_core(
                                 ok = false;
                                 break;
                             }
-                            let mut b = w.clone();
-                            b.select_live = true;
-                            let mut r_rng = *wseed ^ 0x9e37_79b9;
-                            let select_seed = sample_u32(&mut r_rng);
-                            LIVE_SELECT.with_borrow_mut(|s| {
-                                *s = Some(LiveSelectCtx::new(pol_ref, select_seed, None));
-                            });
-                            let _guard = LiveSelectGuard;
+                            b.reset_from(w);
                             if b.step(act).is_err() {
                                 ok = false;
                                 break;
@@ -739,7 +720,7 @@ fn solve_core(
                             let (sc, st) = if b.is_finished() {
                                 (b.score_of(), 0)
                             } else {
-                                nn_public_rollout(&mut b, pol_ref, g, &mut menu, &mut nn_ws)
+                                nn_public_rollout_sim(&mut b, g, &mut menu, &mut nn_ws)
                             };
                             steps += st;
                             rollouts += 1;
@@ -888,23 +869,24 @@ pub fn eval_root_actions_ismcts(
         let v = (base.score_of().max(1) as f32).ln();
         return Some((0, vec![v; legal.len()]));
     }
+    let root_sim = FastEngine::try_from_engine(base)?;
     let deadline = Instant::now() + Duration::from_millis(budget_ms.max(40));
     let nw = if na <= 4 { 10 } else { 8 };
-    let mut strata = DrawStrata::new(base.pools.deck.len());
+    let mut strata = DrawStrata::new(root_sim.deck_len());
     let mut rng = if seed == 0 { 0x51a7_79b9 } else { seed };
-    let worlds: Vec<(Engine, u32)> = (0..nw)
-        .map(|_| (strata.world(base, &mut rng), sample_u32(&mut rng)))
+    let worlds: Vec<(FastEngine, u32)> = (0..nw)
+        .map(|_| (strata.world_sim(&root_sim, &mut rng), sample_u32(&mut rng)))
         .collect();
-    let rem_turns = (base.limit_turn - base.turn).max(0);
+    let rem_turns = (root_sim.limit_turn() - root_sim.turn()).max(0);
     let t_count = threads.clamp(1, 24).min(nw * na);
     let per_job_ms = (budget_ms / ((nw * na).div_ceil(t_count) as u64).max(1)).clamp(4, 40);
 
-    // Parallel paired-world evaluation of ALL deduplicated legal actions.
+    // Parallel paired-world evaluation of ALL deduplicated legal actions on SimCore.
     let mut sum_ln = vec![0.0f64; na];
     let mut cnt = vec![0u32; na];
     let mut nn_ws = crate::nn::PolicyWorkspace::default();
-    let empty_pol = PolicyMap::default();
     let mut menu = Vec::with_capacity(16);
+    let mut b = root_sim.clone();
 
     for (w, wseed) in &worlds {
         if Instant::now() >= deadline {
@@ -919,11 +901,11 @@ pub fn eval_root_actions_ismcts(
             }
             let j_dl = (Instant::now() + Duration::from_millis(per_job_ms)).min(deadline);
             let deep_sc = if rem_turns == 0 {
-                let (line, _, _) = endgame::fixed_before(w, 8_000, j_dl, Some(&[act]));
+                let (line, _, _) = endgame::fixed_before_sim(w, 8_000, j_dl, Some(&[act]));
                 line.rank.score
             } else {
-                let (line, _) = search_world_gnrpa(w, *wseed ^ 0x55aa_33cc, j_dl, 2, 10, Some(&[act]));
-                line.rank.score
+                gnrpa_solve_fast_deadline(w, j_dl, 2, 10, *wseed ^ 0x55aa_33cc, Some(&[act]))
+                    .map_or(i32::MIN, |(r, _, _, _)| r.score)
             };
             if deep_sc <= i32::MIN {
                 ok = false;
@@ -931,19 +913,12 @@ pub fn eval_root_actions_ismcts(
             }
             let mut val_ln = (deep_sc.max(1) as f64).ln();
             if let Some(g) = nn.filter(|_| rem_turns >= 1) {
-                let mut b = w.clone();
-                b.select_live = true;
-                let mut r_rng = *wseed ^ 0x9e37_79b9;
-                let s_seed = sample_u32(&mut r_rng);
-                LIVE_SELECT.with_borrow_mut(|s| {
-                    *s = Some(LiveSelectCtx::new(&empty_pol, s_seed, None));
-                });
-                let _guard = LiveSelectGuard;
+                b.reset_from(w);
                 if b.step(act).is_ok() {
                     let (nsc, _) = if b.is_finished() {
                         (b.score_of(), 0)
                     } else {
-                        nn_public_rollout(&mut b, &empty_pol, g, &mut menu, &mut nn_ws)
+                        nn_public_rollout_sim(&mut b, g, &mut menu, &mut nn_ws)
                     };
                     val_ln = 0.72 * val_ln + 0.28 * (nsc.max(1) as f64).ln();
                 }
@@ -1090,8 +1065,9 @@ mod tests {
                 &b, Instant::now() + Duration::from_secs(5), Some(&actions), threads,
             );
             assert!(!public_proof, "random draw cannot certify a public deterministic optimum");
+            let sim_b = FastEngine::try_from_engine(&b).unwrap();
             let (winner, vals, _, mode) = try_exact_endgame(
-                &b, &actions, seed, Instant::now() + Duration::from_secs(5), threads,
+                &sim_b, &actions, seed, Instant::now() + Duration::from_secs(5), threads,
             ).unwrap();
             assert_eq!(winner, -2, "the public multi-world value favors drawing");
             for (value, sum) in vals.iter().zip(sum_ln) {
@@ -1129,8 +1105,9 @@ mod tests {
                 replay.step_with_selects(command.action, command.selects.clone()).unwrap();
             }
             assert_eq!(replay.score_of(), 90);
+            let sim_b = FastEngine::try_from_engine(&b).unwrap();
             let (winner, _, _, mode) = try_exact_endgame(
-                &b, &[-1, -2], 7, Instant::now() + Duration::from_secs(5), threads,
+                &sim_b, &[-1, -2], 7, Instant::now() + Duration::from_secs(5), threads,
             ).unwrap();
             assert_eq!(winner, -2);
             assert_eq!(mode, "ismcts-exact-det");

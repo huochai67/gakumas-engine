@@ -746,6 +746,7 @@ pub(crate) struct FastMaster {
     pub triggers: Box<[FastTrigger]>,
     pub clauses: Box<[FastClause]>,
     pub enchants: Box<[FastEnchantDef]>,
+    pub enchant_ids: Box<[std::sync::Arc<str>]>,
     pub enchant_effects: Box<[u16]>,
     pub enchant_grows: Box<[u16]>,
     pub searches: Box<[FastSearch]>,
@@ -878,6 +879,7 @@ pub(crate) struct FastRound {
     pub extra_drink_timing: Vec<u8>,
     /// Extra enchants from opening (e.g. item/gimmick enchants with custom clauses/fire_turns)
     pub opening_enchants: Vec<FastEnchantDef>,
+    pub opening_enchant_ids: Vec<std::sync::Arc<str>>,
     pub opening_enchant_effects: Vec<u16>,
     pub opening_enchant_grows: Vec<u16>,
     pub opening_enchant_clauses: Vec<FastClause>,
@@ -900,6 +902,9 @@ pub(crate) struct FastRound {
     pub select_effect_type: Box<str>,
     /// Per-card customizer raw modifiers for `evaluate_card_select` tie-breaking (indexed by card handle)
     pub card_custom_raw: Vec<Cell>,
+    /// Unapplied intrinsic customizer `(lesson_val, lesson_hit)` deltas per card handle
+    /// (mirrors `Engine`'s lazy `apply_intrinsic_custom_lesson_modifiers` on first play for NN parity).
+    pub custom_lesson_unapplied: Vec<(i16, i8)>,
 }
 
 impl FastRound {
@@ -1510,6 +1515,7 @@ impl FastMaster {
 
         // 3. Compile Enchants (ProduceExamStatusEnchant + ProduceCardStatusEnchant)
         let mut enchants = Vec::with_capacity(enchant_rows.len() + card_enchant_rows.len());
+        let mut enchant_ids: Vec<std::sync::Arc<str>> = Vec::with_capacity(enchant_rows.len() + card_enchant_rows.len());
         let mut enchant_effects = Vec::new();
         let mut enchant_grows = Vec::new();
         let mut enchant_by_id = HashMap::with_capacity(enchant_rows.len() + card_enchant_rows.len());
@@ -1520,6 +1526,7 @@ impl FastMaster {
             }
             let idx = enchants.len() as u16;
             enchant_by_id.insert(Box::from(id), idx);
+            enchant_ids.push(std::sync::Arc::from(id));
             let tid = s(&row["produceExamTriggerId"]);
             let trigger_idx = master.trigger_index(tid).map_or(NONE16, |i| i as u16);
             let (phase, value, play_search_idx, play_search_is_self, lesson_attr, c_start, c_len) =
@@ -1900,6 +1907,7 @@ impl FastMaster {
             triggers: triggers.into_boxed_slice(),
             clauses: clauses.into_boxed_slice(),
             enchants: enchants.into_boxed_slice(),
+            enchant_ids: enchant_ids.into_boxed_slice(),
             enchant_effects: enchant_effects.into_boxed_slice(),
             enchant_grows: enchant_grows.into_boxed_slice(),
             searches: searches.into_boxed_slice(),
@@ -2223,6 +2231,7 @@ impl FastRound {
             extra_drink_hashes: Vec::new(),
             extra_drink_timing: Vec::new(),
             opening_enchants: Vec::new(),
+            opening_enchant_ids: Vec::new(),
             opening_enchant_effects: Vec::new(),
             opening_enchant_grows: Vec::new(),
             opening_enchant_clauses: Vec::new(),
@@ -2239,6 +2248,7 @@ impl FastRound {
             select_plan_three: cfg.select_plan_three,
             select_effect_type: cfg.select_effect_type.clone(),
             card_custom_raw: Vec::new(),
+            custom_lesson_unapplied: Vec::new(),
         }
     }
 }

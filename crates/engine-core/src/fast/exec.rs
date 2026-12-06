@@ -1,7 +1,7 @@
 //! Zero-allocation bare-metal execution engine for `FastEngine`.
 use super::master::*;
 use super::observer::SimObserver;
-use super::select::{SelectCand, SelectDriver, SelectOutcome};
+use super::select::{SelectCand, SelectDriver, SelectMeta, SelectOutcome};
 use super::state::*;
 use crate::master::ClauseKind;
 use crate::{arr, n, s};
@@ -3886,11 +3886,100 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Ok(())
     }
 
+    #[inline]
+    fn effect_is_lesson_value(op: EffectOp) -> bool {
+        matches!(
+            op,
+            EffectOp::ExamLesson
+                | EffectOp::ExamLessonFix
+                | EffectOp::ExamLessonDependBlock
+                | EffectOp::ExamLessonDependExamReview
+                | EffectOp::ExamLessonDependExamCardPlayAggressive
+                | EffectOp::ExamLessonDependParameterBuff
+                | EffectOp::ExamLessonDependStamina
+                | EffectOp::ExamMultipleLessonBuffLesson
+                | EffectOp::ExamLessonAddMultipleParameterBuff
+                | EffectOp::ExamLessonDependPlayCardCountSum
+                | EffectOp::ExamMultipleEnthusiasticLesson
+                | EffectOp::ExamLessonFullPowerPoint
+        )
+    }
+
+    #[inline]
+    fn card_accepts_grow(&self, c: u16, kind: GrowKind) -> bool {
+        let fc = self.card_ref(c);
+        let fm = self.fm();
+        let form = fm.forms[fc.form_idx as usize];
+        match kind {
+            GrowKind::CostAdd | GrowKind::CostReduce => {
+                form.cost_type == COST_STAMINA && form.force_stamina <= 0
+            }
+            GrowKind::CostPenetrateAdd | GrowKind::CostPenetrateReduce => {
+                form.cost_type == COST_STAMINA && form.force_stamina > 0
+            }
+            GrowKind::BlockAdd
+            | GrowKind::BlockReduce
+            | GrowKind::LessonAdd
+            | GrowKind::LessonReduce
+            | GrowKind::LessonCountAdd
+            | GrowKind::LessonCountReduce => {
+                let accepts_op = |op: EffectOp| match kind {
+                    GrowKind::BlockAdd | GrowKind::BlockReduce => op == EffectOp::ExamBlock,
+                    _ => Self::effect_is_lesson_value(op),
+                };
+                if matches!(kind, GrowKind::BlockAdd | GrowKind::BlockReduce)
+                    && (form.flags & FORM_HAS_BLOCK) != 0
+                {
+                    return true;
+                }
+                let start = form.plays_start as usize;
+                let end = start + form.plays_len as usize;
+                for link in &fm.play_links[start..end] {
+                    if link.effect_idx != NONE16 {
+                        let (eff, _) = self.get_effect(link.effect_idx);
+                        if accepts_op(eff.op) {
+                            return true;
+                        }
+                    }
+                }
+                if fc.custom_plays_len > 0 {
+                    let rs = fc.custom_plays_start as usize;
+                    let re = rs + fc.custom_plays_len as usize;
+                    for rule in &self.round.custom_play_rules[rs..re] {
+                        if rule.kind == 0 && rule.effect_idx != NONE16 {
+                            let (eff, _) = self.get_effect(rule.effect_idx);
+                            if accepts_op(eff.op) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn apply_grow_to_card(&mut self, c: u16, gid: u16) -> FR {
         let g = self.fm().grows[gid as usize];
-        // Engine only records runtime dynamic_ids (checked by pools.rs) when hosted_audition is true.
-        if self.round.hosted_audition && (g.groups_len > 0 || g.play_effect_idx != NONE16) {
+        let needs_block_target = matches!(g.kind, GrowKind::BlockAdd | GrowKind::BlockReduce);
+        // Engine records runtime dynamic_ids (checked by pools.rs) when hosted_audition is true.
+        // Lesson/count/cost grants label even cards with no applicable operand; Block grants require a target.
+        if self.round.hosted_audition && !needs_block_target && (g.groups_len > 0 || g.play_effect_idx != NONE16) {
             self.record_dyn_search_grow(c, gid, g);
+        }
+        if !self.card_accepts_grow(c, g.kind) {
+            return Ok(());
+        }
+        if self.round.hosted_audition && needs_block_target && (g.groups_len > 0 || g.play_effect_idx != NONE16) {
+            self.record_dyn_search_grow(c, gid, g);
+        }
+        {
+            let cm = self.card_mut(c);
+            let cnt = (cm.added_grow_count & GROW_COUNT_MASK)
+                .saturating_add(1)
+                .min(GROW_COUNT_MASK);
+            cm.added_grow_count = (cm.added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED) | cnt;
         }
         match g.kind {
             GrowKind::LessonAdd => {
@@ -5094,6 +5183,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     SelectCand {
                         handle: NONE16,
                         form_idx: fi,
+                        id_hash: f.id_hash,
                         up: f.upgrade_count,
                         cust_count: 0,
                         is_trouble: (f.flags & FORM_IS_TRB) != 0,
@@ -5101,14 +5191,19 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 })
                 .collect();
             let fm_ptr = self.fm;
-            let is_deck_hold = eff.op == EffectOp::ExamCardMove
-                && eff.move_pos == MovePos::Hold
-                && matches!(sr.pos, SearchPos::Deck | SearchPos::DeckGrave);
+            let meta = SelectMeta {
+                turn: self.st.turn,
+                effect_tag: 0x51e7_0001_cafe_babe ^ ((eff.op as u64) << 8) ^ (eff.move_pos as u64),
+                is_deck_hold: eff.op == EffectOp::ExamCardMove
+                    && eff.move_pos == MovePos::Hold
+                    && matches!(sr.pos, SearchPos::Deck | SearchPos::DeckGrave),
+                destructive: matches!(eff.move_pos, MovePos::Grave | MovePos::Lost | MovePos::Deck),
+            };
             let outcome = self.selector.select_indexes(
                 &cands,
                 min.min(cands.len() as i32),
                 max.min(cands.len() as i32),
-                is_deck_hold,
+                meta,
                 unsafe { &(*fm_ptr).form_ids },
             )?;
             if let SelectOutcome::Picked(indexes) = outcome {
@@ -5559,6 +5654,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 SelectCand {
                     handle: c,
                     form_idx: fc.form_idx,
+                    id_hash: f.id_hash,
                     up: fc.up,
                     cust_count: fc.cust_count,
                     is_trouble: (f.flags & FORM_IS_TRB) != 0,
@@ -5566,14 +5662,19 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             })
             .collect();
         let fm_ptr = self.fm;
-        let is_deck_hold = eff.op == EffectOp::ExamCardMove
-            && eff.move_pos == MovePos::Hold
-            && matches!(sr.pos, SearchPos::Deck | SearchPos::DeckGrave);
+        let meta = SelectMeta {
+            turn: self.st.turn,
+            effect_tag: 0x51e7_0001_cafe_babe ^ ((eff.op as u64) << 8) ^ (eff.move_pos as u64),
+            is_deck_hold: eff.op == EffectOp::ExamCardMove
+                && eff.move_pos == MovePos::Hold
+                && matches!(sr.pos, SearchPos::Deck | SearchPos::DeckGrave),
+            destructive: matches!(eff.move_pos, MovePos::Grave | MovePos::Lost | MovePos::Deck),
+        };
         let outcome = self.selector.select_indexes(
             &cands,
             min.min(pool_len as i32),
             max.min(pool_len as i32),
-            is_deck_hold,
+            meta,
             unsafe { &(*fm_ptr).form_ids },
         )?;
         match outcome {
@@ -5912,6 +6013,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return Err(FastErr::Illegal);
         }
         let card = self.hand_card_at(index);
+        self.card_mut(card).added_grow_count &= GROW_COUNT_MASK;
         let interactive = !recorded && !forced;
         if interactive && self.is_play_restricted(card) {
             return Err(FastErr::Illegal);
@@ -7187,6 +7289,386 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     #[inline(always)]
     pub(crate) fn has_effect_play_count_buff(&self) -> bool {
         self.has_layer(StatusKind::effectPlayCountBuff)
+    }
+
+    // ------------------------------------------------------------------
+    // Read-only accessors for GKNet (`nn.rs`) & search integration
+    // ------------------------------------------------------------------
+    #[inline(always)]
+    pub fn limit_border(&self) -> i32 { self.st.limit_border }
+    #[inline(always)]
+    pub fn plan_code(&self) -> u8 { self.round.plan_code }
+    #[inline(always)]
+    pub fn nn_permil_for_turn(&self, turn: i32) -> i32 { self.permil_for_turn(turn) }
+    #[inline(always)]
+    pub fn max_stamina(&self) -> i32 { self.st.max_stamina }
+    #[inline(always)]
+    pub fn play_count(&self) -> i32 { self.st.play_count }
+    #[inline(always)]
+    pub fn remaining_plays(&self) -> i32 {
+        (self.playable_this_turn() - self.st.play_count).max(0)
+    }
+    #[inline(always)]
+    pub fn zeal(&self) -> i32 { self.layer_val(StatusKind::zeal) }
+    #[inline(always)]
+    pub fn full_power_point_sum(&self) -> i32 { self.st.full_power_point_sum }
+    #[inline(always)]
+    pub fn stance_ty(&self) -> i8 { self.st.stance_ty }
+    #[inline(always)]
+    pub fn stance_step(&self) -> i8 { self.st.stance_step }
+    #[inline(always)]
+    pub(crate) fn nn_layer_turns(&self, kind: StatusKind) -> i32 { self.layer_turns(kind) }
+    #[inline(always)]
+    pub(crate) fn nn_layer_val(&self, kind: StatusKind) -> i32 { self.layer_val(kind) }
+    #[inline(always)]
+    pub(crate) fn nn_has_layer(&self, kind: StatusKind) -> bool { self.has_layer(kind) }
+    #[inline(always)]
+    pub(crate) fn nn_lesson_add_multiple(&self) -> f32 {
+        self.layer_mult(StatusKind::lessonParameterMultiple, false)
+    }
+    #[inline(always)]
+    pub(crate) fn nn_lesson_buff_multiple(&self) -> f32 {
+        self.layer_mult(StatusKind::lessonBuffMultiple, true)
+    }
+    #[inline(always)]
+    pub(crate) fn nn_review_multiple(&self) -> f32 {
+        self.layer_mult(StatusKind::reviewMultiple, true)
+    }
+    #[inline(always)]
+    pub fn pool_len(&self, pi: usize) -> usize {
+        match pi {
+            0 => self.hand_len(),
+            1 => self.deck_len(),
+            2 => self.grave_len(),
+            3 => self.lost_len(),
+            _ => self.hold_len(),
+        }
+    }
+    #[inline(always)]
+    pub fn pool_card_at(&self, pi: usize, idx: usize) -> u16 {
+        if self.has_pool_overflow() {
+            let p = self.overflow.as_deref().unwrap().pools.as_ref().unwrap();
+            match pi {
+                0 => p.hand[idx],
+                1 => p.deck[idx],
+                2 => p.grave[idx],
+                3 => p.lost[idx],
+                _ => p.hold[idx],
+            }
+        } else {
+            match pi {
+                0 => self.st.hand[idx] as u16,
+                1 => self.st.deck[idx] as u16,
+                2 => self.st.grave[idx] as u16,
+                3 => self.st.lost[idx] as u16,
+                _ => self.st.hold[idx] as u16,
+            }
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn card_nn_fields(&self, c: u16) -> (u16, i8, i8, u8, i16, i8) {
+        let fc = self.card_ref(c);
+        let added = fc.added_grow_count & GROW_COUNT_MASK;
+        let (mut l_val, mut l_hit) = (fc.lesson_val_add, fc.lesson_hit_add);
+        if (fc.added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED) != 0 {
+            if let Some(&(dv, dh)) = self.round.custom_lesson_unapplied.get(c as usize) {
+                l_val = l_val.saturating_sub(dv);
+                l_hit = l_hit.saturating_sub(dh);
+            }
+        }
+        (fc.form_idx, fc.up, fc.cust_count, added, l_val, l_hit)
+    }
+    #[inline]
+    pub(crate) fn card_nn_costs(&mut self, c: u16) -> (i32, i32) {
+        let Ok((st, _)) = self.card_stats(c) else {
+            return (0, 0);
+        };
+        let buff_cost = st.review + st.concentration + st.good + st.excellent;
+        (st.stamina, buff_cost)
+    }
+    #[inline(always)]
+    pub(crate) fn nn_enchant_count(&self) -> usize {
+        self.enchant_count()
+    }
+    #[inline(always)]
+    pub(crate) fn nn_enchant_ref(&self, i: usize) -> Option<(bool, u16)> {
+        let e = self.enchant_ref(i);
+        if (e.flags & ENC_DEAD) != 0 {
+            return None;
+        }
+        Some(((e.flags & ENC_IS_OPENING) != 0, e.def_idx))
+    }
+    #[inline(always)]
+    pub(crate) fn nn_opening_enchant_id(&self, def_idx: u16) -> &str {
+        self.round
+            .opening_enchant_ids
+            .get(def_idx as usize)
+            .map_or("", |s| s.as_ref())
+    }
+
+    // Search / route / chokudai / waypoints / drink_timing fast read accessors (zero allocations)
+    #[inline(always)]
+    pub(crate) fn hand_limit(&self) -> i32 {
+        self.round.settings.hand_limit
+    }
+    #[inline(always)]
+    pub(crate) fn grave_recycle(&self) -> bool {
+        self.round.grave_recycle
+    }
+    #[inline(always)]
+    pub(crate) fn hand_card_handle_opt(&self, slot: usize) -> Option<u16> {
+        if slot >= self.hand_len() {
+            return None;
+        }
+        Some(self.hand_card_at(slot))
+    }
+    #[inline(always)]
+    pub(crate) fn hand_card_info(&self, slot: usize) -> Option<(u16, u64, i8, i8, u8)> {
+        let h = self.hand_card_handle_opt(slot)?;
+        let fc = self.card_ref(h);
+        let f = self.fm().forms[fc.form_idx as usize];
+        Some((h, f.id_hash, fc.up, fc.cust_count, f.flags))
+    }
+    #[inline(always)]
+    pub(crate) fn drink_id_hash(&self, slot: usize) -> u64 {
+        self.round.drink_hash(slot)
+    }
+    #[inline]
+    pub(crate) fn can_play_action(&mut self, action: i32) -> bool {
+        match action {
+            -1 => true,
+            n if n < -1 => {
+                let slot = (-2_i64 - i64::from(n)) as usize;
+                slot < self.drinks_len() && self.drink_uses(slot) > 0
+            }
+            n => {
+                let idx = n as usize;
+                idx < self.hand_len() && self.can_play_card(idx)
+            }
+        }
+    }
+    #[inline]
+    fn effect_role_bits(op: EffectOp) -> u8 {
+        match op {
+            EffectOp::ExamCardDraw => 1,
+            EffectOp::ExamPlayableValueAdd => 2,
+            EffectOp::ExamCardSearchEffectPlayCountBuff
+            | EffectOp::ExamLessonValueMultiple
+            | EffectOp::ExamParameterBuffMultiplePerTurn => 4,
+            EffectOp::ExamLesson
+            | EffectOp::ExamLessonFix
+            | EffectOp::ExamLessonDependBlock
+            | EffectOp::ExamLessonDependExamReview
+            | EffectOp::ExamLessonDependExamCardPlayAggressive
+            | EffectOp::ExamLessonDependParameterBuff
+            | EffectOp::ExamLessonDependStamina
+            | EffectOp::ExamMultipleLessonBuffLesson
+            | EffectOp::ExamLessonAddMultipleParameterBuff
+            | EffectOp::ExamForcePlayCardSearch
+            | EffectOp::ExamForcePlayCardSearchWithCost => 8,
+            _ => 0,
+        }
+    }
+    #[inline]
+    pub(crate) fn hand_card_role(&self, slot: usize) -> u8 {
+        let Some(h) = self.hand_card_handle_opt(slot) else {
+            return 0;
+        };
+        let fm = self.fm();
+        let f = fm.forms[self.card_ref(h).form_idx as usize];
+        let start = f.plays_start as usize;
+        let end = start + f.plays_len as usize;
+        let mut r = 0u8;
+        for link in &fm.play_links[start..end] {
+            if link.effect_idx != NONE16 {
+                let (eff, _) = self.get_effect(link.effect_idx);
+                r |= Self::effect_role_bits(eff.op);
+            }
+        }
+        r
+    }
+    #[inline]
+    pub(crate) fn drink_role(&self, slot: usize) -> u8 {
+        if slot >= self.drinks_len() {
+            return 0;
+        }
+        let (start, len) = self.round.drink_span(slot);
+        let fm = self.fm();
+        let mut r = 0u8;
+        for &eidx in &fm.drink_effect_ids[start as usize..(start as usize + len as usize)] {
+            if eidx != NONE16 {
+                let (eff, _) = self.get_effect(eidx);
+                r |= Self::effect_role_bits(eff.op);
+            }
+        }
+        r
+    }
+    /// Fast macro-DAG state fingerprint at turn boundaries (for Chokudai Search deduplication).
+    pub(crate) fn macro_dag_key(&self) -> (u64, u64) {
+        #[inline(always)]
+        fn mix1(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15))
+                .rotate_left(27)
+                .wrapping_mul(0x94d0_49bb_1331_11eb)
+        }
+        #[inline(always)]
+        fn mix2(h: u64, v: u64) -> u64 {
+            (h ^ v.wrapping_add(0x517c_c1b7_2722_0a95))
+                .rotate_left(31)
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        }
+        let mut h1 = 0x517c_c1b7_2722_0a95u64;
+        let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+        let mut feed = |v: u64| {
+            h1 = mix1(h1, v);
+            h2 = mix2(h2, v);
+        };
+        let pair = |a: i32, c: i32| ((a as u32 as u64) << 32) | (c as u32 as u64);
+
+        feed(pair(self.st.turn, self.st.play_count));
+        feed(pair(self.st.stamina, self.st.block));
+        feed(pair(self.st.full_power_point, self.st.rng as i32));
+        feed(pair(self.st.stance_ty as i32, self.st.stance_step as i32));
+        feed(pair(self.st.gimmick_zeal, self.st.gimmick_enthusiastic));
+        feed(pair(self.remaining_plays(), self.st.played_len as i32));
+
+        let nd = self.drinks_len();
+        for di in 0..nd {
+            let dh = self.round.drink_hash(di);
+            let du = self.drink_uses(di);
+            feed(dh ^ ((du as u32 as u64) << 1));
+        }
+
+        let fm = self.fm();
+        let card_sig = |h: u16| -> u64 {
+            let fc = self.card_ref(h);
+            let f = fm.forms[fc.form_idx as usize];
+            f.id_hash
+                ^ ((fc.up as u32 as u64) << 44)
+                ^ ((fc.cust_count as u32 as u64) << 40)
+                ^ ((fc.added_grow_count as u64) << 36)
+        };
+
+        // Ordered deck (pool 1)
+        let dlen = self.deck_len();
+        feed((dlen as u64) ^ 0x1000_0000);
+        for i in 0..dlen {
+            feed(card_sig(self.pool_card_at(1, i)));
+        }
+
+        // Order-independent multisets for hand (0), hold (4), grave (2), lost (3)
+        for (tag, pool) in [
+            (0x2000_0000u64, 0usize),
+            (0x3000_0000u64, 4usize),
+            (0x4000_0000u64, 2usize),
+            (0x5000_0000u64, 3usize),
+        ] {
+            let plen = self.pool_len(pool);
+            let mut x = tag ^ (plen as u64);
+            let mut s = 0u64;
+            for i in 0..plen {
+                let cs = card_sig(self.pool_card_at(pool, i));
+                x ^= cs;
+                s = s.wrapping_add(cs);
+            }
+            feed(x);
+            feed(s);
+        }
+
+        feed(pair(self.st.review, self.st.concentration));
+        feed(pair(self.st.aggressive, self.st.full_power_point_sum));
+        let nl = self.layer_count();
+        feed(((nl as u64) << 32) ^ self.st.layer_mask);
+        for i in 0..nl {
+            let l = self.layer_ref(i);
+            feed(((l.kind as u64) << 48) ^ pair(l.value, l.turns as i32));
+        }
+        let ne = self.enchant_count();
+        feed(ne as u64);
+        for i in 0..ne {
+            let e = self.enchant_ref(i);
+            if (e.flags & ENC_DEAD) == 0 {
+                feed(
+                    ((e.def_idx as u64) << 48)
+                        ^ ((e.flags as u64) << 40)
+                        ^ ((e.charges as u16 as u64) << 24)
+                        ^ ((e.count as u16 as u64) << 8)
+                        ^ (e.fired_this_turn as u8 as u64),
+                );
+            }
+        }
+        (h1, h2)
+    }
+    /// Diversity bucket for waypoints setup bank.
+    pub(crate) fn waypoints_niche(&self) -> u64 {
+        fn band(n: i32) -> u32 {
+            n.unsigned_abs().checked_ilog2().map_or(0, |p| 1 + p) | (u32::from(n < 0) << 8)
+        }
+        #[inline(always)]
+        fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for x in [
+            self.st.turn,
+            self.st.stance_ty as i32,
+            self.remaining_plays(),
+            self.st.full_power_point,
+            self.st.stamina / 8,
+            self.st.block / 8,
+        ] {
+            h = fnv(h, &x.to_le_bytes());
+        }
+        let nd = self.drinks_len();
+        for di in 0..nd {
+            h = fnv(h, &(self.drink_uses(di) as i32).to_le_bytes());
+        }
+        for (tag, v) in [
+            (1u8, self.st.review),
+            (2u8, self.st.concentration),
+            (3u8, self.st.aggressive),
+        ] {
+            if v != 0 {
+                h = fnv(h, &[tag]);
+                h = fnv(h, &band(v).to_le_bytes());
+            }
+        }
+        let nl = self.layer_count();
+        for i in 0..nl {
+            let l = self.layer_ref(i);
+            h = fnv(h, &[l.kind + 16]);
+            h = fnv(h, &band(l.value).to_le_bytes());
+            h = fnv(h, &band(l.turns as i32).to_le_bytes());
+        }
+        h
+    }
+    /// Shuffle deck in-place using `next_rand` matching `sample_world`, and set RNG.
+    pub(crate) fn shuffle_deck_and_rng(&mut self, world_seed: u32) {
+        let mut rng_state = if world_seed == 0 { 1 } else { world_seed };
+        let n = self.deck_len();
+        if n > 1 {
+            if self.overflow.is_none() {
+                for i in (1..n).rev() {
+                    let j = crate::model::next_rand(&mut rng_state, (i + 1) as u32) as usize;
+                    self.st.deck.swap(i, j);
+                }
+            } else {
+                let mut deck: Vec<u16> = (0..n).map(|i| self.pool_card_at(1, i)).collect();
+                for i in (1..n).rev() {
+                    let j = crate::model::next_rand(&mut rng_state, (i + 1) as u32) as usize;
+                    deck.swap(i, j);
+                }
+                let next_r = crate::model::next_rand(&mut rng_state, u32::MAX);
+                self.set_deck_order_and_rng(&deck, if next_r == 0 { 1 } else { next_r });
+                return;
+            }
+        }
+        let next_r = crate::model::next_rand(&mut rng_state, u32::MAX);
+        self.st.rng = if next_r == 0 { 1 } else { next_r };
     }
 
     #[inline]

@@ -16,9 +16,19 @@ use std::sync::Arc;
 pub struct SelectCand {
     pub handle: u16, // NONE16 for fresh-pool candidates
     pub form_idx: u16,
+    pub id_hash: u64,
     pub up: i8,
     pub cust_count: i8,
     pub is_trouble: bool,
+}
+
+/// Lightweight per-prompt metadata passed to `SelectDriver::select_indexes` (zero allocations).
+#[derive(Clone, Copy, Debug)]
+pub struct SelectMeta {
+    pub turn: i32,
+    pub effect_tag: u64,
+    pub is_deck_hold: bool,
+    pub destructive: bool,
 }
 
 /// Captured pending Select prompt for `EndgameCaptureSelect`.
@@ -99,7 +109,7 @@ pub trait SelectDriver: Clone + Default {
         _cands: &[SelectCand],
         _min: i32,
         _max: i32,
-        _is_deck_hold: bool,
+        _meta: SelectMeta,
         _form_ids: &[Arc<str>],
     ) -> Result<SelectOutcome, FastErr> {
         Ok(SelectOutcome::Fallthrough)
@@ -131,12 +141,11 @@ pub fn pick_auto_deck_hold(
     max_u: usize,
     init_len: usize,
 ) -> Vec<usize> {
-    let target = max_u.min(cands.len()).max(min_u.min(cands.len()));
-    if target == 0 {
+    if max_u == 0 || cands.is_empty() {
         return Vec::new();
     }
-    if cands.len() <= target {
-        return (0..cands.len()).collect();
+    if cands.len() == max_u {
+        return (0..max_u).collect();
     }
     let mut order: Vec<usize> = (0..cands.len()).collect();
     order.sort_by_key(|&i| {
@@ -144,9 +153,18 @@ pub fn pick_auto_deck_hold(
         let is_init = (c.handle as usize) < init_len;
         (c.is_trouble, std::cmp::Reverse(c.up), is_init, c.handle)
     });
-    order.truncate(target);
-    order.sort_unstable();
-    order
+    let mut picks = Vec::with_capacity(max_u);
+    for i in order {
+        if picks.len() >= max_u {
+            break;
+        }
+        if cands[i].is_trouble && picks.len() >= min_u {
+            break;
+        }
+        picks.push(i);
+    }
+    picks.sort_unstable();
+    picks
 }
 
 fn validate_choice(
@@ -320,7 +338,7 @@ impl SelectDriver for HistoryReplaySelect {
         cands: &[SelectCand],
         _min: i32,
         _max: i32,
-        _is_deck_hold: bool,
+        _meta: SelectMeta,
         _form_ids: &[Arc<str>],
     ) -> Result<SelectOutcome, FastErr> {
         if !self.history_actions.recorded() {
@@ -370,6 +388,7 @@ pub struct ExplicitQueueSelect {
     pub choices: Option<Vec<Vec<usize>>>,
     pub cursor: usize,
     pub auto_deck_hold_init_len: Option<usize>,
+    pub verify_hosted_hold: bool,
     pub last_error: Option<String>,
 }
 
@@ -379,6 +398,7 @@ impl ExplicitQueueSelect {
             choices: Some(choices),
             cursor: 0,
             auto_deck_hold_init_len: None,
+            verify_hosted_hold: false,
             last_error: None,
         }
     }
@@ -408,7 +428,7 @@ impl SelectDriver for ExplicitQueueSelect {
         cands: &[SelectCand],
         min: i32,
         max: i32,
-        is_deck_hold: bool,
+        meta: SelectMeta,
         form_ids: &[Arc<str>],
     ) -> Result<SelectOutcome, FastErr> {
         let Some(choices) = self.choices.as_ref() else {
@@ -418,13 +438,15 @@ impl SelectDriver for ExplicitQueueSelect {
         let min_count = (min.max(0) as usize).min(max_count);
         let ordinal = self.cursor;
         let Some(choice) = choices.get(self.cursor) else {
-            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| is_deck_hold) {
-                let pick = pick_auto_deck_hold(cands, min_count, max_count, init_len);
-                if let Err(e) = validate_choice(&pick, cands.len(), min_count, max_count, ordinal) {
-                    self.last_error = Some(e);
-                    return Err(FastErr::InvalidSelect);
+            if !self.verify_hosted_hold {
+                if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+                    let pick = pick_auto_deck_hold(cands, min_count, max_count, init_len);
+                    if let Err(e) = validate_choice(&pick, cands.len(), min_count, max_count, ordinal) {
+                        self.last_error = Some(e);
+                        return Err(FastErr::InvalidSelect);
+                    }
+                    return Ok(SelectOutcome::Picked(pick));
                 }
-                return Ok(SelectOutcome::Picked(pick));
             }
             let options: Vec<Cell> = cands
                 .iter()
@@ -451,6 +473,17 @@ impl SelectDriver for ExplicitQueueSelect {
         }
         let mut sorted = choice.clone();
         sorted.sort_unstable();
+        if self.verify_hosted_hold {
+            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+                let expected = pick_auto_deck_hold(cands, min_count, max_count, init_len);
+                if sorted != expected {
+                    self.last_error = Some(format!(
+                        "stale hosted deck-hold Select {ordinal}: got {sorted:?}, expected {expected:?}"
+                    ));
+                    return Err(FastErr::InvalidSelect);
+                }
+            }
+        }
         self.cursor += 1;
         Ok(SelectOutcome::Picked(sorted))
     }
@@ -480,8 +513,8 @@ pub type LiveSelectFn = fn(
     cands: &[SelectCand],
     min: usize,
     max: usize,
-    is_deck_hold: bool,
-    form_ids: &[Arc<str>],
+    meta: SelectMeta,
+    auto_deck_hold_init_len: Option<usize>,
 ) -> Vec<usize>;
 
 #[derive(Clone, Copy)]
@@ -526,8 +559,8 @@ impl SelectDriver for LiveSamplingSelect {
         cands: &[SelectCand],
         min: i32,
         max: i32,
-        is_deck_hold: bool,
-        form_ids: &[Arc<str>],
+        meta: SelectMeta,
+        _form_ids: &[Arc<str>],
     ) -> Result<SelectOutcome, FastErr> {
         if !self.active {
             return Ok(SelectOutcome::Fallthrough);
@@ -535,13 +568,10 @@ impl SelectDriver for LiveSamplingSelect {
         self.select_fired = true;
         let max_count = (max.max(0) as usize).min(cands.len());
         let min_count = (min.max(0) as usize).min(max_count);
-        if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| is_deck_hold) {
-            return Ok(SelectOutcome::Picked(pick_auto_deck_hold(
-                cands, min_count, max_count, init_len,
-            )));
-        }
         let mut choice = if let Some(f) = self.sampler {
-            f(self.ctx, cands, min_count, max_count, is_deck_hold, form_ids)
+            f(self.ctx, cands, min_count, max_count, meta, self.auto_deck_hold_init_len)
+        } else if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+            pick_auto_deck_hold(cands, min_count, max_count, init_len)
         } else {
             (0..max_count).collect()
         };
@@ -567,6 +597,16 @@ pub struct EndgameCaptureSelect {
 }
 
 impl EndgameCaptureSelect {
+    pub fn new(auto_deck_hold_init_len: Option<usize>) -> Self {
+        Self {
+            choices: Vec::new(),
+            cursor: 0,
+            armed: false,
+            captured: None,
+            auto_deck_hold_init_len,
+        }
+    }
+
     pub fn arm(&mut self, choices: Vec<Vec<usize>>) {
         self.choices = choices;
         self.cursor = 0;
@@ -574,6 +614,26 @@ impl EndgameCaptureSelect {
         self.captured = None;
     }
 
+    /// Arm from a borrowed slice, reusing `self.choices` capacity (zero heap allocation when `choices.is_empty()`!).
+    #[inline]
+    pub fn arm_slice(&mut self, choices: &[Vec<usize>]) {
+        self.choices.clear();
+        for c in choices {
+            self.choices.push(c.clone());
+        }
+        self.cursor = 0;
+        self.armed = true;
+        self.captured = None;
+    }
+
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        self.cursor = 0;
+        self.captured = None;
+    }
+
+    #[inline]
     pub fn take_captured(&mut self) -> Option<CapturedSelect> {
         self.captured.take()
     }
@@ -597,7 +657,7 @@ impl SelectDriver for EndgameCaptureSelect {
         cands: &[SelectCand],
         min: i32,
         max: i32,
-        is_deck_hold: bool,
+        meta: SelectMeta,
         _form_ids: &[Arc<str>],
     ) -> Result<SelectOutcome, FastErr> {
         if !self.armed {
@@ -615,7 +675,7 @@ impl SelectDriver for EndgameCaptureSelect {
             return Ok(SelectOutcome::Picked(sorted));
         }
         self.captured = Some(
-            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| is_deck_hold) {
+            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
                 CapturedSelect::Fixed(pick_auto_deck_hold(cands, min_count, max_count, init_len))
             } else {
                 CapturedSelect::Menu {

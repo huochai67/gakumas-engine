@@ -11,13 +11,15 @@ pub(crate) mod state;
 mod tests;
 
 pub use exec::FastErr;
-pub use gnrpa::{gnrpa_solve_board_fast, gnrpa_solve_fast_engine};
+pub(crate) use gnrpa::gnrpa_solve_fast_deadline;
+pub use gnrpa::{gnrpa_solve_board_fast, gnrpa_solve_fast_engine, FastRank};
 pub use observer::{
     AuditCardMeta, AuditCardSnap, AuditFrame, AuditObserver, AuditProbe, NativeCreatedEntry,
     NoopObserver, SimObserver,
 };
 pub use select::{
-    AutoSelect, CapturedSelect, EndgameCaptureSelect, ExplicitQueueSelect, HistoryReplaySelect,
-    LiveSamplingSelect, SelectCand, SelectDriver, SelectOutcome,
+    pick_auto_deck_hold, AutoSelect, CapturedSelect, EndgameCaptureSelect, ExplicitQueueSelect,
+    HistoryReplaySelect, LiveSamplingSelect, LiveSelectFn, SelectCand, SelectDriver, SelectMeta,
+    SelectOutcome,
 };
 pub use state::{FastEngine, SimCore};

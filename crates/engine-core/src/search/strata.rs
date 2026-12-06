@@ -1,4 +1,6 @@
-use super::{sample_u32, Engine};
+use super::sample_u32;
+#[cfg(test)]
+use super::Engine;
 use crate::C;
 
 // Fisher-Yates over the planner xorshift's nonzero output range. Reject the short
@@ -38,6 +40,7 @@ impl DrawStrata {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn world(&mut self, base: &Engine, rng: &mut u32) -> Engine {
         let n = self.rows.len();
         debug_assert_eq!(base.pools.deck.len(), n);
@@ -78,6 +81,52 @@ impl DrawStrata {
             }
         }
         b.rng = sample_u32(rng);
+        b
+    }
+
+    pub(crate) fn world_sim<O: crate::fast::SimObserver + Clone, S: crate::fast::SelectDriver + Clone>(
+        &mut self,
+        base: &crate::fast::SimCore<O, S>,
+        rng: &mut u32,
+    ) -> crate::fast::SimCore<O, S> {
+        let n = self.rows.len();
+        debug_assert_eq!(base.deck_len(), n);
+        let mut b = base.clone();
+        if n >= 2 {
+            if self.row == 0 {
+                if self.block == 0 {
+                    if self.labels.is_empty() {
+                        for i in 0..n {
+                            self.labels.push(base.pool_card_at(1, i) as C);
+                        }
+                        self.labels.sort_unstable();
+                    }
+                    shuffle(&mut self.labels, rng);
+                    shuffle(&mut self.differences, rng);
+                }
+                shuffle(&mut self.rows, rng);
+                let difference = self.differences[self.block];
+                let at = self.columns.iter().position(|&d| d == difference).unwrap();
+                self.columns.swap(1, at);
+                shuffle(&mut self.columns[2..], rng);
+            }
+            let start = self.rows[self.row];
+            let wrap = n - start;
+            let mut deck = Vec::with_capacity(n);
+            for &offset in &self.columns {
+                let i = if offset < wrap { start + offset } else { offset - wrap };
+                deck.push(self.labels[i] as u16);
+            }
+            self.row += 1;
+            if self.row == n {
+                self.row = 0;
+                self.block += 1;
+                if self.block == n - 1 { self.block = 0; }
+            }
+            b.set_deck_order_and_rng(&deck, sample_u32(rng));
+        } else {
+            b.clear_future_deck_and_set_rng(sample_u32(rng));
+        }
         b
     }
 }

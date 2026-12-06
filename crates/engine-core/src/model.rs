@@ -136,6 +136,7 @@ impl StanceCounts {
         self.wire_extras.remove(key);
     }
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn exact_values(&self) -> Option<&[i32; 6]> {
         self.wire_extras.is_empty().then_some(&self.values)
     }
