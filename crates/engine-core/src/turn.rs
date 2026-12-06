@@ -579,10 +579,10 @@ impl Engine {
             consume_queue = std::mem::take(&mut self.x.phase_queue);
         }
         let master = self.pin_master();
-        let id = self.card(card).id();
-        let up = self.card(card).upgrade_count();
-        let row = master.card(id, up);
-        let resolved = master.card_effects(id, up);
+        let card_ref = self.card(card);
+        let form_idx = master.form_of(card_ref);
+        let row = form_idx.map_or(&Cell::Null, |fi| master.form_row(fi));
+        let resolved = form_idx.map_or(&Cell::Null, |fi| master.form_effects_at(fi));
         if row.is_null() || b(&resolved["error"]) {
             return Err(format!(
                 "cannot resolve card {}: {}",
@@ -637,7 +637,7 @@ impl Engine {
             let ambiguous = b(&custom["ambiguous"]);
             let mut grows = RootGrows::default();
             let repeats = self.take_effect_play_count_buff(card)?;
-            let roots = master.card_effect_views(s(&row["id"]), up);
+            let roots = master.card_effect_views_at(form_idx);
             if custom_mods.is_empty() && added.is_empty() {
                 self.execute_card_roots(card, gate, roots, repeats, effect_states)?;
             } else {

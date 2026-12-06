@@ -282,14 +282,23 @@ impl Engine {
     }
 
     // Row-driven grants have different grant-turn lifetimes from setup grants.
-    fn effect_status(&mut self, id: &str, value: i32, turns: i32, kind: &str, mut opts: Cell) -> R {
-        let is_item_grant = !self.x.using_drink
+    #[inline]
+    fn is_item_grant_now(&self) -> bool {
+        !self.x.using_drink
             && !self.x.in_turn_end
             && (self.x.scheduled_source.as_deref() == Some("item")
                 || (self.active_enchant().rule().from_item
                     && self.x.playing.is_none()
                     && !self.x.resolving_play_triggers
-                    && !self.x.in_play_card));
+                    && !self.x.in_play_card))
+    }
+    #[inline]
+    fn effect_known_status(&mut self, id: &str, value: i32, turns: i32, kind: StatusKind) -> R {
+        let item_grant = self.is_item_grant_now();
+        self.apply_known_status(id, value, turns, kind, item_grant)
+    }
+    fn effect_status(&mut self, id: &str, value: i32, turns: i32, kind: &str, mut opts: Cell) -> R {
+        let is_item_grant = self.is_item_grant_now();
         if is_item_grant {
             if opts.is_null() {
                 return self.apply_status_enchant(id, value, turns, kind, &ITEM_GRANT);
@@ -310,7 +319,7 @@ impl Engine {
     fn effect_reduce_stamina(&mut self, amount: i32) {
         let next = (self.stamina - amount).max(0);
         if next != self.stamina {
-            if self.status_turns("uplifting") > 0 {
+            if self.turns_k(StatusKind::uplifting) > 0 {
                 self.reduce_status_turns("uplifting", 1);
             }
             self.effect_set_stamina(next);
@@ -318,7 +327,7 @@ impl Engine {
     }
 
     fn effect_recover_stamina(&mut self, value: i32) {
-        if !self.has("staminaRecoverRestriction") {
+        if !self.has_k(StatusKind::staminaRecoverRestriction) {
             self.stamina = (self.stamina + value).min(self.max_stamina);
         }
     }
@@ -380,13 +389,13 @@ impl Engine {
 type Handler = fn(&mut Engine, EffectView<'_>, Option<C>) -> R;
 
 macro_rules! value_status {
-    ($kind:literal) => {
-        |ctx, e, _| ctx.effect_status(e.status(), e.v1(), e.turns(), $kind, Cell::Null)
+    ($kind:ident) => {
+        |ctx, e, _| ctx.effect_known_status(e.status(), e.v1(), e.turns(), StatusKind::$kind)
     };
 }
 macro_rules! turn_status {
-    ($kind:literal, $default:expr) => {
-        |ctx, e, _| ctx.effect_status(e.status(), 0, or(e.turns(), $default), $kind, Cell::Null)
+    ($kind:ident, $default:expr) => {
+        |ctx, e, _| ctx.effect_known_status(e.status(), 0, or(e.turns(), $default), StatusKind::$kind)
     };
 }
 
@@ -434,21 +443,21 @@ fn handler(ty: &str) -> Option<Handler> {
             ctx.effect_lessons((ctx.block as f32 * rate - EPS).ceil() as i32, e.raw_count())
         },
         "ExamLessonDependExamCardPlayAggressive" => |ctx, e, _| {
-            let before = ctx.status_value("enthusiastic");
+            let before = ctx.val_k(StatusKind::enthusiastic);
             ctx.effect_lessons(guarded_gain(before, e.v1()), e.count())?;
-            ctx.set_status_value("enthusiastic", retained(before, e.v2()), None);
+            ctx.set_val_k(StatusKind::enthusiastic, retained(before, e.v2()), None);
             Ok(())
         },
         "ExamLessonDependExamReview" => |ctx, e, _| {
-            let before = ctx.status_value("review");
+            let before = ctx.val_k(StatusKind::review);
             ctx.effect_lessons(guarded_gain(before, e.v1()), e.count())?;
             if e.v2() > 0 {
-                ctx.set_status_value("review", retained(before, e.v2()), None);
+                ctx.set_val_k(StatusKind::review, retained(before, e.v2()), None);
             }
             Ok(())
         },
         "ExamLessonDependParameterBuff" => |ctx, e, _| {
-            let before = ctx.status_turns("parameterBuff");
+            let before = ctx.turns_k(StatusKind::parameterBuff);
             if before > 0 {
                 ctx.effect_lessons(guarded_gain(before, e.v1()), e.count())?;
                 if e.v2() > 0 {
@@ -458,7 +467,7 @@ fn handler(ty: &str) -> Option<Handler> {
             Ok(())
         },
         "ExamMultipleLessonBuffLesson" => |ctx, e, _| {
-            let product = i64::from(e.v2()) * i64::from(ctx.status_value("concentration"));
+            let product = i64::from(e.v2()) * i64::from(ctx.val_k(StatusKind::concentration));
             let extra = (product as f32 * ctx.lesson_buff_multiple() / 1000.0).ceil() as i32;
             ctx.effect_lessons(e.v1() + extra, e.count())
         },
@@ -513,7 +522,7 @@ fn handler(ty: &str) -> Option<Handler> {
             ctx.add_block(ctx.calculate_add_block(gain(ctx.block_consumption_sum, e.v1()), 1.0))
         },
         "ExamBlockDependExamReview" => |ctx, e, _| {
-            ctx.add_block(ctx.calculate_add_block(gain(ctx.status_value("review"), e.v1()), 1.0))
+            ctx.add_block(ctx.calculate_add_block(gain(ctx.val_k(StatusKind::review), e.v1()), 1.0))
         },
 
         "ExamStaminaRecoverFix" => |ctx, e, _| {
@@ -543,26 +552,25 @@ fn handler(ty: &str) -> Option<Handler> {
         },
 
         // Scalar statuses and stance grants.
-        "ExamBlockAddDown" => turn_status!("blockAddDown", 1),
-        "ExamParameterBuff" => turn_status!("parameterBuff", 3),
-        "ExamParameterBuffAdditive" => value_status!("parameterBuffAdditive"),
-        "ExamParameterBuffAdditiveFix" => value_status!("parameterBuffAddFix"),
-        "ExamParameterBuffMultiplePerTurn" => turn_status!("parameterBuffPerTurn", 3),
-        "ExamStaminaConsumptionDown" => turn_status!("staminaConsumptionDown", 3),
+        "ExamBlockAddDown" => turn_status!(blockAddDown, 1),
+        "ExamParameterBuff" => turn_status!(parameterBuff, 3),
+        "ExamParameterBuffAdditive" => value_status!(parameterBuffAdditive),
+        "ExamParameterBuffAdditiveFix" => value_status!(parameterBuffAddFix),
+        "ExamParameterBuffMultiplePerTurn" => turn_status!(parameterBuffPerTurn, 3),
+        "ExamStaminaConsumptionDown" => turn_status!(staminaConsumptionDown, 3),
         "ExamStaminaConsumptionAdd" => |ctx, e, _| {
-            ctx.effect_status(
-                "staminaConsumptionAdd",
+            ctx.effect_known_status(
+                "",
                 0,
                 or(e.turns(), 1),
-                "staminaConsumptionAdd",
-                Cell::Null,
+                StatusKind::staminaConsumptionAdd,
             )
         },
-        "ExamStaminaConsumptionDownFix" => value_status!("staminaConsumptionDownFix"),
-        "ExamStaminaConsumptionAddFix" => value_status!("staminaConsumptionAddFix"),
-        "ExamBlockRestriction" => turn_status!("blockRestriction", 0),
-        "ExamStaminaRecoverRestriction" => turn_status!("staminaRecoverRestriction", 1),
-        "ExamBuffConsumptionAdd" => turn_status!("buffConsumptionAdd", 1),
+        "ExamStaminaConsumptionDownFix" => value_status!(staminaConsumptionDownFix),
+        "ExamStaminaConsumptionAddFix" => value_status!(staminaConsumptionAddFix),
+        "ExamBlockRestriction" => turn_status!(blockRestriction, 0),
+        "ExamStaminaRecoverRestriction" => turn_status!(staminaRecoverRestriction, 1),
+        "ExamBuffConsumptionAdd" => turn_status!(buffConsumptionAdd, 1),
         "ExamAntiDebuff" => |ctx, e, _| {
             ctx.effect_status(
                 e.status(),
@@ -573,40 +581,39 @@ fn handler(ty: &str) -> Option<Handler> {
             )
         },
         "ExamPlayableValueAdd" => |ctx, e, _| {
-            ctx.effect_status(
-                "playableValueAdd",
+            ctx.effect_known_status(
+                "",
                 e.count(),
                 1,
-                "playableValueAdd",
-                Cell::Null,
+                StatusKind::playableValueAdd,
             )
         },
-        "ExamFullPowerPointAdditive" => value_status!("fullPowerPointAdditive"),
-        "ExamFullPowerPointAdditiveFix" => value_status!("fullPowerPointAddFix"),
-        "ExamConcentrationLessonMultipleAdditive" => value_status!("concentrationLessonAdditive"),
-        "ExamFullPowerLessonMultipleAdditive" => value_status!("fullPowerLessonAdditive"),
-        "ExamLessonValueMultiple" => value_status!("lessonParameterMultiple"),
-        "ExamLessonValueMultipleDown" => value_status!("lessonMultipleDown"),
-        "ExamLessonBuffMultiple" => value_status!("lessonBuffMultiple"),
-        "ExamLessonBuffAdditive" => value_status!("lessonBuffAdditive"),
-        "ExamLessonBuffAdditiveFix" => value_status!("lessonBuffAddFix"),
-        "ExamReviewAdditive" => value_status!("reviewAdditive"),
-        "ExamReviewMultiple" => value_status!("reviewMultiple"),
-        "ExamEnthusiasticAdditive" => value_status!("enthusiasticAddFix"),
-        "ExamReviewCountAdd" => value_status!("reviewCountAdd"),
-        "ExamEnthusiasticMultiple" => value_status!("enthusiasticMultiple"),
+        "ExamFullPowerPointAdditive" => value_status!(fullPowerPointAdditive),
+        "ExamFullPowerPointAdditiveFix" => value_status!(fullPowerPointAddFix),
+        "ExamConcentrationLessonMultipleAdditive" => value_status!(concentrationLessonAdditive),
+        "ExamFullPowerLessonMultipleAdditive" => value_status!(fullPowerLessonAdditive),
+        "ExamLessonValueMultiple" => value_status!(lessonParameterMultiple),
+        "ExamLessonValueMultipleDown" => value_status!(lessonMultipleDown),
+        "ExamLessonBuffMultiple" => value_status!(lessonBuffMultiple),
+        "ExamLessonBuffAdditive" => value_status!(lessonBuffAdditive),
+        "ExamLessonBuffAdditiveFix" => value_status!(lessonBuffAddFix),
+        "ExamReviewAdditive" => value_status!(reviewAdditive),
+        "ExamReviewMultiple" => value_status!(reviewMultiple),
+        "ExamEnthusiasticAdditive" => value_status!(enthusiasticAddFix),
+        "ExamReviewCountAdd" => value_status!(reviewCountAdd),
+        "ExamEnthusiasticMultiple" => value_status!(enthusiasticMultiple),
         "ExamEnthusiasticTurnAdd" => |ctx, e, _| ctx.extend_enthusiastic_turns(e.v1()),
-        "ExamAggressiveAdditive" => value_status!("aggressiveAddMultiple"),
-        "ExamAggressiveAdditiveFix" => value_status!("aggressiveAddFix"),
-        "ExamGimmickParameterDebuff" => turn_status!("parameterDebuff", 0),
-        "ExamGimmickSlump" => turn_status!("slump", 0),
-        "ExamGimmickLessonDebuff" => value_status!("lessonDebuff"),
+        "ExamAggressiveAdditive" => value_status!(aggressiveAddMultiple),
+        "ExamAggressiveAdditiveFix" => value_status!(aggressiveAddFix),
+        "ExamGimmickParameterDebuff" => turn_status!(parameterDebuff, 0),
+        "ExamGimmickSlump" => turn_status!(slump, 0),
+        "ExamGimmickLessonDebuff" => value_status!(lessonDebuff),
         "ExamGimmickStartTurnCardDrawDown" => |ctx, e, _| {
-            ctx.effect_status(e.status(), e.v1(), or(e.turns(), 1), "drawDown", Cell::Null)
+            ctx.effect_known_status(e.status(), e.v1(), or(e.turns(), 1), StatusKind::drawDown)
         },
         "ExamLessonValueMultipleDependReviewOrAggressive" => |ctx, e, _| {
             let turns = or(e.turns(), 5);
-            ctx.effect_status("pride", turns, turns, "pride", Cell::Null)
+            ctx.effect_known_status("", turns, turns, StatusKind::pride)
         },
         "ExamSearchPlayCardStaminaConsumptionChange" => |ctx, e, _| {
             ctx.effect_status(

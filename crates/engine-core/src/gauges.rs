@@ -194,6 +194,26 @@ impl Engine {
                 | "stanceLockPreservation"
         )
     }
+    #[inline(always)]
+    pub(crate) fn has_k(&self, k: StatusKind) -> bool {
+        self.statuses.has_k(k)
+    }
+    #[inline(always)]
+    pub(crate) fn count_k(&self, k: StatusKind) -> i32 {
+        self.statuses.count_k(k)
+    }
+    #[inline(always)]
+    pub(crate) fn val_k(&self, k: StatusKind) -> i32 {
+        self.statuses.value_k(k)
+    }
+    #[inline(always)]
+    pub(crate) fn turns_k(&self, k: StatusKind) -> i32 {
+        self.statuses.turns_k(k)
+    }
+    #[inline(always)]
+    pub(crate) fn mult_k(&self, k: StatusKind, live: bool) -> f32 {
+        self.statuses.multiple_k(k, live)
+    }
     pub fn count_statuses(&self, k: &str) -> i32 {
         self.statuses.count(k)
     }
@@ -211,29 +231,59 @@ impl Engine {
             || self.x.in_turn_start
             || self.x.turn_start_stance_transition
     }
-    pub fn set_status_value(&mut self, k: &str, value: i32, turns: Option<i32>) {
-        if k == "playableValueAdd" {
-            if let Some(i) = self.statuses.iter().position(|x| x.is_kind(k)) {
-                self.statuses.update_kind(k, |rows| {
-                    if value <= 0 {
-                        rows.remove(i);
-                    } else {
-                        let x = &mut rows[i];
-                        x.set_value(value);
-                        if let Some(t) = turns {
-                            x.set_turns(t);
+    pub(crate) fn set_val_k(&mut self, k: StatusKind, value: i32, turns: Option<i32>) {
+        if k == StatusKind::playableValueAdd {
+            if self.has_k(k) {
+                if let Some(i) = self.statuses.iter().position(|x| x.is_k(k)) {
+                    self.statuses.update_k(k, |rows| {
+                        if value <= 0 {
+                            rows.remove(i);
+                        } else {
+                            let x = &mut rows[i];
+                            x.set_value(value);
+                            if let Some(t) = turns {
+                                x.set_turns(t);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             } else if value > 0 {
-                self.statuses.push(Status::new(
-                    k,
+                self.statuses.push(Status::new_k(
                     k,
                     value,
                     turns.unwrap_or(1),
                     Some(i64::from(self.turn)),
                 ));
             }
+            return;
+        }
+        let early = self.start_grant();
+        let turn = self.turn;
+        let dur = turns.unwrap_or(999);
+        if self.has_k(k) {
+            self.statuses.update_k(k, |rows| {
+                let mut old = 0;
+                let mut grant = None;
+                for x in rows.iter_mut() {
+                    if x.is_k(k) {
+                        old = x.value();
+                        x.set_value(0);
+                        grant = x.granted_turn_i64();
+                    }
+                }
+                if value > 0 && old <= 0 {
+                    grant = Some((turn - i32::from(early)) as i64);
+                }
+                rows.push(Status::new_k(k, value, dur, grant));
+            });
+        } else {
+            let grant = (value > 0).then(|| (turn - i32::from(early)) as i64);
+            self.statuses.push(Status::new_k(k, value, dur, grant));
+        }
+    }
+    pub fn set_status_value(&mut self, k: &str, value: i32, turns: Option<i32>) {
+        if let Some(kind) = StatusKind::parse(k) {
+            self.set_val_k(kind, value, turns);
             return;
         }
         let early = self.start_grant();
@@ -339,18 +389,7 @@ impl Engine {
         });
     }
     pub fn tick_statuses(&mut self) {
-        let turn = self.turn;
-        let ticks = |x: &Status| x.ticks_on_grant() || x.granted_turn() != turn;
-        let morphs = |x: &Status| x.is_kind("metamorphoseBefore") && x.turns() <= 0;
-        for x in self.statuses.from_first_mut(|x| ticks(x) || morphs(x)) {
-            if ticks(x) {
-                x.set_turns(x.turns() - 1);
-            }
-            if morphs(x) {
-                x.metamorphose();
-            }
-        }
-        self.statuses.retain(|x| x.turns() > 0);
+        self.statuses.tick_and_retain(self.turn);
     }
     pub fn recover_debuffs(&mut self, amount: i32) -> i32 {
         let mut removed = 0;
@@ -366,11 +405,11 @@ impl Engine {
         removed
     }
     pub fn debuff_blocks(&self) -> i64 {
-        if self.count_statuses("antiDebuff") == 0 { return 0; }
+        if self.count_k(StatusKind::antiDebuff) == 0 { return 0; }
         self.statuses.iter().map(Status::debuff_blocks).sum()
     }
     pub fn try_block_debuff(&mut self, _kind: &str, _id: &str) -> bool {
-        if self.count_statuses("antiDebuff") == 0 {
+        if self.count_k(StatusKind::antiDebuff) == 0 {
             return false;
         }
         if let Some((i, stock)) = self.statuses.iter().enumerate().find_map(|(i, row)| {
@@ -378,7 +417,7 @@ impl Engine {
             (stock != 0).then_some((i, stock))
         }) {
             let uses = stock - 1;
-            self.statuses.update_kind("antiDebuff", |rows| {
+            self.statuses.update_k(StatusKind::antiDebuff, |rows| {
                 if uses == 0 {
                     rows.remove(i);
                 } else {
@@ -404,6 +443,136 @@ impl Engine {
         }
         changed
     }
+    pub(crate) fn apply_known_status(
+        &mut self,
+        id: &str,
+        value: i32,
+        turns: i32,
+        kind: StatusKind,
+        item_grant: bool,
+    ) -> R {
+        let (amount, raw) = if id.is_empty() {
+            (value, turns)
+        } else {
+            let row = self.master.enchant(id);
+            if row.is_null() {
+                (value, turns)
+            } else {
+                let a = nz(value, nz(field(row, "effectValue1"), field(row, "value")));
+                let r = if turns != 0 || kind == StatusKind::parameterBuff {
+                    turns
+                } else {
+                    nz(field(row, "effectTurn"), field(row, "turn"))
+                };
+                (a, r)
+            }
+        };
+        let mut duration = if raw > 0 || (raw == 0 && kind == StatusKind::parameterBuff) {
+            raw
+        } else {
+            999
+        };
+        if kind == StatusKind::playableValueAdd {
+            self.playable_value_add_add(amount, &Cell::Null);
+            return Ok(());
+        }
+        if kind.is_debuff() && self.try_block_debuff(kind.name(), id) {
+            return Ok(());
+        }
+        match kind {
+            StatusKind::parameterBuff
+            | StatusKind::parameterBuffPerTurn
+            | StatusKind::staminaConsumptionDown
+            | StatusKind::staminaConsumptionAdd
+            | StatusKind::blockRestriction
+            | StatusKind::stanceLock
+            | StatusKind::cardPlayLimit => {
+                if duration < 900 {
+                    if kind == StatusKind::parameterBuff {
+                        duration = ceil(
+                            ((self.val_k(StatusKind::parameterBuffAddFix)
+                                + self.metamorphose_buff_add())
+                                as f32
+                                + duration as f32)
+                                * self.mult_k(StatusKind::parameterBuffAdditive, false),
+                        )
+                        .max(0);
+                    } else if kind == StatusKind::parameterBuffPerTurn {
+                        duration = (duration + self.metamorphose_buff_add()).max(0);
+                    }
+                }
+                if duration == 0 {
+                    return Ok(());
+                }
+                if self.statuses.update_first_k(
+                    kind,
+                    |x| {
+                        x.is_k(kind)
+                            && if kind == StatusKind::cardPlayLimit {
+                                x.matches_search_id(&Cell::Null)
+                            } else {
+                                x.turns() > 0
+                            }
+                    },
+                    |x| x.set_turns(x.turns() + duration),
+                ) {
+                    if kind == StatusKind::parameterBuff && !item_grant {
+                        self.fire_status_change_triggers("parameter_buff", duration)?;
+                    }
+                    return Ok(());
+                }
+            }
+            StatusKind::enthusiasticAddFix | StatusKind::fullPowerPointAdditive => {
+                if self.statuses.update_first_k(
+                    kind,
+                    |x| x.is_k(kind) && x.turns() == duration,
+                    |x| x.set_value(x.value() + amount),
+                ) {
+                    return Ok(());
+                }
+            }
+            StatusKind::lessonBuffMultiple
+            | StatusKind::reviewMultiple
+            | StatusKind::reviewAdditive
+            | StatusKind::enthusiasticMultiple
+            | StatusKind::reviewCountAdd
+            | StatusKind::aggressiveAddMultiple
+            | StatusKind::lessonBuffAddFix
+            | StatusKind::lessonBuffAdditive
+            | StatusKind::aggressiveAddFix
+            | StatusKind::fullPowerLessonAdditive
+            | StatusKind::concentrationLessonAdditive
+            | StatusKind::lessonParameterMultiple => {
+                if self.statuses.update_last_k(
+                    kind,
+                    |x| {
+                        x.is_k(kind)
+                            && (x.turns() == duration || (x.turns() >= 900 && duration >= 900))
+                    },
+                    |x| x.set_value(x.value() + amount),
+                ) {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        let mut status = if id.is_empty() || id == kind.name() {
+            Status::new_k(kind, amount, duration, Some(i64::from(self.turn)))
+        } else {
+            Status::new(id, kind.name(), amount, duration, Some(i64::from(self.turn)))
+        };
+        if self.start_grant() {
+            status.mark_turn_start();
+        }
+        if item_grant {
+            status.mark_item_grant();
+        }
+        self.statuses.push(status);
+        if kind == StatusKind::parameterBuff && !item_grant {
+            self.fire_status_change_triggers("parameter_buff", duration)?;
+        }
+        Ok(())
+    }
     pub fn apply_status_enchant(
         &mut self,
         id: &str,
@@ -412,11 +581,10 @@ impl Engine {
         hint: &str,
         extra: &Cell,
     ) -> R {
-        let row = self.master.row("ProduceExamStatusEnchant", id);
-        let row = if row.is_null() {
-            self.master.row("ProduceCardStatusEnchant", id)
+        let row = if id.is_empty() || id == hint {
+            &Cell::Null
         } else {
-            row
+            self.master.enchant(id)
         };
         let derived;
         let k = if hint.is_empty() {
@@ -569,19 +737,19 @@ impl Engine {
     }
     pub fn spend_playable_value_add(&mut self, amount: i32) -> bool {
         let mut left = amount.max(0);
-        if left > 0 && self.has("playableValueAdd") {
-            self.statuses.update_kind("playableValueAdd", |rows| {
+        if left > 0 && self.has_k(StatusKind::playableValueAdd) {
+            self.statuses.update_k(StatusKind::playableValueAdd, |rows| {
                 for x in rows.iter_mut().rev() {
                     if left <= 0 {
                         break;
                     }
-                    if x.is_kind("playableValueAdd") {
+                    if x.is_k(StatusKind::playableValueAdd) {
                         let take = left.min(x.value());
                         x.set_value(x.value() + -take);
                         left -= take;
                     }
                 }
-                rows.retain(|x| !x.is_kind("playableValueAdd") || x.value() > 0);
+                rows.retain(|x| !x.is_k(StatusKind::playableValueAdd) || x.value() > 0);
             });
         }
         left <= 0
@@ -616,13 +784,11 @@ impl Engine {
         if add == 0 {
             return;
         }
-        if self.has("playableValueAdd")
-            && self.statuses.update_first_of_kind(
-                "playableValueAdd",
-                |x| x.is_kind("playableValueAdd") && x.value() > 0,
-                |x| x.set_value(x.value() + add),
-            )
-        {
+        if self.statuses.update_first_k(
+            StatusKind::playableValueAdd,
+            |x| x.is_k(StatusKind::playableValueAdd) && x.value() > 0,
+            |x| x.set_value(x.value() + add),
+        ) {
             return;
         }
         let early = self.x.turn_start_stance_transition
@@ -630,11 +796,11 @@ impl Engine {
             || self.x.in_turn_start_sequence
             || self.x.in_turn_boundary
             || b(&opts["turnStartGrant"]);
-        self.set_status_value("playableValueAdd", add, Some(1));
+        self.set_val_k(StatusKind::playableValueAdd, add, Some(1));
         if early {
-            self.statuses.update_first_of_kind(
-                "playableValueAdd",
-                |x| x.is_kind("playableValueAdd"),
+            self.statuses.update_first_k(
+                StatusKind::playableValueAdd,
+                |x| x.is_k(StatusKind::playableValueAdd),
                 |x| x.mark_turn_start(),
             );
         }
@@ -642,56 +808,61 @@ impl Engine {
     pub fn playable_this_turn(&self) -> i32 {
         self.play_count
             + (self.play_per_turn - self.base_plays_spent).max(0)
-            + self.status_value("playableValueAdd")
+            + self.val_k(StatusKind::playableValueAdd)
     }
     pub fn status_additive_multiple(&self, k: &str) -> f32 {
         self.statuses.multiple(k, false)
     }
-    fn live_multiple(&self, k: &str) -> f32 {
-        self.statuses.multiple(k, true)
-    }
+    #[inline]
     pub fn lesson_buff_multiple(&self) -> f32 {
-        self.live_multiple("lessonBuffMultiple")
+        self.mult_k(StatusKind::lessonBuffMultiple, true)
     }
+    #[inline]
     pub fn lesson_add_multiple(&self) -> f32 {
-        self.status_additive_multiple("lessonParameterMultiple")
+        self.mult_k(StatusKind::lessonParameterMultiple, false)
     }
+    #[inline]
     pub fn lesson_add_multiple_down(&self) -> f32 {
-        p(self.status_value("lessonMultipleDown"))
+        p(self.val_k(StatusKind::lessonMultipleDown))
     }
+    #[inline]
     pub fn aggressive_add_multiple(&self) -> f32 {
-        self.status_additive_multiple("aggressiveAddMultiple")
+        self.mult_k(StatusKind::aggressiveAddMultiple, false)
     }
+    #[inline]
     pub fn review_additive_multiple(&self) -> f32 {
-        self.status_additive_multiple("reviewAdditive")
+        self.mult_k(StatusKind::reviewAdditive, false)
     }
+    #[inline]
     pub fn concentration_additive_multiple(&self) -> f32 {
-        self.status_additive_multiple("lessonBuffAdditive")
+        self.mult_k(StatusKind::lessonBuffAdditive, false)
     }
+    #[inline]
     pub fn full_power_point_additive_multiple(&self) -> f32 {
-        self.status_additive_multiple("fullPowerPointAdditive")
+        self.mult_k(StatusKind::fullPowerPointAdditive, false)
     }
+    #[inline]
     pub fn metamorphose_buff_add(&self) -> i32 {
-        if self.has("metamorphoseBefore") {
+        if self.has_k(StatusKind::metamorphoseBefore) {
             self.config.settings.metamorphose_before_buff_value_add
-        } else if self.has("metamorphoseAfter") {
+        } else if self.has_k(StatusKind::metamorphoseAfter) {
             -self.config.settings.metamorphose_after_buff_value_reduce
         } else {
             0
         }
     }
     pub fn calculate_add_block(&self, value: i32, rate: f32) -> i32 {
-        if value < 1 || self.has("blockRestriction") {
+        if value < 1 || self.has_k(StatusKind::blockRestriction) {
             return 0;
         }
-        let eag = self.status_value("enthusiastic") - self.x.deferred_aggressive;
+        let eag = self.val_k(StatusKind::enthusiastic) - self.x.deferred_aggressive;
         let mut add = value + ceil(eag as f32 * rate);
-        if add > 0 && !self.has("blockAddDownRestriction") {
+        if add > 0 && !self.has_k(StatusKind::blockAddDownRestriction) {
             let down = self.config.settings.block_add_down_permil;
-            if down != 0 && self.has("blockAddDown") {
+            if down != 0 && self.has_k(StatusKind::blockAddDown) {
                 add -= (add as f32 * ((1000.0 - down as f32) / 1000.0) + EPS).floor() as i32;
             }
-            add -= self.status_value("blockAddDownFix").max(0);
+            add -= self.val_k(StatusKind::blockAddDownFix).max(0);
         }
         add.max(0)
     }
@@ -749,12 +920,12 @@ impl Engine {
     }
     pub fn add_aggressive(&mut self, v: i32) -> R {
         let add = ceil(
-            (self.status_value("aggressiveAddFix") as f32 + v as f32)
+            (self.val_k(StatusKind::aggressiveAddFix) as f32 + v as f32)
                 * self.aggressive_add_multiple(),
         );
-        self.set_status_value(
-            "enthusiastic",
-            (self.status_value("enthusiastic") + add).max(0),
+        self.set_val_k(
+            StatusKind::enthusiastic,
+            (self.val_k(StatusKind::enthusiastic) + add).max(0),
             None,
         );
         self.note_batch_aggressive(v, add);
@@ -767,8 +938,8 @@ impl Engine {
         if v <= 0 {
             return 0;
         }
-        let before = self.status_value("enthusiastic");
-        self.set_status_value("enthusiastic", (before - v).max(0), None);
+        let before = self.val_k(StatusKind::enthusiastic);
+        self.set_val_k(StatusKind::enthusiastic, (before - v).max(0), None);
         v.min(before)
     }
     pub fn add_enthusiastic(&mut self, v: i32, opts: &Cell) -> R {
@@ -776,11 +947,11 @@ impl Engine {
             v
         } else {
             let flat = v as f32
-                + self.status_value("enthusiasticAddFix") as f32
-                + self.status_value("aggressiveAddFix") as f32;
+                + self.val_k(StatusKind::enthusiasticAddFix) as f32
+                + self.val_k(StatusKind::aggressiveAddFix) as f32;
             ceil(
-                flat * (self.status_additive_multiple("enthusiasticMultiple")
-                    + p(self.status_value("aggressiveAddMultiple"))),
+                flat * (self.mult_k(StatusKind::enthusiasticMultiple, false)
+                    + p(self.val_k(StatusKind::aggressiveAddMultiple))),
             )
         };
         if add != 0 {
@@ -788,9 +959,9 @@ impl Engine {
                 self.gimmick_enthusiastic += add;
                 self.gimmick_zeal += add;
             } else {
-                self.set_status_value(
-                    "enthusiastic",
-                    (self.status_value("enthusiastic") + add).max(0),
+                self.set_val_k(
+                    StatusKind::enthusiastic,
+                    (self.val_k(StatusKind::enthusiastic) + add).max(0),
                     None,
                 );
                 self.note_batch_aggressive(v, add);
@@ -806,11 +977,11 @@ impl Engine {
             v
         } else {
             ceil(
-                (self.status_value("reviewAddFix") as f32 + v as f32)
+                (self.val_k(StatusKind::reviewAddFix) as f32 + v as f32)
                     * self.review_additive_multiple(),
             )
         };
-        self.set_status_value("review", (self.status_value("review") + add).max(0), None);
+        self.set_val_k(StatusKind::review, (self.val_k(StatusKind::review) + add).max(0), None);
         if add > 0 {
             self.fire_status_change_triggers("review", add)?;
         }
@@ -824,21 +995,21 @@ impl Engine {
     pub fn add_concentration(&mut self, v: i32) -> R {
         let operand = v + self.metamorphose_buff_add();
         let add = ceil(
-            (self.status_value("lessonBuffAddFix") as f32 + operand as f32)
+            (self.val_k(StatusKind::lessonBuffAddFix) as f32 + operand as f32)
                 * self.concentration_additive_multiple(),
         )
         .max(0);
         self.add_concentration_skip_modifiers(add)
     }
     pub fn add_concentration_skip_modifiers(&mut self, add: i32) -> R {
-        self.set_concentration(self.status_value("concentration") + add);
+        self.set_concentration(self.val_k(StatusKind::concentration) + add);
         if add > 0 {
             self.fire_status_change_triggers("lesson_buff", add)?;
         }
         Ok(())
     }
     pub fn set_concentration(&mut self, v: i32) {
-        self.set_status_value("concentration", v.max(0), None)
+        self.set_val_k(StatusKind::concentration, v.max(0), None)
     }
     pub fn flush_concentration(&mut self) {
         if let Some(value) = self.x.pending_concentration.take() {
@@ -847,7 +1018,7 @@ impl Engine {
     }
     pub fn add_full_power_point(&mut self, v: i32) -> R {
         let gain = ceil(
-            (self.status_value("fullPowerPointAddFix") as f32 + v as f32)
+            (self.val_k(StatusKind::fullPowerPointAddFix) as f32 + v as f32)
                 * self.full_power_point_additive_multiple(),
         );
         let before = self.full_power_point;
@@ -1020,8 +1191,8 @@ impl Engine {
     }
     fn stance_additive(&self) -> i32 {
         match self.stance.ty {
-            1 => self.status_value("concentrationLessonAdditive"),
-            3 => self.status_value("fullPowerLessonAdditive"),
+            1 => self.val_k(StatusKind::concentrationLessonAdditive),
+            3 => self.val_k(StatusKind::fullPowerLessonAdditive),
             _ => 0,
         }
     }
@@ -1042,14 +1213,14 @@ impl Engine {
                     .lesson_value_multiple_depend_review_or_aggressive_max_permil,
                 500,
             ),
-            self.status_value("review")
-                .min(self.status_value("enthusiastic")),
+            self.val_k(StatusKind::review)
+                .min(self.val_k(StatusKind::enthusiastic)),
         )
     }
     pub fn lesson_permil(&self) -> i32 {
-        let mut v = 1000 + self.status_value("lessonParameterMultiple")
-            - self.status_value("lessonMultipleDown");
-        if self.has("pride") {
+        let mut v = 1000 + self.val_k(StatusKind::lessonParameterMultiple)
+            - self.val_k(StatusKind::lessonMultipleDown);
+        if self.has_k(StatusKind::pride) {
             let (per, cap, g) = self.pride_settings();
             v += (g * per).min(cap);
         }
@@ -1057,10 +1228,10 @@ impl Engine {
     }
     pub fn parameter_multiplier(&self) -> f32 {
         let mut m = 1000;
-        if self.has("parameterBuff") {
+        if self.has_k(StatusKind::parameterBuff) {
             m = self.config.settings.parameter_buff_permil;
-            if self.has("parameterBuffPerTurn") {
-                m += self.status_turns("parameterBuff")
+            if self.has_k(StatusKind::parameterBuffPerTurn) {
+                m += self.turns_k(StatusKind::parameterBuff)
                     * self.config.settings.parameter_buff_multiple_per_turn_permil;
             }
         }
@@ -1148,11 +1319,11 @@ impl Engine {
         }
     }
     pub fn is_card_play_restricted(&self, c: C) -> R<bool> {
-        if !self.has("cardPlayLimit") {
+        if !self.has_k(StatusKind::cardPlayLimit) {
             return Ok(false);
         }
         for x in &self.statuses {
-            if x.is_kind("cardPlayLimit") {
+            if x.is_k(StatusKind::cardPlayLimit) {
                 let id = x.search_id();
                 let search = self.master.search_view(id);
                 if search.row.is_null() {
@@ -1180,13 +1351,13 @@ impl Engine {
         Ok(gain)
     }
     pub fn review_payout_amount(&self) -> i32 {
-        let v = self.status_value("review");
+        let v = self.val_k(StatusKind::review);
         if v <= 0 {
             return 0;
         }
         self.ceil_permil(
             self.calculate_adding_parameter(
-                ceil(v as f32 * self.live_multiple("reviewMultiple")),
+                ceil(v as f32 * self.mult_k(StatusKind::reviewMultiple, true)),
                 &Cell::Null,
             ),
             self.permil_for_turn(self.turn),
@@ -1199,22 +1370,22 @@ impl Engine {
         if opts.fixed {
             return v;
         }
-        if self.has("slump") {
+        if self.has_k(StatusKind::slump) {
             return 0;
         }
         let mut buff = 1.0;
-        if self.has("parameterBuff") {
+        if self.has_k(StatusKind::parameterBuff) {
             buff = p(self.config.settings.parameter_buff_permil) - 1.0;
-            if self.has("parameterBuffPerTurn") {
+            if self.has_k(StatusKind::parameterBuffPerTurn) {
                 buff += p(self.config.settings.parameter_buff_multiple_per_turn_permil
-                    * self.status_turns("parameterBuff"));
+                    * self.turns_k(StatusKind::parameterBuff));
             }
             if let Some(scale) = opts.parameter_buff_scale {
                 buff *= scale;
             }
             buff += 1.0;
         }
-        let debuff = if self.has("parameterDebuff") {
+        let debuff = if self.has_k(StatusKind::parameterDebuff) {
             p(self.config.settings.gimmick_parameter_debuff_permil)
         } else {
             1.0
@@ -1223,26 +1394,30 @@ impl Engine {
         let value_add = if src == self.x.playing && !self.x.non_lesson_source {
             src.map_or(0, |c| {
                 let card = self.card(c);
-                grow_sum(card.lesson_value_add(), card.added_grows(), "LessonAdd")
+                if card.added_grows().is_empty() {
+                    card.lesson_value_add()
+                } else {
+                    grow_sum(card.lesson_value_add(), card.added_grows(), "LessonAdd")
+                }
             })
         } else {
             0
         };
-        let mut zeal = self.status_value("zeal");
+        let mut zeal = self.val_k(StatusKind::zeal);
         if !opts.ignore_gimmick_zeal {
             zeal += self.gimmick_zeal;
         }
         if let Some(scale) = opts.enthusiastic_scale {
             zeal = ceil(zeal as f32 * scale)
         }
-        let base = (ceil(self.status_value("concentration") as f32 * self.lesson_buff_multiple())
+        let base = (ceil(self.val_k(StatusKind::concentration) as f32 * self.lesson_buff_multiple())
             as i64
             + zeal as i64
-            - self.status_value("lessonDebuff") as i64
+            - self.val_k(StatusKind::lessonDebuff) as i64
             + v as i64
             + value_add as i64)
             .max(0) as f32;
-        let pride = if self.has("pride") {
+        let pride = if self.has_k(StatusKind::pride) {
             let (per, cap, g) = self.pride_settings();
             p(cap).min(p(per) * g as f32)
         } else {
@@ -1261,13 +1436,13 @@ impl Engine {
         };
         let mut prod =
             base * buff * debuff * (pride + self.lesson_add_multiple()) * down_guard * stance;
-        if self.has("metamorphoseBefore") {
+        if self.has_k(StatusKind::metamorphoseBefore) {
             prod *= p(1000
                 - self
                     .config
                     .settings
                     .metamorphose_before_parameter_down_permil);
-        } else if self.has("metamorphoseAfter") {
+        } else if self.has_k(StatusKind::metamorphoseAfter) {
             prod *= p(1000 + self.config.settings.metamorphose_after_parameter_up_permil);
         }
         ceil(prod - EPS)

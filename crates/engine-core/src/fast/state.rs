@@ -1,0 +1,1187 @@
+//! Compact, zero-allocation, flat `FastState` & `FastEngine` (~5 KB total, ~1.5 KB active copy).
+use super::master::*;
+use crate::enchant_state::{EffectBinding, EnchantEffect};
+use crate::master::ClauseKind;
+use crate::status::Kind as StatusKind;
+use crate::{arr, b, n, s, Engine, Master};
+use std::sync::Arc;
+
+pub(crate) const MAX_CARDS: usize = 64;
+pub(crate) const MAX_LAYERS: usize = 48;
+pub(crate) const MAX_ENCHANTS: usize = 48;
+pub(crate) const MAX_SCHED: usize = 16;
+pub(crate) const MAX_DRINKS: usize = 8;
+
+pub(crate) const CARD_HOLD_RELEASE: u8 = 1 << 0;
+pub(crate) const CARD_UPGRADED: u8 = 1 << 1;
+pub(crate) const CARD_ENCORE_REG: u8 = 1 << 2;
+pub(crate) const CARD_HAS_SUPPORT: u8 = 1 << 3;
+pub(crate) const CARD_HAS_CUSTOM_PLAYS: u8 = 1 << 4;
+pub(crate) const CARD_HAS_CUST_MOD: u8 = 1 << 5;
+pub(crate) const CARD_INITIAL_GROW: u8 = 1 << 6;
+pub(crate) const CARD_HAS_SEARCH_GROW: u8 = 1 << 7;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FastCard {
+    pub form_idx: u16,
+    pub base_up: i8,      // -1 if unset
+    pub up: i8,
+    pub effect_levels: i8,
+    pub cust_count: i8,
+    pub move_used_turn: i8, // -1 if unused
+    pub flags: u8,
+    pub lesson_val_add: i16,
+    pub lesson_hit_add: i8,
+    pub cost_custom_delta: i16,
+    pub cost_pen_custom_reduce: i16,
+    pub cost_stam_delta: i8, // negative = reduce, positive = add
+    pub cost_pen_reduce: i8,
+    pub cost_review_reduce: i8,
+    pub cost_conc_reduce: i8,
+    pub cost_aggr_reduce: i8,
+    pub cost_good_reduce: i8,
+    pub cost_excl_reduce: i8,
+    pub cost_fpp_delta: i8,
+    pub block_add: i16,
+    pub review_add: i16,
+    pub aggr_add: i16,
+    pub conc_add: i16,
+    pub fpp_add: i16,
+    pub dep_block_add: i16,
+    pub dep_review_add: i16,
+    pub dep_aggr_add: i16,
+    pub dur_param_delta: i8,
+    pub dur_pt_delta: i8,
+    pub dur_stam_down_delta: i8,
+    pub dur_stam_add_delta: i8,
+    pub play_trigger_override: u16,
+    pub play_move_override: MovePos,
+    pub custom_plays_start: u16,
+    pub custom_plays_len: u8,
+    pub support_len: u8,
+    pub support_ids: [u8; 4],
+    pub growth_enchant: u16, // NONE16 if none
+    pub grown_slot: u8,      // index into FastRound::grown_cards, NONE8 if none
+}
+
+impl Default for FastCard {
+    fn default() -> Self {
+        Self {
+            form_idx: NONE16,
+            base_up: -1,
+            up: 0,
+            effect_levels: 0,
+            cust_count: 0,
+            move_used_turn: -1,
+            flags: 0,
+            lesson_val_add: 0,
+            lesson_hit_add: 0,
+            cost_custom_delta: 0,
+            cost_pen_custom_reduce: 0,
+            cost_stam_delta: 0,
+            cost_pen_reduce: 0,
+            cost_review_reduce: 0,
+            cost_conc_reduce: 0,
+            cost_aggr_reduce: 0,
+            cost_good_reduce: 0,
+            cost_excl_reduce: 0,
+            cost_fpp_delta: 0,
+            block_add: 0,
+            review_add: 0,
+            aggr_add: 0,
+            conc_add: 0,
+            fpp_add: 0,
+            dep_block_add: 0,
+            dep_review_add: 0,
+            dep_aggr_add: 0,
+            dur_param_delta: 0,
+            dur_pt_delta: 0,
+            dur_stam_down_delta: 0,
+            dur_stam_add_delta: 0,
+            play_trigger_override: NONE16,
+            play_move_override: MovePos::Default,
+            custom_plays_start: 0,
+            custom_plays_len: 0,
+            support_len: 0,
+            support_ids: [0; 4],
+            growth_enchant: NONE16,
+            grown_slot: NONE8,
+        }
+    }
+}
+
+pub(crate) const LAYER_TICK_ON_GRANT: u8 = 1 << 0; // turnStartGrant | itemGrant
+pub(crate) const LAYER_USES_TRUTHY: u8 = 1 << 1;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastLayer {
+    pub kind: u8, // StatusKind as u8
+    pub flags: u8,
+    pub search_idx: u16,
+    pub value: i32,
+    pub turns: i16,
+    pub grant_turn: i16,
+    pub uses: i16,
+    pub used: i16,
+}
+
+pub(crate) const ENC_FROM_ITEM: u8 = 1 << 0;
+pub(crate) const ENC_FROM_DRINK: u8 = 1 << 1;
+pub(crate) const ENC_ENCORE: u8 = 1 << 2;
+pub(crate) const ENC_PENDING: u8 = 1 << 3;
+pub(crate) const ENC_IS_OPENING: u8 = 1 << 4; // def_idx indexes FastRound::opening_enchants instead of FastMaster::enchants
+pub(crate) const ENC_CARD_PROVIDED: u8 = 1 << 5;
+pub(crate) const ENC_DEAD: u8 = 1 << 6;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FastEnchant {
+    pub def_idx: u16,
+    pub phase: u8,
+    pub flags: u8,
+    pub owner_card: u8, // NONE8 if none
+    pub per_turn_limit: i8,
+    pub charges: i16, // -1 = unlimited
+    pub count: i16,
+    pub reg_turn: i16,
+    pub fired_turn: i16,
+    pub fired_this_turn: i8,
+    pub count_turn: i8,      // -1 if unset
+    pub last_start_turn: i8, // -1 if unset
+    pub expires_turn: i16,   // i16::MAX if never
+    pub fire_turns_mask: u32, // 0 = all turns allowed
+}
+
+impl Default for FastEnchant {
+    fn default() -> Self {
+        Self {
+            def_idx: NONE16,
+            phase: PhaseKind::Other as u8,
+            flags: ENC_DEAD,
+            owner_card: NONE8,
+            per_turn_limit: 0,
+            charges: -1,
+            count: 0,
+            reg_turn: 0,
+            fired_turn: -1,
+            fired_this_turn: 0,
+            count_turn: -1,
+            last_start_turn: -1,
+            expires_turn: i16::MAX,
+            fire_turns_mask: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastSched {
+    pub at_turn: i16,
+    pub phase: u8, // 0=turnStart, 1=turnEnd
+    pub src: u8,   // 0=none, 1=item, 2=gimmick
+    pub effect_idx: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastDrink {
+    pub uses: i8,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastGate {
+    pub stance_ty: i8,
+    pub stance_step: i8,
+    pub block: i32,
+    pub stamina: i32,
+    pub review: i32,
+    pub concentration: i32,
+    pub enthusiastic: i32,
+    pub full_power_point: i32,
+    pub parameter_buff: i32,
+    pub parameter_buff_per_turn: i32,
+}
+
+/// Flat, zero-heap simulation state. All hot gauges live directly in scalars;
+/// timed/multi-layer buffs live in a tiny contiguous `[FastLayer; 48]` buffer.
+#[repr(C)]
+#[derive(Clone)]
+pub(crate) struct FastState {
+    // --- Core scalars ---
+    pub turn: i32,
+    pub limit_turn: i32,
+    pub limit_border: i32,
+    pub play_count: i32,
+    pub play_per_turn: i32,
+    pub draw_per_turn: i32,
+    pub max_stamina: i32,
+    pub stamina: i32,
+    pub block: i32,
+    pub judge_parameter: i32,
+    pub turn_score: i32,
+    pub full_power_point: i32,
+    pub full_power_point_sum: i32,
+    pub total_consume_stamina: i32,
+    pub block_consumption_sum: i32,
+    pub review_consumption_sum: i32,
+    pub concentration_consumption_sum: i32,
+    pub gimmick_enthusiastic: i32,
+    pub gimmick_zeal: i32,
+    pub base_plays_spent: i32,
+    pub boundary_card_score: i32,
+    pub rng: u32,
+    pub stance_ty: i8,
+    pub stance_step: i8,
+    pub auto_end_turn: bool,
+    pub unsupported: bool,
+    pub strict_select_replay: bool,
+    pub stance_counts: [i16; 6], // conc, pres, fp, overPres, total, cardDriven
+    pub param: [i32; 3],
+    pub score_by_attr: [i32; 3],
+    pub played_len: u16,
+    pub last_played_card: u8,
+    pub n_drinks: u8,
+    pub drinks: [FastDrink; MAX_DRINKS],
+
+    // --- Direct scalar gauges (fast-path mirrors for zero-scan reads!) ---
+    pub concentration: i32,
+    pub review: i32,
+    pub review_grant_turn: i16,
+    pub aggressive: i32, // enthusiastic
+    pub playable_add: i16,
+    pub playable_add_tick: bool,
+    pub playable_add_grant: i16,
+
+    // --- Status presence bitmask (bit k = at least one layer of Kind k) ---
+    pub layer_mask: u64,
+    pub n_layers: u8,
+
+    // --- Pools (inline byte arrays, card handle = u8) ---
+    pub hand_len: u8,
+    pub deck_len: u8,
+    pub grave_len: u8,
+    pub lost_len: u8,
+    pub hold_len: u8,
+    pub hand: [u8; 16],
+    pub hold: [u8; 16],
+    pub deck: [u8; MAX_CARDS],
+    pub grave: [u8; MAX_CARDS],
+    pub lost: [u8; MAX_CARDS],
+
+    // --- Gimmicks & turn support tracking ---
+    pub gimmick_done: u16,
+    pub gimmick_turn_fired: u16,
+    pub gimmick_uses: [i8; 16],
+    pub turn_used_supports: u16,
+
+    // --- Execution context flags & transient scratch ---
+    pub active_enchant: u8, // NONE8 if none
+    pub playing: u8,        // NONE8 if none
+    pub effect_source_card: u8,
+    pub deferred_aggressive: i32,
+    pub batch_aggressive: i32,
+    pub batch_depth: i8,
+    pub defer_score_limit: bool,
+    pub aggressive_pending: bool,
+    pub in_aggressive_dispatch: bool,
+    pub in_play_card: bool,
+    pub in_turn_boundary: bool,
+    pub in_turn_end: bool,
+    pub in_turn_start: bool,
+    pub in_turn_start_seq: bool,
+    pub in_gimmick: bool,
+    pub in_scheduled: bool,
+    pub in_status_change: bool,
+    pub using_drink: bool,
+    pub auto_ended: bool,
+    pub non_lesson_source: bool,
+    pub effect_stamina_reduced: bool,
+    pub resolving_play_triggers: bool,
+    pub suppress_boundary_fp_exit: bool,
+    pub turn_start_stance_trans: bool,
+    pub scheduled_src: u8, // 0=none, 1=item, 2=gimmick
+    pub turn_start_limit_turn: i16, // -1 if none
+    pub fp_payout_paid_turn: i16,   // -1 if none
+    pub pending_conc: i32,          // i32::MIN if none
+    pub effect_stance_ty: i8,       // -1 if none
+    pub effect_stance_step: i8,
+    pub eg_block: i32,              // i32::MIN if none
+    pub eg_conc: i32,
+    pub eg_aggr: i32,
+    pub eg_fpp: i32,
+    pub eg_review: i32,
+    pub pre_pay_stamina: i32,
+    pub pending_arrivals_len: u8,
+    pub pending_arrivals: [u8; 16],
+    pub phase_queue_len: u8,
+    pub phase_queue: [u8; MAX_ENCHANTS],
+    pub deferred_after_len: u8,
+    pub deferred_after: [(u8, u16); 16],
+    pub force_play_len: u8,
+    pub force_plays: [(u8, u8); 16], // (card, flags: bit0=free, bit1=cmd_owned)
+    pub pending_grows_len: u8,
+    pub pending_grows: [(u8, u16); 16],
+
+    // --- Enchant phase bitmasks & active counts ---
+    pub phase_masks: [u64; PHASE_COUNT],
+    pub watch_present: u8,
+    pub n_enchants: u8,
+    pub n_sched: u8,
+    pub n_cards: u8,
+
+    // --- Variable-length tails (copied only up to n_* in copy_active_from!) ---
+    pub sched: [FastSched; MAX_SCHED],
+    pub layers: [FastLayer; MAX_LAYERS],
+    pub enchants: [FastEnchant; MAX_ENCHANTS],
+    pub cards: [FastCard; MAX_CARDS],
+}
+
+impl FastState {
+    /// Copies only active prefixes of the large tail arrays (~1.5 KB instead of ~6 KB)!
+    #[inline]
+    pub(crate) fn copy_active_from(&mut self, src: &Self) {
+        // Copy fixed header up to `sched` in one contiguous memcpy!
+        let header_bytes = std::mem::offset_of!(Self, sched);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src as *const Self as *const u8,
+                self as *mut Self as *mut u8,
+                header_bytes,
+            );
+        }
+        let ns = src.n_sched as usize;
+        if ns > 0 {
+            self.sched[..ns].copy_from_slice(&src.sched[..ns]);
+        }
+        let nl = src.n_layers as usize;
+        if nl > 0 {
+            self.layers[..nl].copy_from_slice(&src.layers[..nl]);
+        }
+        let ne = src.n_enchants as usize;
+        if ne > 0 {
+            self.enchants[..ne].copy_from_slice(&src.enchants[..ne]);
+        }
+        let nc = src.n_cards as usize;
+        if nc > 0 {
+            self.cards[..nc].copy_from_slice(&src.cards[..nc]);
+        }
+    }
+}
+
+/// High-speed compiled exam simulator backed by `FastMaster` + `FastRound` + flat `FastState`.
+pub struct FastEngine {
+    pub(crate) master: Arc<Master>,
+    pub(crate) fm: *const FastMaster,
+    pub(crate) round: Arc<FastRound>,
+    pub(crate) select_rec: *mut Vec<Vec<usize>>,
+    pub(crate) st: FastState,
+}
+
+// SAFETY: `fm` points into `master`'s `OnceLock<FastMaster>` which is immutable and lives as long as `master: Arc<Master>`.
+// `select_rec` is always null except for the duration of a single `&mut self` `step_recording_selects` call.
+unsafe impl Send for FastEngine {}
+unsafe impl Sync for FastEngine {}
+
+impl Clone for FastEngine {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            master: Arc::clone(&self.master),
+            fm: self.fm,
+            round: Arc::clone(&self.round),
+            select_rec: std::ptr::null_mut(),
+            st: self.st.clone(),
+        }
+    }
+}
+
+impl FastEngine {
+    #[inline(always)]
+    pub(crate) fn fm(&self) -> &FastMaster {
+        unsafe { &*self.fm }
+    }
+
+    /// Zero-allocation in-place reset from a sibling/root `FastEngine` (~80–140 ns, zero atomics!).
+    #[inline]
+    pub fn reset_from(&mut self, src: &Self) {
+        if !Arc::ptr_eq(&self.master, &src.master) {
+            self.master = Arc::clone(&src.master);
+            self.fm = src.fm;
+        }
+        if !Arc::ptr_eq(&self.round, &src.round) {
+            self.round = Arc::clone(&src.round);
+        }
+        self.st.copy_active_from(&src.st);
+    }
+
+    #[inline(always)]
+    pub fn hand_len(&self) -> usize {
+        self.st.hand_len as usize
+    }
+
+    #[inline(always)]
+    pub fn drinks_len(&self) -> usize {
+        self.st.n_drinks as usize
+    }
+
+    #[inline(always)]
+    pub fn drink_uses(&self, slot: usize) -> i32 {
+        if slot < self.st.n_drinks as usize {
+            self.st.drinks[slot].uses as i32
+        } else {
+            0
+        }
+    }
+    #[inline(always)]
+    pub fn block(&self) -> i32 { self.st.block }
+    #[inline(always)]
+    pub fn stance(&self) -> (i8, i8) { (self.st.stance_ty, self.st.stance_step) }
+    #[inline(always)]
+    pub fn review(&self) -> i32 { self.st.review }
+    #[inline(always)]
+    pub fn concentration(&self) -> i32 { self.st.concentration }
+    #[inline(always)]
+    pub fn aggressive(&self) -> i32 { self.st.aggressive }
+    #[inline(always)]
+    pub fn full_power_point(&self) -> i32 { self.st.full_power_point }
+    #[inline(always)]
+    pub fn rng(&self) -> u32 { self.st.rng }
+    #[inline(always)]
+    pub fn deck_len(&self) -> usize { self.st.deck_len as usize }
+    #[inline(always)]
+    pub fn grave_len(&self) -> usize { self.st.grave_len as usize }
+    #[inline(always)]
+    pub fn lost_len(&self) -> usize { self.st.lost_len as usize }
+    #[inline(always)]
+    pub fn hold_len(&self) -> usize { self.st.hold_len as usize }
+    #[inline(always)]
+    pub fn state_size() -> usize { std::mem::size_of::<FastState>() }
+    #[inline(always)]
+    pub fn active_copy_bytes(&self) -> usize {
+        let base = std::mem::offset_of!(FastState, sched);
+        base + (self.st.n_sched as usize) * std::mem::size_of::<FastSched>()
+            + (self.st.n_layers as usize) * std::mem::size_of::<FastLayer>()
+            + (self.st.n_enchants as usize) * std::mem::size_of::<FastEnchant>()
+            + (self.st.n_cards as usize) * std::mem::size_of::<FastCard>()
+    }
+    pub fn debug_layers(&self) -> String {
+        let mut out = Vec::new();
+        for i in 0..self.st.n_layers as usize {
+            let l = self.st.layers[i];
+            let k: StatusKind = unsafe { std::mem::transmute(l.kind) };
+            out.push(format!("{}={}(t={})", k.name(), l.value, l.turns));
+        }
+        out.join(", ")
+    }
+    pub fn param_buff_turns(&self) -> i32 {
+        let ku = StatusKind::parameterBuff as u8;
+        let mut sum = 0;
+        for i in 0..self.st.n_layers as usize {
+            if self.st.layers[i].kind == ku { sum += self.st.layers[i].turns as i32; }
+        }
+        sum
+    }
+    pub fn hand_card_id(&self, idx: usize) -> &str {
+        let c = self.st.hand[idx] as usize;
+        let fi = self.st.cards[c].form_idx as usize;
+        s(&self.master.form_row(fi)["id"])
+    }
+    pub fn hand_card_up(&self, idx: usize) -> i32 {
+        let c = self.st.hand[idx] as usize;
+        self.st.cards[c].up as i32
+    }
+    pub fn debug_enchants(&self) -> String {
+        let mut out = Vec::new();
+        for i in 0..self.st.n_enchants as usize {
+            let e = self.st.enchants[i];
+            if (e.flags & ENC_DEAD) == 0 {
+                out.push(format!("p{}[c={},f={}]", e.phase, e.charges, e.fired_this_turn));
+            }
+        }
+        out.join(", ")
+    }
+
+    #[inline(always)]
+    pub fn turn(&self) -> i32 {
+        self.st.turn
+    }
+
+    #[inline(always)]
+    pub fn limit_turn(&self) -> i32 {
+        self.st.limit_turn
+    }
+
+    #[inline(always)]
+    pub fn stamina(&self) -> i32 {
+        self.st.stamina
+    }
+
+    #[inline(always)]
+    pub fn is_unsupported(&self) -> bool {
+        self.st.unsupported
+    }
+
+    /// Attempt to compile & import an existing `Engine` snapshot into a zero-alloc `FastEngine`.
+    /// Returns `None` if the board uses audit mode, custom selectors, future_deck, or exotic features.
+    pub fn try_from_engine(e: &Engine) -> Option<Self> {
+        Self::try_from_engine_diag(e).ok()
+    }
+
+    pub fn try_from_engine_diag(e: &Engine) -> Result<Self, String> {
+        if e.audit { return Err("audit".into()); }
+        if e.has_selector() { return Err("selector".into()); }
+        if !e.future_deck.is_empty() { return Err("future_deck".into()); }
+        if e.cards.len() > MAX_CARDS { return Err(format!("cards={}", e.cards.len())); }
+        if e.pools.hand.len() > 16 { return Err(format!("hand={}", e.pools.hand.len())); }
+        if e.pools.hold.len() > 16 { return Err(format!("hold={}", e.pools.hold.len())); }
+        if e.config.settings.hand_limit > 16 { return Err(format!("hand_limit={}", e.config.settings.hand_limit)); }
+        if e.config.settings.hold_limit > 16 { return Err(format!("hold_limit={}", e.config.settings.hold_limit)); }
+        if e.pools.deck.len() > MAX_CARDS { return Err("deck".into()); }
+        if e.pools.grave.len() > MAX_CARDS { return Err("grave".into()); }
+        if e.pools.lost.len() > MAX_CARDS { return Err("lost".into()); }
+        if e.drinks.len() > MAX_DRINKS { return Err("drinks".into()); }
+        if e.enchantments.len() > MAX_ENCHANTS { return Err(format!("enchants={}", e.enchantments.len())); }
+        if e.scheduled.len() > MAX_SCHED { return Err("sched".into()); }
+        if !e.x.pending_force_plays.is_empty() { return Err("pending_force_plays".into()); }
+        if !e.x.pending_grows.is_empty() { return Err("pending_grows".into()); }
+        if !e.x.native_created_cards.is_empty() { return Err("native_created_cards".into()); }
+        let fm_ref = e.master.fast();
+        let fm_ptr = fm_ref as *const FastMaster;
+        let mut round = FastRound::from_config(&e.config, &e.master, fm_ref)
+            .ok_or_else(|| "from_config".to_string())?;
+
+        // Prepare drinks
+        let mut drinks = [FastDrink::default(); MAX_DRINKS];
+        for (i, d) in e.drinks.iter().enumerate() {
+            drinks[i] = FastDrink { uses: d.uses.clamp(0, 127) as i8 };
+            let span = fm_ref.drink_effects_map.get(d.id()).copied()
+                .ok_or_else(|| format!("drink {}", d.id()))?;
+            round.drink_spans[i] = span;
+            round.drink_hashes[i] = d.id_hash();
+            round.drink_timing[i] = d.timing_class;
+        }
+
+        let mut gimmick_done = 0u16;
+        for (i, &v) in e.x.gimmick_done.iter().enumerate() {
+            if i < 16 && v { gimmick_done |= 1u16 << i; }
+        }
+        let mut gimmick_turn_fired = 0u16;
+        for (i, &v) in e.x.gimmick_turn_fired.iter().enumerate() {
+            if i < 16 && v { gimmick_turn_fired |= 1u16 << i; }
+        }
+        let mut gimmick_uses = [-1i8; 16];
+        for (i, &v) in e.x.gimmick_uses.iter().enumerate() {
+            if i < 16 {
+                if let Some(u) = v {
+                    gimmick_uses[i] = u.clamp(0, 127) as i8;
+                }
+            }
+        }
+        let mut turn_used_supports = 0u16;
+        for (i, sc) in e.config.support_cards.iter().enumerate() {
+            if i < round.n_supports as usize
+                && e.x.turn_used_support_cards.contains(&sc["supportCardId"])
+            {
+                turn_used_supports |= 1u16 << round.supports[i].id_idx;
+            }
+        }
+        // Initialize FastState
+        let mut st = FastState {
+            turn: e.turn,
+            limit_turn: e.limit_turn,
+            limit_border: e.limit_border,
+            play_count: e.play_count,
+            play_per_turn: e.play_per_turn,
+            draw_per_turn: e.draw_per_turn,
+            max_stamina: e.max_stamina,
+            stamina: e.stamina,
+            block: e.block,
+            judge_parameter: e.judge_parameter,
+            turn_score: e.turn_score,
+            full_power_point: e.full_power_point,
+            full_power_point_sum: e.full_power_point_sum,
+            total_consume_stamina: e.total_consume_stamina,
+            block_consumption_sum: e.block_consumption_sum,
+            review_consumption_sum: e.review_consumption_sum,
+            concentration_consumption_sum: e.concentration_consumption_sum,
+            gimmick_enthusiastic: e.gimmick_enthusiastic,
+            gimmick_zeal: e.gimmick_zeal,
+            base_plays_spent: e.base_plays_spent,
+            boundary_card_score: e.boundary_card_score,
+            rng: e.rng,
+            stance_ty: e.stance.ty as i8,
+            stance_step: e.stance.step as i8,
+            auto_end_turn: e.auto_end_turn,
+            unsupported: false,
+            strict_select_replay: false,
+            stance_counts: [
+                e.stance_change_count.get("concentration") as i16,
+                e.stance_change_count.get("preservation") as i16,
+                e.stance_change_count.get("fullPower") as i16,
+                e.stance_change_count.get("overPreservation") as i16,
+                e.stance_change_count.get("total") as i16,
+                e.stance_change_count.get("cardDriven") as i16,
+            ],
+            param: [e.parameter.vocal, e.parameter.dance, e.parameter.visual],
+            score_by_attr: [e.score_by_attr.vocal, e.score_by_attr.dance, e.score_by_attr.visual],
+            played_len: e.played.len() as u16,
+            last_played_card: e.x.last_played_card.map_or(NONE8, |c| c as u8),
+            n_drinks: e.drinks.len() as u8,
+            drinks,
+            concentration: 0,
+            review: 0,
+            review_grant_turn: -1,
+            aggressive: 0,
+            playable_add: 0,
+            playable_add_tick: false,
+            playable_add_grant: -1,
+            layer_mask: 0,
+            n_layers: 0,
+            hand_len: e.pools.hand.len() as u8,
+            deck_len: e.pools.deck.len() as u8,
+            grave_len: e.pools.grave.len() as u8,
+            lost_len: e.pools.lost.len() as u8,
+            hold_len: e.pools.hold.len() as u8,
+            hand: [0; 16],
+            hold: [0; 16],
+            deck: [0; MAX_CARDS],
+            grave: [0; MAX_CARDS],
+            lost: [0; MAX_CARDS],
+            gimmick_done,
+            gimmick_turn_fired,
+            gimmick_uses,
+            turn_used_supports,
+            active_enchant: NONE8,
+            playing: NONE8,
+            effect_source_card: NONE8,
+            deferred_aggressive: e.x.deferred_aggressive,
+            batch_aggressive: 0,
+            batch_depth: 0,
+            defer_score_limit: false,
+            aggressive_pending: false,
+            in_aggressive_dispatch: false,
+            in_play_card: false,
+            in_turn_boundary: false,
+            in_turn_end: false,
+            in_turn_start: false,
+            in_turn_start_seq: false,
+            in_gimmick: false,
+            in_scheduled: false,
+            in_status_change: false,
+            using_drink: false,
+            auto_ended: e.x.auto_ended,
+            non_lesson_source: false,
+            effect_stamina_reduced: false,
+            resolving_play_triggers: false,
+            suppress_boundary_fp_exit: false,
+            turn_start_stance_trans: false,
+            scheduled_src: 0,
+            turn_start_limit_turn: -1,
+            fp_payout_paid_turn: e.x.full_power_payout_additive_paid_turn.map_or(-1, |t| t as i16),
+            pending_conc: i32::MIN,
+            effect_stance_ty: -1,
+            effect_stance_step: 0,
+            eg_block: i32::MIN,
+            eg_conc: i32::MIN,
+            eg_aggr: i32::MIN,
+            eg_fpp: i32::MIN,
+            eg_review: i32::MIN,
+            pre_pay_stamina: i32::MIN,
+            pending_arrivals_len: 0,
+            pending_arrivals: [0; 16],
+            phase_queue_len: 0,
+            phase_queue: [0; MAX_ENCHANTS],
+            deferred_after_len: 0,
+            deferred_after: [(0, NONE16); 16],
+            force_play_len: 0,
+            force_plays: [(0, 0); 16],
+            pending_grows_len: 0,
+            pending_grows: [(0, 0); 16],
+            phase_masks: [0; PHASE_COUNT],
+            watch_present: 0,
+            n_enchants: 0,
+            n_sched: 0,
+            n_cards: e.cards.len() as u8,
+            sched: [FastSched::default(); MAX_SCHED],
+            layers: [FastLayer::default(); MAX_LAYERS],
+            enchants: [FastEnchant::default(); MAX_ENCHANTS],
+            cards: [FastCard::default(); MAX_CARDS],
+        };
+
+        for (i, &c) in e.pools.hand.iter().enumerate() { st.hand[i] = c as u8; }
+        for (i, &c) in e.pools.hold.iter().enumerate() { st.hold[i] = c as u8; }
+        for (i, &c) in e.pools.deck.iter().enumerate() { st.deck[i] = c as u8; }
+        for (i, &c) in e.pools.grave.iter().enumerate() { st.grave[i] = c as u8; }
+        for (i, &c) in e.pools.lost.iter().enumerate() { st.lost[i] = c as u8; }
+
+        for (i, &done) in e.x.gimmick_done.iter().enumerate().take(16) {
+            if done { st.gimmick_done |= 1u16 << i; }
+        }
+        for (i, &tf) in e.x.gimmick_turn_fired.iter().enumerate().take(16) {
+            if tf { st.gimmick_turn_fired |= 1u16 << i; }
+        }
+        for (i, u) in e.x.gimmick_uses.iter().enumerate().take(16) {
+            st.gimmick_uses[i] = u.map_or(-1, |v| v as i8);
+        }
+
+        // Import physical cards + pre-resolve static customizes into FastCard & FastRound::custom_play_links!
+        for (ci, card_arc) in e.cards.iter().enumerate() {
+            let card = card_arc.as_ref();
+            let fidx = e.master.form_of(card).ok_or_else(|| format!("card form {}", card.id()))?;
+            let form = &fm_ref.forms[fidx];
+            if (form.flags & FORM_HAS_UNRESOLVED) != 0 {
+                return Err(format!("card unresolved {}", card.id()));
+            }
+            let mut fc = FastCard {
+                form_idx: fidx as u16,
+                base_up: card.base_upgrade_count().map_or(-1, |v| v as i8),
+                up: card.upgrade_count() as i8,
+                effect_levels: card.effect_levels() as i8,
+                cust_count: card.customize_count() as i8,
+                move_used_turn: card.move_effect_used_turn().map_or(-1, |v| v as i8),
+                flags: 0,
+                lesson_val_add: card.lesson_value_add() as i16,
+                lesson_hit_add: card.lesson_hit_add() as i8,
+                ..FastCard::default()
+            };
+            if card.has_hold_release() { fc.flags |= CARD_HOLD_RELEASE; }
+            if card.has_support_upgrades() { fc.flags |= CARD_HAS_SUPPORT; }
+            if card.encore_registered() { fc.flags |= CARD_ENCORE_REG; }
+            let ge = card.growth_enchant();
+            if !ge.is_empty() {
+                fc.growth_enchant = fm_ref.enchant_by_id.get(ge).copied().unwrap_or(NONE16);
+            }
+
+            let custom = e.custom_operands(ci)?;
+            if b(&custom["ambiguous"]) {
+                return Err(format!("ambiguous custom {}", card.id()));
+            }
+            let custom_mods = arr(&custom["modifiers"]);
+            let added_mods = card.added_grows();
+            let custom_lesson_already = card.custom_lesson_key().is_some();
+            if !custom_mods.is_empty() || !added_mods.is_empty() || !card.dynamic_ids().is_empty() {
+                fc.flags |= CARD_HAS_CUST_MOD;
+                let mut has_rewrite = false;
+                let mut has_add_only = false;
+                for (mods, is_custom) in [(custom_mods, true), (added_mods, false)] {
+                    for m in mods {
+                        let raw_gt = s(&m["growType"]);
+                        let gk = GrowKind::parse(raw_gt);
+                        let val = n(&m["value"]);
+                        match gk {
+                            GrowKind::LessonAdd => {
+                                if !is_custom || !custom_lesson_already {
+                                    fc.lesson_val_add = fc.lesson_val_add.saturating_add(val as i16);
+                                }
+                            }
+                            GrowKind::LessonCountAdd => {
+                                if !is_custom || !custom_lesson_already {
+                                    fc.lesson_hit_add = fc.lesson_hit_add.saturating_add(val as i8);
+                                }
+                            }
+                            GrowKind::CostReduce => {
+                                if is_custom {
+                                    fc.cost_custom_delta = fc.cost_custom_delta.saturating_sub(val as i16);
+                                } else {
+                                    fc.cost_stam_delta = fc.cost_stam_delta.saturating_sub(val as i8);
+                                }
+                            }
+                            GrowKind::CostAdd => {
+                                if is_custom {
+                                    fc.cost_custom_delta = fc.cost_custom_delta.saturating_add(val as i16);
+                                } else {
+                                    fc.cost_stam_delta = fc.cost_stam_delta.saturating_add(val as i8);
+                                }
+                            }
+                            GrowKind::CostPenetrateReduce => {
+                                if is_custom {
+                                    fc.cost_pen_custom_reduce = fc.cost_pen_custom_reduce.saturating_add(val as i16);
+                                } else {
+                                    fc.cost_pen_reduce = fc.cost_pen_reduce.saturating_add(val as i8);
+                                }
+                            }
+                            GrowKind::CostPenetrateAdd => {
+                                if is_custom {
+                                    fc.cost_pen_custom_reduce = fc.cost_pen_custom_reduce.saturating_sub(val as i16);
+                                } else {
+                                    fc.cost_pen_reduce = fc.cost_pen_reduce.saturating_sub(val as i8);
+                                }
+                            }
+                            GrowKind::CostReviewReduce => fc.cost_review_reduce = fc.cost_review_reduce.saturating_add(val as i8),
+                            GrowKind::CostReviewAdd => fc.cost_review_reduce = fc.cost_review_reduce.saturating_sub(val as i8),
+                            GrowKind::CostLessonBuffReduce => fc.cost_conc_reduce = fc.cost_conc_reduce.saturating_add(val as i8),
+                            GrowKind::CostLessonBuffAdd => fc.cost_conc_reduce = fc.cost_conc_reduce.saturating_sub(val as i8),
+                            GrowKind::CostAggressiveReduce => fc.cost_aggr_reduce = fc.cost_aggr_reduce.saturating_add(val as i8),
+                            GrowKind::CostAggressiveAdd => fc.cost_aggr_reduce = fc.cost_aggr_reduce.saturating_sub(val as i8),
+                            GrowKind::CostParameterBuffReduce => fc.cost_good_reduce = fc.cost_good_reduce.saturating_add(val as i8),
+                            GrowKind::CostParameterBuffAdd => fc.cost_good_reduce = fc.cost_good_reduce.saturating_sub(val as i8),
+                            GrowKind::CostParameterBuffPerTurnReduce => fc.cost_excl_reduce = fc.cost_excl_reduce.saturating_add(val as i8),
+                            GrowKind::CostFullPowerPointReduce => fc.cost_fpp_delta = fc.cost_fpp_delta.saturating_sub(val as i8),
+                            GrowKind::CostFullPowerPointAdd => fc.cost_fpp_delta = fc.cost_fpp_delta.saturating_add(val as i8),
+                            GrowKind::BlockAdd => fc.block_add += val as i16,
+                            GrowKind::ReviewAdd => fc.review_add += val as i16,
+                            GrowKind::AggressiveAdd => fc.aggr_add += val as i16,
+                            GrowKind::LessonBuffAdd => fc.conc_add += val as i16,
+                            GrowKind::FullPowerPointAdd => fc.fpp_add += val as i16,
+                            GrowKind::LessonDependBlockAdd => {
+                                if is_custom { fc.dep_block_add += val as i16; }
+                            }
+                            GrowKind::LessonDependReviewAdd => {
+                                if is_custom { fc.dep_review_add += val as i16; }
+                            }
+                            GrowKind::LessonDependAggressiveAdd => fc.dep_aggr_add += val as i16,
+                            GrowKind::ParamBuffTurnAdd => fc.dur_param_delta += val as i8,
+                            GrowKind::ParamBuffTurnReduce => fc.dur_param_delta -= val as i8,
+                            GrowKind::ParamBuffPtTurnAdd => fc.dur_pt_delta += val as i8,
+                            GrowKind::ParamBuffPtTurnReduce => fc.dur_pt_delta -= val as i8,
+                            GrowKind::StamDownTurnAdd => fc.dur_stam_down_delta += val as i8,
+                            GrowKind::StamDownTurnReduce => fc.dur_stam_down_delta -= val as i8,
+                            GrowKind::StamAddTurnAdd => fc.dur_stam_add_delta += val as i8,
+                            GrowKind::StamAddTurnReduce => fc.dur_stam_add_delta -= val as i8,
+                            GrowKind::PlayTriggerChange => {
+                                let tid = s(&m["triggerId"]);
+                                if !tid.is_empty() {
+                                    fc.play_trigger_override = e.master.trigger_index(tid).ok_or_else(|| format!("trig {tid}"))? as u16;
+                                }
+                            }
+                            GrowKind::PlayMovePositionChange => {
+                                fc.play_move_override = MovePos::parse(s(&m["movePositionType"]));
+                            }
+                            GrowKind::InitialAdd => fc.flags |= CARD_INITIAL_GROW,
+                            GrowKind::EffectAdd => {
+                                has_add_only = true;
+                            }
+                            GrowKind::EffectChange | GrowKind::PlayEffectTriggerChange => {
+                                has_rewrite = true;
+                            }
+                            GrowKind::StatusEnchantAdd => {}
+                            GrowKind::Other => {
+                                let ty = raw_gt.strip_prefix("ProduceCardGrowEffectType_").unwrap_or(raw_gt);
+                                if ty.starts_with("Cost") {
+                                    return Err(format!("unsupported cost grow {raw_gt}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_rewrite || has_add_only {
+                    // Store compact customizer rules applied live to the card's current form (stays 100% exact across +0/+1/+2 support upgrades!)
+                    let start = round.custom_play_rules.len();
+                    for m in custom_mods.iter().chain(added_mods.iter()) {
+                        let gk = GrowKind::parse(s(&m["growType"]));
+                        match gk {
+                            GrowKind::EffectChange if !s(&m["effectId"]).is_empty() => {
+                                let new_eidx = e.master.effect_index(s(&m["effectId"])).ok_or_else(|| "eff_change".to_string())? as u16;
+                                for v in arr(&m["targetEffectIds"]) {
+                                    if let Some(tidx) = e.master.effect_index(s(v)) {
+                                        round.custom_play_rules.push(FastCustomRule {
+                                            kind: 1,
+                                            target_idx: tidx as u16,
+                                            effect_idx: new_eidx,
+                                            trigger_idx: NONE16,
+                                        });
+                                    }
+                                }
+                            }
+                            GrowKind::PlayEffectTriggerChange if !s(&m["triggerId"]).is_empty() => {
+                                let new_tidx = e.master.trigger_index(s(&m["triggerId"])).ok_or_else(|| "trig_change".to_string())? as u16;
+                                let tlist = arr(&m["targetTriggerIds"]);
+                                if tlist.is_empty() {
+                                    round.custom_play_rules.push(FastCustomRule {
+                                        kind: 2,
+                                        target_idx: NONE16,
+                                        effect_idx: NONE16,
+                                        trigger_idx: new_tidx,
+                                    });
+                                } else {
+                                    for v in tlist {
+                                        if let Some(tidx) = e.master.trigger_index(s(v)) {
+                                            round.custom_play_rules.push(FastCustomRule {
+                                                kind: 2,
+                                                target_idx: tidx as u16,
+                                                effect_idx: NONE16,
+                                                trigger_idx: new_tidx,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            GrowKind::EffectAdd if !s(&m["effectId"]).is_empty() => {
+                                let eidx = e.master.effect_index(s(&m["effectId"])).ok_or_else(|| "eff_add".to_string())? as u16;
+                                let tidx = if !s(&m["triggerId"]).is_empty() {
+                                    e.master.trigger_index(s(&m["triggerId"])).ok_or_else(|| "trig_add".to_string())? as u16
+                                } else {
+                                    NONE16
+                                };
+                                round.custom_play_rules.push(FastCustomRule {
+                                    kind: 0,
+                                    target_idx: NONE16,
+                                    effect_idx: eidx,
+                                    trigger_idx: tidx,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    fc.custom_plays_start = start as u16;
+                    fc.custom_plays_len = (round.custom_play_rules.len() - start) as u8;
+                    if fc.custom_plays_len > 0 {
+                        fc.flags |= CARD_HAS_CUSTOM_PLAYS;
+                    }
+                }
+                if !card.dynamic_ids().is_empty()
+                    || has_rewrite
+                    || has_add_only
+                    || (fc.flags & CARD_INITIAL_GROW) != 0
+                    || card.customize_count() > 0
+                {
+                    let slot = round.grown_cards.len();
+                    if slot >= NONE8 as usize {
+                        return Err("too many grown cards".into());
+                    }
+                    round.grown_cards.push(Arc::clone(card_arc));
+                    fc.grown_slot = slot as u8;
+                    fc.flags |= CARD_HAS_SEARCH_GROW;
+                }
+            }
+            st.cards[ci] = fc;
+        }
+
+        // Import statuses
+        for row in e.statuses.iter() {
+            let Some(kind) = StatusKind::parse(row.kind()) else {
+                return Err(format!("status kind {}", row.kind()));
+            };
+            match kind {
+                StatusKind::concentration => {
+                    st.concentration += row.value();
+                }
+                StatusKind::review => {
+                    st.review += row.value();
+                    if row.value() > 0 {
+                        st.review_grant_turn = row.granted_turn() as i16;
+                    }
+                }
+                StatusKind::enthusiastic => {
+                    st.aggressive += row.value();
+                }
+                StatusKind::playableValueAdd => {
+                    st.playable_add += row.value() as i16;
+                    if row.ticks_on_grant() { st.playable_add_tick = true; }
+                    st.playable_add_grant = row.granted_turn() as i16;
+                }
+                _ => {
+                    if st.n_layers as usize >= MAX_LAYERS {
+                        return Err("too many layers".into());
+                    }
+                    let sidx = if row.search_id().is_empty() {
+                        NONE16
+                    } else {
+                        e.master.search_index(row.search_id()).map_or(NONE16, |x| x as u16)
+                    };
+                    let mut flags = 0u8;
+                    if row.ticks_on_grant() { flags |= LAYER_TICK_ON_GRANT; }
+                    if row.uses_truthy() { flags |= LAYER_USES_TRUTHY; }
+                    st.layers[st.n_layers as usize] = FastLayer {
+                        kind: kind as u8,
+                        flags,
+                        search_idx: sidx,
+                        value: row.value(),
+                        turns: row.turns() as i16,
+                        grant_turn: row.granted_turn() as i16,
+                        uses: row.uses() as i16,
+                        used: row.used() as i16,
+                    };
+                    st.n_layers += 1;
+                    st.layer_mask |= kind.bit();
+                }
+            }
+        }
+
+        // Import enchantments
+        for (ei, enc) in e.enchantments.iter().enumerate() {
+            if enc.is_null() {
+                st.enchants[ei] = FastEnchant::default();
+                st.n_enchants = (ei + 1) as u8;
+                continue;
+            }
+            let r = enc.rule();
+            let ph = PhaseKind::parse(&r.phase);
+            if ph == PhaseKind::Other && !r.phase.is_empty() && r.watch.is_empty() {
+                return Err(format!("enchant phase {}", r.phase));
+            }
+            // Build opening enchant def in FastRound::opening_enchants so every rule detail matches 100%!
+            let eff_start = round.opening_enchant_effects.len() as u32;
+            for ef in r.effects.iter() {
+                match ef {
+                    EnchantEffect::Bound(EffectBinding::Master(idx)) => {
+                        round.opening_enchant_effects.push(*idx as u16);
+                    }
+                    _ => return Err(format!("enchant effect binding on {}", enc.enchant_id())),
+                }
+            }
+            let eff_len = (round.opening_enchant_effects.len() as u32 - eff_start) as u16;
+            let cl_start = round.opening_enchant_clauses.len() as u32;
+            if let Some(cl_list) = &r.clauses {
+                for cl in cl_list.iter() {
+                    let kind = parse_clause_kind(&cl.kind);
+                    let sidx = if cl.search_id.is_empty() {
+                        NONE16
+                    } else {
+                        e.master.search_index(&cl.search_id).map_or(NONE16, |x| x as u16)
+                    };
+                    round.opening_enchant_clauses.push(FastClause {
+                        kind,
+                        need: cl.need,
+                        negated: cl.negated,
+                        less: cl.kind.ends_with("LessMultiple") || cl.kind.as_ref() == "RemainingTurn",
+                        search_idx: sidx,
+                    });
+                }
+            } else if !r.field_status_type.is_empty() {
+                let kind = parse_clause_kind(&r.field_status_type);
+                let sidx = r.field_status_search_idx.map_or(NONE16, |x| x as u16);
+                round.opening_enchant_clauses.push(FastClause {
+                    kind,
+                    need: r.field_status_value,
+                    negated: false,
+                    less: r.field_status_type.ends_with("LessMultiple") || r.field_status_type.as_ref() == "RemainingTurn",
+                    search_idx: sidx,
+                });
+            }
+            let cl_len = (round.opening_enchant_clauses.len() as u32 - cl_start) as u16;
+            let grows_start = round.opening_enchant_grows.len() as u32;
+            for gid in r.grow_effect_ids.iter() {
+                if let Some(&gidx) = fm_ref.grow_by_id.get(gid.as_ref()) {
+                    round.opening_enchant_grows.push(gidx);
+                } else {
+                    return Err(format!("unknown enchant grow {gid}"));
+                }
+            }
+            let grows_len = (round.opening_enchant_grows.len() as u32 - grows_start) as u16;
+            let open_idx = round.opening_enchants.len() as u16;
+            round.opening_enchants.push(FastEnchantDef {
+                trigger_idx: NONE16,
+                phase: ph,
+                value: r.value,
+                play_search_idx: r.play_search_idx.map_or(NONE16, |x| x as u16),
+                play_search_is_self: r.play_search_is_self,
+                lesson_attr: attr_code(&r.lesson),
+                watch: WatchKind::parse(r.watch),
+                watch_attr: attr_code(r.attribute),
+                effects_start: eff_start,
+                effects_len: eff_len,
+                grows_start,
+                grows_len,
+                default_charges: -1,
+                default_turns: 0,
+                per_turn_limit: r.per_turn_limit as i8,
+                clauses_start: cl_start,
+                clauses_len: cl_len,
+            });
+            let mut ft_mask = 0u32;
+            if let Some(ft) = &r.fire_turns {
+                for &t in ft.iter() {
+                    if t >= 0 && t < 32 {
+                        ft_mask |= 1u32 << t;
+                    }
+                }
+            }
+            let mut flags = ENC_IS_OPENING;
+            if r.from_item { flags |= ENC_FROM_ITEM; }
+            if r.from_drink { flags |= ENC_FROM_DRINK; }
+            if r.encore { flags |= ENC_ENCORE; }
+            if enc.pending { flags |= ENC_PENDING; }
+            if r.card_provided { flags |= ENC_CARD_PROVIDED; }
+            st.enchants[ei] = FastEnchant {
+                def_idx: open_idx,
+                phase: ph as u8,
+                flags,
+                owner_card: r.card.map_or(NONE8, |c| c as u8),
+                per_turn_limit: r.per_turn_limit as i8,
+                charges: enc.charges.map_or(-1, |v| v as i16),
+                count: enc.count as i16,
+                reg_turn: enc.registered_turn as i16,
+                fired_turn: enc.fired_turn as i16,
+                fired_this_turn: enc.fired_this_turn as i8,
+                count_turn: enc.count_turn.map_or(-1, |v| v as i8),
+                last_start_turn: enc.last_start_play_turn.map_or(-1, |v| v as i8),
+                expires_turn: r.expires_turn.map_or(i16::MAX, |v| v as i16),
+                fire_turns_mask: ft_mask,
+            };
+            if (ph as usize) < PHASE_COUNT {
+                st.phase_masks[ph as usize] |= 1u64 << ei;
+            }
+            let wk = WatchKind::parse(r.watch);
+            if wk != WatchKind::None && (ph == PhaseKind::ExamReviewUpInterval || ph == PhaseKind::Other) {
+                st.watch_present |= 1u8 << (wk as u8);
+            }
+            st.n_enchants = (ei + 1) as u8;
+        }
+
+        // Import scheduled timers
+        for (si, sc) in e.scheduled.iter().enumerate() {
+            let EffectBinding::Master(eidx) = sc.effect else {
+                return Err("sched effect binding".into());
+            };
+            let phase = match sc.phase.name() {
+                "" | "turnStart" => 0,
+                "turnEnd" => 1,
+                _ => return Err(format!("sched phase {}", sc.phase.name())),
+            };
+            let src = match sc.source.as_deref() {
+                Some("item") => 1,
+                Some("gimmick") => 2,
+                _ => 0,
+            };
+            st.sched[si] = FastSched {
+                at_turn: sc.at as i16,
+                phase,
+                src,
+                effect_idx: eidx as u16,
+            };
+            st.n_sched = (si + 1) as u8;
+        }
+
+        Ok(Self {
+            master: Arc::clone(&e.master),
+            fm: fm_ptr,
+            round: Arc::new(round),
+            select_rec: std::ptr::null_mut(),
+            st,
+        })
+    }
+}
+
+pub(crate) fn parse_clause_kind(kind_str: &str) -> ClauseKind {
+    match kind_str {
+        "BlockUp" => ClauseKind::BlockUp,
+        "NoBlock" => ClauseKind::NoBlock,
+        "CardPlayAggressiveUp" => ClauseKind::CardPlayAggressiveUp,
+        "LessonBuff" | "LessonBuffUp" => ClauseKind::LessonBuff,
+        "ParameterBuffUp" | "ParameterBuff" => ClauseKind::ParameterBuff,
+        "StaminaConsumptionDown" => ClauseKind::StaminaConsumptionDown,
+        "Review" => ClauseKind::Review,
+        "Stamina" => ClauseKind::Stamina,
+        "NoStance" => ClauseKind::NoStance,
+        "ConcentrationUp" => ClauseKind::ConcentrationUp,
+        "PreservationUp" => ClauseKind::PreservationUp,
+        "FullPowerUp" => ClauseKind::FullPowerUp,
+        "OverPreservationUp" => ClauseKind::OverPreservationUp,
+        "ReviewUp" => ClauseKind::ReviewUp,
+        "FullPowerPointUp" => ClauseKind::FullPowerPointUp,
+        "FullPowerPointGetSumUp" => ClauseKind::FullPowerPointGetSumUp,
+        "ParameterBuffMultiplePerTurnUp" => ClauseKind::ParameterBuffMultiplePerTurnUp,
+        "TurnProgressUp" => ClauseKind::TurnProgressUp,
+        "RemainingTurn" => ClauseKind::RemainingTurn,
+        "StanceChangeCountUp" => ClauseKind::StanceChangeCountUp,
+        "ConcentrationChangeCountUp" => ClauseKind::ConcentrationChangeCountUp,
+        "PreservationChangeCountUp" => ClauseKind::PreservationChangeCountUp,
+        "FullPowerChangeCountUp" => ClauseKind::FullPowerChangeCountUp,
+        "DebuffCountUp" => ClauseKind::DebuffCountUp,
+        "StaminaLessMultiple" => ClauseKind::StaminaLessMultiple,
+        "StaminaUpMultiple" => ClauseKind::StaminaUpMultiple,
+        "ConditionThresholdMultiple" => ClauseKind::ConditionThresholdMultiple,
+        "CardSearchCountUp" => ClauseKind::CardSearchCountUp,
+        "PlayCardLesson" => ClauseKind::PlayCardLesson,
+        "PlayCardSkill" => ClauseKind::PlayCardSkill,
+        _ => ClauseKind::Unknown,
+    }
+}

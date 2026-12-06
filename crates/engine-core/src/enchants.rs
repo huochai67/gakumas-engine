@@ -160,12 +160,12 @@ impl LiveGate {
             stance: e.stance,
             block: e.block,
             stamina: e.stamina,
-            review: e.status_value("review"),
-            concentration: e.status_value("concentration"),
-            enthusiastic: e.status_value("enthusiastic"),
+            review: e.val_k(StatusKind::review),
+            concentration: e.val_k(StatusKind::concentration),
+            enthusiastic: e.val_k(StatusKind::enthusiastic),
             full_power_point: e.full_power_point,
-            parameter_buff: e.status_turns("parameterBuff"),
-            parameter_buff_per_turn: e.status_turns("parameterBuffPerTurn"),
+            parameter_buff: e.turns_k(StatusKind::parameterBuff),
+            parameter_buff_per_turn: e.turns_k(StatusKind::parameterBuffPerTurn),
         }
     }
 }
@@ -301,16 +301,16 @@ impl Engine {
                 (cached("block", self.x.effect_gate_block).unwrap_or(self.block) == 0) as i32
             }
             "CardPlayAggressiveUp" => cached("enthusiastic", self.x.effect_gate_enthusiastic)
-                .unwrap_or_else(|| self.status_value("enthusiastic")),
+                .unwrap_or_else(|| self.val_k(StatusKind::enthusiastic)),
             "LessonBuff" | "LessonBuffUp" => {
                 cached("concentration", self.x.effect_gate_concentration)
-                    .unwrap_or_else(|| self.status_value("concentration"))
+                    .unwrap_or_else(|| self.val_k(StatusKind::concentration))
             }
             "ParameterBuffUp" | "ParameterBuff" => gate
                 .scalar("parameterBuff")
-                .unwrap_or_else(|| self.status_turns("parameterBuff")),
-            "StaminaConsumptionDown" => (self.status_turns("staminaConsumptionDown") > 0) as i32,
-            "Review" => self.status_value("review"),
+                .unwrap_or_else(|| self.turns_k(StatusKind::parameterBuff)),
+            "StaminaConsumptionDown" => (self.turns_k(StatusKind::staminaConsumptionDown) > 0) as i32,
+            "Review" => self.val_k(StatusKind::review),
             "Stamina" => self.stamina,
             "NoStance" => (gate.stance(self).ty == 0) as i32,
             "ConcentrationUp" | "PreservationUp" | "FullPowerUp" | "OverPreservationUp" => {
@@ -330,13 +330,13 @@ impl Engine {
                 }
             }
             "ReviewUp" => cached("review", self.x.effect_gate_review)
-                .unwrap_or_else(|| self.status_value("review")),
+                .unwrap_or_else(|| self.val_k(StatusKind::review)),
             "FullPowerPointUp" => cached("fullPowerPoint", self.x.effect_gate_full_power_point)
                 .unwrap_or(self.full_power_point),
             "FullPowerPointGetSumUp" => self.full_power_point_sum,
             "ParameterBuffMultiplePerTurnUp" => gate
                 .scalar("parameterBuffPerTurn")
-                .unwrap_or_else(|| self.status_turns("parameterBuffPerTurn")),
+                .unwrap_or_else(|| self.turns_k(StatusKind::parameterBuffPerTurn)),
             "TurnProgressUp" => self.turn,
             "RemainingTurn" => {
                 let limit = if self.x.in_turn_start || self.x.in_turn_start_sequence {
@@ -464,6 +464,8 @@ impl Engine {
                         ClauseKind::StaminaLessMultiple => "StaminaLessMultiple",
                         ClauseKind::StaminaUpMultiple => "StaminaUpMultiple",
                         ClauseKind::ConditionThresholdMultiple => "ConditionThresholdMultiple",
+                        ClauseKind::PlayCardLesson => "PlayCardLesson",
+                        ClauseKind::PlayCardSkill => "PlayCardSkill",
                         ClauseKind::CardSearchCountUp | ClauseKind::Unknown => unreachable!(),
                     };
                     match self.field_status_with_gate(kind_str, gate) {
@@ -511,7 +513,7 @@ impl Engine {
             self.master.trigger_index(id)
         } else {
             let c = self.card(card);
-            self.master.play_trigger_index(c.id(), c.upgrade_count())
+            self.master.play_trigger_of(c)
         };
         let Some(idx) = trigger_idx else {
             return Ok(true);
@@ -637,6 +639,7 @@ impl Engine {
             }
             fire_order.sort_unstable_by_key(|&(t, _)| t);
         }
+        let field_sid = first_str(tr, "fieldStatusProduceCardSearchIds");
         let e = EnchantRule {
             id: id.into(),
             trigger_id: tid.into(),
@@ -658,8 +661,10 @@ impl Engine {
             lesson: s(&tr["lessonType"]).into(),
             field_status_type: tail(inputs.field_type).into(),
             field_status_value: inputs.field_value,
-            field_status_search_id: first_str(tr, "fieldStatusProduceCardSearchIds").into(),
+            field_status_search_id: field_sid.into(),
+            field_status_search_idx: self.master.search_index(field_sid),
             play_search_id: sid.into(),
+            play_search_idx: self.master.search_index(sid),
             play_search_is_self: sid.is_empty() || sr.is_null() || b(&sr["isSelf"]),
             expires_turn: expires,
             fire_turns,
@@ -687,8 +692,14 @@ impl Engine {
         {
             return Ok(false);
         }
-        let sid = e.rule().play_search_id.as_ref();
-        if !sid.is_empty() {
+        if let Some(sidx) = e.rule().play_search_idx {
+            let Some(card) = event.search.or(event.card).or(self.x.playing) else {
+                return Ok(false);
+            };
+            if !self.matches_search_idx(card, sidx)? {
+                return Ok(false);
+            }
+        } else if !e.rule().play_search_id.is_empty() {
             let card = event.search.or(event.card).or(self.x.playing);
             let Some(card) = card else {
                 return Ok(false);
@@ -882,8 +893,11 @@ impl Engine {
                 }
             }
             if let Some(card) = card {
-                let sid = e.rule().play_search_id.as_ref();
-                if !sid.is_empty() {
+                if let Some(sidx) = e.rule().play_search_idx {
+                    if !self.matches_search_idx(event.search.unwrap_or(card), sidx)? {
+                        continue;
+                    }
+                } else if !e.rule().play_search_id.is_empty() {
                     let desc = Arc::clone(e.shared_rule().unwrap());
                     if !self.matches_search(event.search.unwrap_or(card), &desc.play_search_id)? {
                         continue;
@@ -1028,10 +1042,10 @@ impl Engine {
         }
         let after = ph == "ExamPlayCountIntervalAfter";
         let start = ph == "StartPlay";
-        let mut batch = Vec::new();
+        let mut batch = crate::enchant_state::CandBuf::new();
         let mut next = 0;
-        while let Some(&i) = self.enchantments.phase_slots(phase_id).get(next) {
-            next += 1;
+        while let Some(i) = self.enchantments.next_single_phase_slot(phase_id, next) {
+            next = i + 1;
             let e = &self.enchantments[i];
             if e.is_null() || e.rule().phase.as_ref() != phase_id || !budget(e, self.turn) {
                 continue;

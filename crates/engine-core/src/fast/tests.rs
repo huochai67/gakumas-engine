@@ -1,0 +1,590 @@
+//! Targeted unit & differential regression tests for `FastEngine`, GNRPA replayability,
+//! and review items R1–R12.
+use super::exec::FastErr;
+use super::gnrpa::{gnrpa_solve_fast_engine, FastRank};
+use super::state::{FastEngine, MAX_CARDS};
+use crate::search::gnrpa_solve_board_filtered;
+use crate::{data, Cell, Drink, Engine, Master};
+use std::sync::Arc;
+
+fn empty_tables() -> Cell {
+    let mut tables = data!({});
+    for &name in crate::master_pack::REQUIRED_TABLES {
+        tables[name] = data!([]);
+    }
+    tables
+}
+
+fn make_master(tables: Cell, rules: Cell) -> Arc<Master> {
+    Arc::new(Master::from_pack(data!({"version": 2, "rules": rules, "tables": tables})).unwrap())
+}
+
+fn replay_and_verify_cell(root: &Engine, sol: &Cell, root_filter: Option<&[i32]>) {
+    let acts = crate::arr(&sol["actions"]);
+    let sels = crate::arr(&sol["selects"]);
+    assert_eq!(acts.len(), sels.len(), "actions and selects length mismatch");
+    assert!(!acts.is_empty(), "expected non-empty replayable line");
+    if let Some(rf) = root_filter {
+        let first = crate::n(&acts[0]);
+        assert!(rf.contains(&first), "first action {first} not in root_filter {rf:?}");
+    }
+    let mut e = root.clone();
+    for (i, (a, s_row)) in acts.iter().zip(sels.iter()).enumerate() {
+        let act = crate::n(a);
+        let choices: Vec<Vec<usize>> = crate::arr(s_row)
+            .iter()
+            .map(|m| crate::arr(m).iter().map(|idx| crate::n(idx) as usize).collect())
+            .collect();
+        e.step_with_selects(act, choices)
+            .unwrap_or_else(|err| panic!("replay failed at step {i} (act={act}): {err}"));
+    }
+    assert!(e.is_finished(), "replayed line did not reach terminal state");
+    assert_eq!(e.score_of(), crate::n(&sol["score"]), "score mismatch on strict replay");
+    let dr: i32 = e.drinks.iter().map(|d| d.uses.max(0)).sum();
+    assert_eq!(dr, crate::n(&sol["drinksRemaining"]), "drinksRemaining mismatch");
+    assert_eq!(e.stamina, crate::n(&sol["stamina"]), "stamina mismatch");
+    assert_eq!(e.turn, crate::n(&sol["turn"]), "turn mismatch");
+}
+
+/// R1 (fast execution): cloning and resetting a `FastEngine` must always leave the entire
+/// `FastState` (including unused tail slots containing `MovePos` enums) fully initialized.
+#[test]
+fn r1_clone_and_reset_initializes_full_state_including_tail_slots() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "create_c", "effectType": "ProduceExamEffectType_ExamCardCreateId", "targetProduceCardId": "c1", "pickCountMin": 1, "pickCountMax": 1, "movePositionType": "ProduceCardMovePositionType_Hand"},
+        {"id": "hit", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 10}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "maker", "stamina": 0, "playEffects": [{"produceExamEffectId": "create_c"}]},
+        {"id": "c1", "stamina": 0, "playEffects": [{"produceExamEffectId": "hit"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "fullPowerAutoEntry": 10}));
+    let mut e = Engine::empty(master, &mut data!({}));
+    e.turn = 1;
+    e.limit_turn = 3;
+    e.play_per_turn = 2;
+    let c0 = e.add_card(data!({"id": "maker"}));
+    e.pools.hand.push(c0);
+
+    // Case 1: empty tails (0 sched, 0 layers, 0 enchants, 1 card)
+    let root = FastEngine::try_from_engine(&e).expect("fast import must succeed");
+    let mut cloned = root.clone();
+    // Touch every tail slot (including MovePos enum) — would be UB if uninitialized!
+    for i in 0..MAX_CARDS {
+        assert_eq!(cloned.st.cards[i].play_move_override as u8, root.st.cards[i].play_move_override as u8);
+    }
+    // Expand active cards via card creation, then reset_from(&root)
+    cloned.step(0).unwrap();
+    assert_eq!(cloned.st.n_cards, 2);
+    cloned.reset_from(&root);
+    assert_eq!(cloned.st.n_cards, 1);
+    assert_eq!(cloned.hand_len(), 1);
+
+    // Case 2: non-empty layers & multiple cards
+    e.set_status_value("parameterBuff", 1, Some(3));
+    let root2 = FastEngine::try_from_engine(&e).expect("fast import with layer must succeed");
+    let mut cloned2 = root2.clone();
+    assert_eq!(cloned2.st.n_layers, 1);
+    cloned2.step(0).unwrap();
+    cloned2.step(0).unwrap();
+    assert_eq!(cloned2.score_of(), 10);
+    cloned2.reset_from(&root2);
+    assert_eq!(cloned2.score_of(), 0);
+    assert_eq!(cloned2.st.n_layers, 1);
+}
+
+/// R2 (fast execution + strict replay): fast GNRPA records exact Select indices in prompt
+/// order (including forced 1-of-1 and explicit empty `[]`), and every returned line replays
+/// cleanly on `Engine::step_with_selects`.
+#[test]
+fn r2_fast_gnrpa_records_selects_and_replays_strictly_via_step_with_selects() {
+    let mut tables = empty_tables();
+    tables["ProduceDrink"] = data!([
+        {"id": "swap", "produceDrinkEffectIds": ["hold", "discard"]},
+        {"id": "empty_sel", "produceDrinkEffectIds": ["hold_lost"]}
+    ]);
+    tables["ProduceCardSearch"] = data!([
+        {"id": "d", "cardPositionType": "ProduceCardPositionType_Deck"},
+        {"id": "h", "cardPositionType": "ProduceCardPositionType_Hand"},
+        {"id": "l", "cardPositionType": "ProduceCardPositionType_Lost"}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "hold", "effectType": "ExamCardMove", "produceCardSearchId": "d", "movePositionType": "ProduceCardMovePositionType_Hold", "pickRangeType": "Select", "pickCountMin": 1, "pickCountMax": 1, "effectCount": 1},
+        {"id": "discard", "effectType": "ExamCardMove", "produceCardSearchId": "h", "movePositionType": "ProduceCardMovePositionType_Lost", "pickRangeType": "Select", "pickCountMin": 1, "pickCountMax": 1, "effectCount": 1},
+        {"id": "hold_lost", "effectType": "ExamCardMove", "produceCardSearchId": "l", "movePositionType": "ProduceCardMovePositionType_Hold", "pickRangeType": "Select", "pickCountMin": 0, "pickCountMax": 1, "effectCount": 1},
+        {"id": "win", "effectType": "ExamAggressive", "effectValue1": 90, "effectCount": 1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "blank"},
+        {"id": "winner", "playEffects": [{"produceExamEffectId": "win"}]}
+    ]);
+    let master = make_master(tables, data!({"holdLimit": 1, "handLimit": 5}));
+    let mut b = Engine::empty(master, &mut data!({"noDraw": true}));
+    // rem_turns = 3 > 1 so gnrpa_solve_board_filtered skips endgame DFS and exercises FastEngine!
+    b.turn = 1;
+    b.limit_turn = 4;
+    b.play_per_turn = 1;
+    b.drinks.push(Drink::new(data!("swap")).unwrap());
+    b.drinks.push(Drink::new(data!("empty_sel")).unwrap());
+    for id in ["winner", "blank"] {
+        let card = b.add_card(data!({"id": id}));
+        b.pools.hand.push(card);
+    }
+    for _ in 0..2 {
+        let card = b.add_card(data!({"id": "blank"}));
+        b.pools.deck.push(card);
+    }
+
+    // Verify fast path executes directly (not fallback!)
+    let fast_root = FastEngine::try_from_engine(&b).expect("must import into FastEngine");
+    let (rank, acts, sels, rollouts, _) =
+        gnrpa_solve_fast_engine(&fast_root, 80, 2, 2, 12, 7, Some(&[-2]))
+            .expect("FastEngine GNRPA must succeed on Select board");
+    assert!(rollouts > 0);
+    assert_eq!(rank.score, 90);
+    assert_eq!(acts[0], -2);
+    assert_eq!(sels[0], vec![vec![0], vec![1]]);
+
+    // Verify end-to-end search::gnrpa_solve_board_filtered replays strictly on Engine
+    let sol = gnrpa_solve_board_filtered(&b, 80, 2, 2, 12, 7, Some(&[-2]));
+    assert_eq!(crate::n(&sol["score"]), 90);
+    replay_and_verify_cell(&b, &sol, Some(&[-2]));
+
+    // Also verify empty-candidate Select records explicit `vec![]` (action -3 = empty_sel on empty Lost)
+    let sol_empty = gnrpa_solve_board_filtered(&b, 80, 1, 1, 8, 11, Some(&[-3]));
+    let sels_empty = crate::arr(&sol_empty["selects"]);
+    assert_eq!(crate::arr(&sels_empty[0]).len(), 1, "empty Select must still record 1 menu prompt");
+    assert!(crate::arr(&crate::arr(&sels_empty[0])[0]).is_empty(), "empty Select must record []");
+    replay_and_verify_cell(&b, &sol_empty, Some(&[-3]));
+}
+
+/// R3 (fast execution): when `root_filter` leaves no legal move, FastEngine must return
+/// an empty menu and no solution (never inject `-1`).
+#[test]
+fn r3_empty_root_filter_does_not_bypass_with_end_turn() {
+    let tables = empty_tables();
+    let master = make_master(tables, data!({}));
+    let mut b = Engine::empty(master, &mut data!({"noDraw": true}));
+    b.turn = 1;
+    b.limit_turn = 4;
+    b.play_per_turn = 1;
+
+    let mut fast = FastEngine::try_from_engine(&b).expect("must import");
+    let mut acts = [0i32; 28];
+    assert_eq!(fast.legal_actions(&mut acts, Some(&[0])), (0, false));
+
+    let (rank, f_acts, f_sels, _, _) =
+        gnrpa_solve_fast_engine(&fast, 40, 2, 2, 8, 1, Some(&[0]))
+            .expect("fast solver should cleanly report no legal move");
+    assert_eq!(rank, FastRank::MIN);
+    assert!(f_acts.is_empty());
+    assert!(f_sels.is_empty());
+
+    let sol = gnrpa_solve_board_filtered(&b, 40, 2, 2, 8, 1, Some(&[0]));
+    assert!(crate::arr(&sol["actions"]).is_empty(), "must not return -1 bypassing root_filter");
+}
+
+/// R4 (fast execution for 33 enchants; explicit import rejection for >48):
+/// 33 ownerless `ExamEndTurn` enchants must all fire without out-of-bounds panic or truncation.
+#[test]
+fn r4_33_end_turn_enchants_fire_without_panic_or_truncation() {
+    let mut tables = empty_tables();
+    tables["ProduceExamTrigger"] = data!([
+        {"id": "trig_end", "phaseTypes": ["ProduceExamPhaseType_ExamEndTurn"]}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ping", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 10}
+    ]);
+    tables["ProduceExamStatusEnchant"] = data!([
+        {"id": "enc_end", "produceExamTriggerId": "trig_end", "produceExamEffectIds": ["ping"], "triggerCount": 0, "effectTurn": -1}
+    ]);
+    let master = make_master(tables, data!({}));
+    let mut b = Engine::empty(master.clone(), &mut data!({"noDraw": true}));
+    b.turn = 1;
+    b.limit_turn = 3;
+    for _ in 0..33 {
+        b.register_enchant("enc_end", &data!({})).unwrap();
+    }
+
+    let mut fast = FastEngine::try_from_engine(&b).expect("33 enchants must import into FastEngine");
+    let mut eng = b.clone();
+    eng.step(-1).unwrap();
+    fast.step(-1).unwrap();
+    assert_eq!(eng.score_of(), 330);
+    assert_eq!(fast.score_of(), eng.score_of(), "all 33 enchants must fire without truncation");
+
+    // 49 enchants exceed MAX_ENCHANTS=48 -> explicit import rejection (fallback to Engine)
+    for _ in 33..49 {
+        b.register_enchant("enc_end", &data!({})).unwrap();
+    }
+    assert!(FastEngine::try_from_engine(&b).is_none(), "49 enchants must reject cleanly at import");
+}
+
+/// R5 (explicit import rejection): `handLimit = 17` or `holdLimit = 17` exceeds fixed 16-slot
+/// arrays and must be rejected cleanly at import instead of panicking or truncating draw count.
+#[test]
+fn r5_hand_limit_17_is_rejected_not_panicked_or_truncated() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "d1", "effectType": "ProduceExamEffectType_ExamCardDraw", "effectValue1": 1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c", "playEffects": [{"produceExamEffectId": "d1"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 17, "holdLimit": 5}));
+    let mut b = Engine::empty(master, &mut data!({}));
+    b.turn = 1;
+    b.limit_turn = 3;
+    for _ in 0..16 {
+        let c = b.add_card(data!({"id": "c"}));
+        b.pools.hand.push(c);
+    }
+    let d = b.add_card(data!({"id": "c"}));
+    b.pools.deck.push(d);
+
+    assert!(
+        FastEngine::try_from_engine(&b).is_none(),
+        "handLimit=17 must explicitly fall back to Engine"
+    );
+    // And Engine handles drawing the 17th card cleanly!
+    b.draw(1, &data!({})).unwrap();
+    assert_eq!(b.pools.hand.len(), 17);
+}
+
+/// R6 (fast execution + differential): `ExamForcePlayCardSearch` with `PickRangeType_All`
+/// and `limitCount = 0` must play ALL matching cards in Hold, not just 1.
+#[test]
+fn r6_force_play_pick_range_all_executes_every_matching_hold_card() {
+    let mut tables = empty_tables();
+    tables["ProduceCardSearch"] = data!([
+        {"id": "all_hold", "cardPositionType": "ProduceCardPositionType_Hold", "limitCount": 0}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "fp_all", "effectType": "ProduceExamEffectType_ExamForcePlayCardSearch", "produceCardSearchId": "all_hold", "pickRangeType": "PickRangeType_All"},
+        {"id": "score_a", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 40},
+        {"id": "score_b", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 70}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "launcher", "stamina": 0, "playEffects": [{"produceExamEffectId": "fp_all"}]},
+        {"id": "h1", "stamina": 0, "playEffects": [{"produceExamEffectId": "score_a"}]},
+        {"id": "h2", "stamina": 0, "playEffects": [{"produceExamEffectId": "score_b"}]}
+    ]);
+    let master = make_master(tables, data!({"holdLimit": 2, "handLimit": 5}));
+    let mut eng = Engine::empty(master, &mut data!({"noDraw": true}));
+    eng.turn = 1;
+    eng.limit_turn = 3;
+    eng.play_per_turn = 1;
+    let launcher = eng.add_card(data!({"id": "launcher"}));
+    let h1 = eng.add_card(data!({"id": "h1"}));
+    let h2 = eng.add_card(data!({"id": "h2"}));
+    eng.pools.hand.push(launcher);
+    eng.pools.hold.push(h1);
+    eng.pools.hold.push(h2);
+
+    let mut fast = FastEngine::try_from_engine(&eng).expect("must import");
+    eng.step(0).unwrap();
+    fast.step(0).unwrap();
+    assert_eq!(eng.score_of(), 110);
+    assert_eq!(fast.score_of(), eng.score_of());
+    assert_eq!(fast.st.hold_len as usize, eng.pools.hold.len());
+    assert_eq!(fast.st.grave_len as usize, eng.pools.grave.len());
+}
+
+/// R7 (fast execution for `CostReviewAdd` & intrinsic clamp; explicit fallback for unknown `Cost*`):
+/// imported `CostReviewAdd(7)` must be priced into both `can_play_card` and `step`.
+#[test]
+fn r7_imported_cost_review_add_and_unsupported_cost_grow() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "hit", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 50}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "fee", "upgradeCount": 0, "stamina": 4, "playEffects": [{"produceExamEffectId": "hit"}]}
+    ]);
+    let master = make_master(tables, data!({}));
+    let mut eng = Engine::empty(master.clone(), &mut data!({"noDraw": true}));
+    eng.turn = 1;
+    eng.limit_turn = 3;
+    eng.play_per_turn = 1;
+    eng.stamina = 20;
+    let mut card_cell = data!({"id": "fee"});
+    card_cell["addedGrows"] = data!([{"growType": "CostReviewAdd", "value": 7}]);
+    let c = eng.add_card(card_cell);
+    eng.pools.hand.push(c);
+
+    // Review = 0 -> unplayable in both Engine and FastEngine
+    let mut fast = FastEngine::try_from_engine(&eng).expect("CostReviewAdd must import");
+    assert_eq!(eng.can_play_card(0), Ok(false));
+    assert!(!fast.can_play_card(0));
+    assert!(matches!(fast.step(0), Err(FastErr::Illegal)));
+
+    // Review = 7 -> playable in both, deducts 7 review
+    eng.set_status_value("review", 7, None);
+    let mut fast_ok = FastEngine::try_from_engine(&eng).expect("must import");
+    assert_eq!(eng.can_play_card(0), Ok(true));
+    assert!(fast_ok.can_play_card(0));
+    eng.step(0).unwrap();
+    fast_ok.step(0).unwrap();
+    assert_eq!(fast_ok.score_of(), eng.score_of());
+    assert_eq!(fast_ok.st.review, eng.status_value("review"));
+    assert_eq!(fast_ok.st.review, 0);
+
+    // Unsupported Cost* grow must reject at import instead of pricing as 0!
+    let mut eng_bad = Engine::empty(master, &mut data!({"noDraw": true}));
+    eng_bad.turn = 1;
+    eng_bad.limit_turn = 3;
+    let mut bad_card = data!({"id": "fee"});
+    bad_card["addedGrows"] = data!([{"growType": "CostMysteryResourceAdd", "value": 5}]);
+    let cb = eng_bad.add_card(bad_card);
+    eng_bad.pools.hand.push(cb);
+    assert!(
+        FastEngine::try_from_engine(&eng_bad).is_none(),
+        "unsupported Cost* grow must explicitly fall back to Engine"
+    );
+}
+
+/// R8 (fast execution + differential): physical card search must see effects/groups/Initial
+/// added by customize or dynamic growth rather than only checking base form cache.
+#[test]
+fn r8_physical_card_search_respects_growth_effects_and_initial_status() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "blk", "effectType": "ProduceExamEffectType_ExamBlock", "effectValue1": 5},
+        {"id": "ping", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 10},
+        {"id": "cnt_blk", "effectType": "ProduceExamEffectType_ExamEffectPerSearchCount", "produceCardSearchId": "s_blk", "chainProduceExamEffectId": "ping"},
+        {"id": "cnt_init", "effectType": "ProduceExamEffectType_ExamEffectPerSearchCount", "produceCardSearchId": "s_init", "chainProduceExamEffectId": "ping"}
+    ]);
+    tables["ProduceCardGrowEffect"] = data!([
+        {"id": "g_blk", "effectType": "EffectAdd", "effectGroupIds": ["new-group"], "playProduceExamEffectId": "blk"},
+        {"id": "g_init", "effectType": "InitialAdd"}
+    ]);
+    tables["ProduceCardSearch"] = data!([
+        {"id": "s_blk", "cardPositionType": "ProduceCardPositionType_Deck", "effectGroupIds": ["NEW GROUP"], "examEffectType": "ProduceExamEffectType_ExamBlock"},
+        {"id": "s_init", "cardPositionType": "ProduceCardPositionType_Deck", "cardStatusType": "Initial"}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "plain", "upgradeCount": 0, "playEffects": []},
+        {"id": "probe", "upgradeCount": 0, "playEffects": [{"produceExamEffectId": "cnt_blk"}, {"produceExamEffectId": "cnt_init"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "fullPowerAutoEntry": 10}));
+    let mut eng = Engine::empty(master, &mut data!({"noDraw": true}));
+    eng.turn = 1;
+    eng.limit_turn = 3;
+    eng.play_per_turn = 1;
+    let probe = eng.add_card(data!({"id": "probe"}));
+    eng.pools.hand.push(probe);
+    // One plain card without growth + one physical copy grown with ExamBlock + Initial
+    let plain_copy = eng.add_card(data!({"id": "plain"}));
+    let grown_copy = eng.add_card(data!({
+        "id": "plain",
+        "customizeCount": 1,
+        "customizeGrowEffectIds": ["g_blk", "g_init"]
+    }));
+    eng.pools.deck.push(plain_copy);
+    eng.pools.deck.push(grown_copy);
+
+    let mut fast = FastEngine::try_from_engine(&eng).expect("grown card must import");
+    eng.step(0).unwrap();
+    fast.step(0).unwrap();
+    assert_eq!(eng.score_of(), 20, "each search must match exactly 1 grown copy");
+    assert_eq!(fast.score_of(), eng.score_of());
+}
+
+/// R9 (fast execution + differential): `ExamEffectPerSearchCount` must honor `limitCount`
+/// and consume `orderType = Random` RNG keys for ALL matching candidates before truncation.
+#[test]
+fn r9_effect_per_search_count_respects_limit_and_random_rng() {
+    let mut tables = empty_tables();
+    tables["ProduceCardSearch"] = data!([
+        {"id": "s_lim", "cardPositionType": "ProduceCardPositionType_Deck", "orderType": "ProduceCardSearchOrderType_Random", "limitCount": 1}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ping", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 10},
+        {"id": "per_cnt", "effectType": "ProduceExamEffectType_ExamEffectPerSearchCount", "produceCardSearchId": "s_lim", "chainProduceExamEffectId": "ping"}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "trigger", "playEffects": [{"produceExamEffectId": "per_cnt"}]},
+        {"id": "filler"}
+    ]);
+    let master = make_master(tables, data!({}));
+    let mut eng = Engine::empty(master, &mut data!({"noDraw": true}));
+    eng.rng = 123456;
+    eng.turn = 1;
+    eng.limit_turn = 3;
+    eng.play_per_turn = 1;
+    let t = eng.add_card(data!({"id": "trigger"}));
+    eng.pools.hand.push(t);
+    for _ in 0..3 {
+        let f = eng.add_card(data!({"id": "filler"}));
+        eng.pools.deck.push(f);
+    }
+
+    let rng_before = eng.rng;
+    let mut fast = FastEngine::try_from_engine(&eng).expect("must import");
+    eng.step(0).unwrap();
+    fast.step(0).unwrap();
+    assert_eq!(eng.score_of(), 10, "limitCount=1 must cap chained execution to 1");
+    assert_eq!(fast.score_of(), eng.score_of());
+    assert_ne!(eng.rng, rng_before, "Random orderType must advance RNG");
+    assert_eq!(fast.st.rng, eng.rng, "FastEngine RNG must match Engine exactly");
+}
+
+/// R10 (fast execution + differential):
+/// (A) `ExamEnthusiasticTurnAdd` converts `gimmick_zeal` to finite-duration `zeal` and extends it;
+/// (B) imported finite-duration `zeal` expires at turn end instead of persisting forever.
+#[test]
+fn r10_enthusiastic_turn_add_converts_gimmick_zeal_and_imported_zeal_expires() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ext", "effectType": "ProduceExamEffectType_ExamEnthusiasticTurnAdd", "effectValue1": 2},
+        {"id": "les", "effectType": "ProduceExamEffectType_ExamLesson", "effectValue1": 10, "effectCount": 1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "ext_card", "playEffects": [{"produceExamEffectId": "ext"}]},
+        {"id": "les_card", "playEffects": [{"produceExamEffectId": "les"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "fullPowerAutoEntry": 10}));
+
+    // Direction A: gimmick_zeal = 15, extend by 2 turns, cross turn boundary, play lesson
+    let mut cfg_a = data!({
+        "graveRecycle": false,
+        "turnTargets": ["vocal", "vocal", "vocal", "vocal", "vocal", "vocal"],
+        "attributePermils": {"vocal": 1000, "dance": 1000, "visual": 1000}
+    });
+    let mut eng_a = Engine::empty(master.clone(), &mut cfg_a);
+    eng_a.turn = 1;
+    eng_a.limit_turn = 6;
+    eng_a.play_per_turn = 1;
+    eng_a.draw_per_turn = 1;
+    eng_a.auto_end_turn = false;
+    eng_a.gimmick_zeal = 15;
+    let c_ext = eng_a.add_card(data!({"id": "ext_card"}));
+    let c_les1 = eng_a.add_card(data!({"id": "les_card"}));
+    let c_les2 = eng_a.add_card(data!({"id": "les_card"}));
+    let c_les3 = eng_a.add_card(data!({"id": "les_card"}));
+    eng_a.pools.hand.push(c_ext);
+    eng_a.pools.deck.extend([c_les1, c_les2, c_les3]);
+
+    let mut fast_a = FastEngine::try_from_engine(&eng_a).expect("must import");
+    // Turn 1: play ext (gimmick_zeal 15 -> zeal turns=3, ticks to 2 at end of turn 1)
+    // Turn 2: draw les1, play it (+15 zeal => 25), end turn (zeal ticks to 1)
+    // Turn 3: draw les2, end turn without playing (zeal ticks to 0 -> expires)
+    // Turn 4: draw les3, play it (+0 zeal => 10)
+    for act in [0, -1, 0, -1, -1, 0] {
+        eng_a.step(act).unwrap();
+        fast_a.step(act).unwrap();
+        assert_eq!(fast_a.score_of(), eng_a.score_of(), "score diff after act {act}");
+        assert_eq!(fast_a.st.gimmick_zeal, eng_a.gimmick_zeal);
+    }
+    assert_eq!(eng_a.score_of(), 35);
+
+    // Direction B: imported finite-duration zeal (turns=1, granted_turn=0) must expire at end of turn 1
+    let mut cfg_b = data!({
+        "graveRecycle": false,
+        "turnTargets": ["vocal", "vocal", "vocal", "vocal"],
+        "attributePermils": {"vocal": 1000, "dance": 1000, "visual": 1000}
+    });
+    let mut eng_b = Engine::empty(master, &mut cfg_b);
+    eng_b.turn = 1;
+    eng_b.limit_turn = 4;
+    eng_b.play_per_turn = 1;
+    eng_b.draw_per_turn = 1;
+    eng_b.auto_end_turn = false;
+    eng_b.statuses.push(crate::status::Status::new("zeal", "zeal", 20, 1, Some(0)));
+    let c_les = eng_b.add_card(data!({"id": "les_card"}));
+    eng_b.pools.deck.push(c_les);
+
+    let mut fast_b = FastEngine::try_from_engine(&eng_b).expect("must import finite zeal");
+    eng_b.step(-1).unwrap();
+    fast_b.step(-1).unwrap();
+    eng_b.step(0).unwrap();
+    fast_b.step(0).unwrap();
+    assert_eq!(eng_b.score_of(), 10, "imported 1-turn zeal must expire before turn 2");
+    assert_eq!(fast_b.score_of(), eng_b.score_of());
+}
+
+/// R11 (fast execution + differential): `ExamCardCreateSearch` fresh pool must respect both
+/// `produceCardBlackList` and `planIgnoreProduceCardWhiteList`.
+#[test]
+fn r11_create_search_pool_honors_blacklist_and_plan_whitelist() {
+    let mut tables = empty_tables();
+    tables["ProduceCard"] = data!([
+        {"id": "banned", "upgradeCount": 0, "planType": "ProducePlanType_Common"},
+        {"id": "wl", "upgradeCount": 0, "planType": "ProducePlanType_Plan2"},
+        {"id": "maker_ban", "upgradeCount": 0, "playEffects": [{"produceExamEffectId": "mk_ban"}]},
+        {"id": "maker_wl", "upgradeCount": 0, "playEffects": [{"produceExamEffectId": "mk_wl"}]}
+    ]);
+    tables["ProduceCardPool"] = data!([
+        {"id": "pool_ban", "produceCardRatios": [{"produceCardId": "banned", "upgradeCount": 0, "ratio": 1}]},
+        {"id": "pool_wl", "produceCardRatios": [{"produceCardId": "wl", "upgradeCount": 0, "ratio": 1}]}
+    ]);
+    tables["ProduceCardSearch"] = data!([
+        {"id": "s_ban", "produceCardPoolId": "pool_ban"},
+        {"id": "s_wl", "produceCardPoolId": "pool_wl"}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "mk_ban", "effectType": "ProduceExamEffectType_ExamCardCreateSearch", "produceCardSearchId": "s_ban", "movePositionType": "ProduceCardMovePositionType_Hand", "effectCount": 1},
+        {"id": "mk_wl", "effectType": "ProduceExamEffectType_ExamCardCreateSearch", "produceCardSearchId": "s_wl", "movePositionType": "ProduceCardMovePositionType_Hand", "effectCount": 1}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "fullPowerAutoEntry": 10}));
+
+    // Blacklist test: "banned" must NOT be created
+    let mut cfg_ban = data!({
+        "noDraw": true,
+        "planType": "ProducePlanType_Plan1",
+        "produceCardBlackList": ["banned"]
+    });
+    let mut eng_ban = Engine::empty(master.clone(), &mut cfg_ban);
+    eng_ban.turn = 1;
+    eng_ban.limit_turn = 3;
+    eng_ban.play_per_turn = 1;
+    let c0 = eng_ban.add_card(data!({"id": "maker_ban"}));
+    eng_ban.pools.hand.push(c0);
+    let mut fast_ban = FastEngine::try_from_engine(&eng_ban).expect("must import");
+    eng_ban.step(0).unwrap();
+    fast_ban.step(0).unwrap();
+    assert_eq!(eng_ban.pools.hand.len(), 0);
+    assert_eq!(fast_ban.hand_len(), 0, "blacklisted card must not be created");
+
+    // Cross-plan whitelist test: Plan2 card "wl" MUST be created under Plan1
+    let mut cfg_wl = data!({
+        "noDraw": true,
+        "planType": "ProducePlanType_Plan1",
+        "planIgnoreProduceCardWhiteList": ["wl"]
+    });
+    let mut eng_wl = Engine::empty(master, &mut cfg_wl);
+    eng_wl.turn = 1;
+    eng_wl.limit_turn = 3;
+    eng_wl.play_per_turn = 1;
+    let c1 = eng_wl.add_card(data!({"id": "maker_wl"}));
+    eng_wl.pools.hand.push(c1);
+    let mut fast_wl = FastEngine::try_from_engine(&eng_wl).expect("must import");
+    eng_wl.step(0).unwrap();
+    fast_wl.step(0).unwrap();
+    assert_eq!(eng_wl.pools.hand.len(), 1);
+    assert_eq!(fast_wl.hand_len(), 1, "whitelisted cross-plan card must be created");
+    assert_eq!(fast_wl.hand_card_id(0), "wl");
+}
+
+/// R12 (normal `Engine` audit vs non-audit): repeated `set_status_value` must produce the exact
+/// same total status turns regardless of whether `audit` is enabled.
+#[test]
+fn r12_engine_set_status_value_matches_between_audit_and_non_audit() {
+    let tables = empty_tables();
+    let master = make_master(tables, data!({}));
+    let mut e_audit = Engine::empty(master.clone(), &mut data!({"audit": true}));
+    let mut e_fast = Engine::empty(master, &mut data!({"audit": false}));
+    for e in [&mut e_audit, &mut e_fast] {
+        e.turn = 1;
+        e.limit_turn = 5;
+        e.set_status_value("parameterBuff", 1, Some(2));
+        e.set_status_value("parameterBuff", 1, Some(3));
+    }
+    assert_eq!(e_audit.status_turns("parameterBuff"), 5);
+    assert_eq!(
+        e_fast.status_turns("parameterBuff"),
+        e_audit.status_turns("parameterBuff"),
+        "non-audit Engine must preserve total parameterBuff turns identically to audit mode"
+    );
+}

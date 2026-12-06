@@ -95,6 +95,8 @@ macro_rules! card_fields {
             object: bool,
             id_flags: u8,
             id_hash: u64,
+            form_master: u64,
+            form_idx: u32,
             residual: Cell,
             // Hosted names the grant on every selected copy, even if it has no matching operand.
             // This is evidence, not part of the native card payload or the payout loop.
@@ -417,6 +419,22 @@ impl Card {
     pub(crate) fn set_upgrade_count(&mut self, v: i32) {
         self.mark(Key::UpgradeCount);
         self.upgrade_count = v;
+        self.form_master = 0;
+    }
+    #[inline(always)]
+    pub(crate) fn cached_form(&self, master_id: u64) -> Option<usize> {
+        if self.form_master == master_id && self.form_idx != u32::MAX {
+            Some(self.form_idx as usize)
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub(crate) fn bind_form(&mut self, master: &crate::Master) {
+        self.form_master = master.cache_id;
+        self.form_idx = master
+            .form_index_of(self.id(), self.upgrade_count)
+            .map_or(u32::MAX, |i| i as u32);
     }
     pub(crate) fn finish_upgrade(&mut self) {
         self.mark(Key::EffectLevels);

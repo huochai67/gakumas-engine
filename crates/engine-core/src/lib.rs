@@ -1,7 +1,7 @@
 //! Deterministic, in-process Gakumas exam simulation core, native MasterPack (.gkmp)
 //! loader/compiler, and multi-threaded GNRPA/PIMC solver.
 #[cfg(feature = "native-profile")]
-mod native_profile;
+pub mod native_profile;
 macro_rules! native_span {
     ($phase:ident) => {
         #[cfg(feature = "native-profile")]
@@ -18,6 +18,7 @@ pub mod data;
 mod effects;
 mod enchant_state;
 mod enchants;
+pub mod fast;
 mod gauges;
 mod growth;
 mod master;
@@ -42,6 +43,7 @@ pub use model::{
     Attr, Drink, Engine, Played, Pools, Stance, StanceCounts, DECK_AUDIT_DREW,
     DECK_AUDIT_HAND_AFTER_DRAW, DECK_AUDIT_NONTOP, DECK_AUDIT_RNG,
 };
+pub(crate) use status::Kind as StatusKind;
 pub use status::{Status, StatusList};
 use std::sync::Arc;
 

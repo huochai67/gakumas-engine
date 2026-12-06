@@ -466,8 +466,8 @@ impl Engine {
         } else {
             self.cards.truncate(common_cards);
         }
-        self.statuses.clone_from(&src.statuses);
-        self.enchantments.clone_from(&src.enchantments);
+        self.statuses.reset_from(&src.statuses);
+        self.enchantments.reset_from(&src.enchantments);
         self.scheduled.clone_from(&src.scheduled);
         self.drinks.clone_from(&src.drinks);
         self.played.clone_from(&src.played);
@@ -496,7 +496,8 @@ impl Engine {
     pub(crate) fn add_card(&mut self, row: Cell) -> C {
         self.add_physical_card(Card::from_cell(row))
     }
-    pub(crate) fn add_physical_card(&mut self, card: Card) -> C {
+    pub(crate) fn add_physical_card(&mut self, mut card: Card) -> C {
+        card.bind_form(&self.master);
         let id = self.cards.len();
         self.cards.push(Arc::new(card));
         self.x.growth_armed = false;
