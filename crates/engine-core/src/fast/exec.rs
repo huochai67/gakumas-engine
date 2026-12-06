@@ -46,7 +46,7 @@ pub(crate) struct FastCosts {
     pub aggressive: i32,
     pub good: i32,
     pub excellent: i32,
-    pub fixed_by: u8, // NONE8 if none
+    pub fixed_by: u16, // NONE16 if none
 }
 impl FastCosts {
     #[inline(always)]
@@ -72,10 +72,10 @@ struct ParamOpts {
 
 #[derive(Clone, Copy, Default)]
 struct PhaseEvt {
-    card: u8,       // NONE8
-    search: u8,     // NONE8
+    card: u16,        // NONE16
+    search: u16,      // NONE16
     search_form: u16, // NONE16 = use card's live form_idx
-    from_card: i8,  // -1=None, 0=false, 1=true
+    from_card: i8,    // -1=None, 0=false, 1=true
     has_gate: bool,
     gate: FastGate,
     queue: bool,
@@ -84,8 +84,8 @@ struct PhaseEvt {
 }
 
 const EVT_NONE: PhaseEvt = PhaseEvt {
-    card: NONE8,
-    search: NONE8,
+    card: NONE16,
+    search: NONE16,
     search_form: NONE16,
     from_card: -1,
     has_gate: false,
@@ -98,6 +98,75 @@ const EVT_NONE: PhaseEvt = PhaseEvt {
     ignore_turns: -1,
     ignore_after: false,
 };
+
+/// Stack-first `u16` buffer (zero heap allocation up to `MAX_CARDS`, spills seamlessly to heap `Vec`).
+struct SmallU16 {
+    inline: [u16; MAX_CARDS],
+    len: u8,
+    heap: Option<Box<Vec<u16>>>,
+}
+
+impl SmallU16 {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [0; MAX_CARDS],
+            len: 0,
+            heap: None,
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, v: u16) {
+        let n = self.len as usize;
+        if self.heap.is_none() && n < MAX_CARDS {
+            self.inline[n] = v;
+            self.len = (n + 1) as u8;
+        } else {
+            self.push_slow(v);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, v: u16) {
+        if let Some(h) = self.heap.as_mut() {
+            h.push(v);
+        } else {
+            let mut h = Vec::with_capacity(MAX_CARDS * 2);
+            h.extend_from_slice(&self.inline[..self.len as usize]);
+            h.push(v);
+            self.heap = Some(Box::new(h));
+        }
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        if self.heap.is_none() { self.len as usize } else { self.heap.as_deref().unwrap().len() }
+    }
+    #[inline(always)]
+    fn as_slice(&self) -> &[u16] {
+        if self.heap.is_none() { &self.inline[..self.len as usize] } else { self.heap.as_deref().unwrap().as_slice() }
+    }
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [u16] {
+        if self.heap.is_none() { &mut self.inline[..self.len as usize] } else { self.heap.as_deref_mut().unwrap().as_mut_slice() }
+    }
+    #[inline(always)]
+    fn truncate(&mut self, new_len: usize) {
+        if self.heap.is_none() {
+            if new_len < self.len as usize {
+                self.len = new_len as u8;
+            }
+        } else {
+            self.heap.as_deref_mut().unwrap().truncate(new_len);
+        }
+    }
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(h) = self.heap.as_deref_mut() {
+            h.clear();
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FastErr {
@@ -180,23 +249,59 @@ impl FastEngine {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_unmodeled(&mut self, msg: &str) -> FR {
+        self.ensure_overflow().unmodeled.push(msg.to_owned());
+        if self.round.strict {
+            self.st.unsupported = true;
+            Err(FastErr::Unsupported)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline(always)]
+    fn effect_op(&self, eidx: u16) -> EffectOp {
+        if (eidx & EFF_INLINE_BIT) == 0 {
+            self.fm().effects[eidx as usize].op
+        } else {
+            self.round.inline_effects[(eidx & !EFF_INLINE_BIT) as usize].op
+        }
+    }
+
+    #[inline(always)]
+    fn get_effect(&self, eidx: u16) -> (FastEffect, bool) {
+        if (eidx & EFF_INLINE_BIT) == 0 {
+            (self.fm().effects[eidx as usize], false)
+        } else {
+            self.get_effect_inline(eidx)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_effect_inline(&self, eidx: u16) -> (FastEffect, bool) {
+        (self.round.inline_effects[(eidx & !EFF_INLINE_BIT) as usize], true)
+    }
+
     #[inline(always)]
     fn permil_for_turn(&self, turn: i32) -> i32 {
-        let n = self.round.turn_permils_len as usize;
+        let n = self.round.n_turn_permils as usize;
         if n == 0 {
             return 1000;
         }
         let i = turn.wrapping_sub(1) as usize;
         if i < n {
-            self.round.turn_permils[i]
+            self.round.turn_permil_at(i)
         } else {
-            self.round.turn_permils[n - 1]
+            self.round.turn_permil_at(n - 1)
         }
     }
 
     #[inline(always)]
     fn current_target_attr(&self) -> u8 {
-        let n = self.round.turn_targets_len as usize;
+        let n = self.round.n_turn_targets as usize;
         if n == 0 {
             return 0;
         }
@@ -208,11 +313,11 @@ impl FastEngine {
         } else {
             i % n
         };
-        self.round.turn_targets[idx]
+        self.round.turn_target_at(idx)
     }
 
     // ------------------------------------------------------------------
-    // Layer / Status fast queries (O(1) bitmask skip!)
+    // Layer / Status fast queries (O(1) bitmask skip + cold overflow!)
     // ------------------------------------------------------------------
     #[inline(always)]
     fn has_layer(&self, k: StatusKind) -> bool {
@@ -228,6 +333,21 @@ impl FastEngine {
         let mut sum = 0i32;
         for i in 0..self.st.n_layers as usize {
             let l = &self.st.layers[i];
+            if l.kind == ku {
+                sum += l.value;
+            }
+        }
+        if self.overflow.is_some() {
+            sum += self.layer_val_ov(ku);
+        }
+        sum
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn layer_val_ov(&self, ku: u8) -> i32 {
+        let mut sum = 0i32;
+        for l in &self.overflow.as_deref().unwrap().extra_layers {
             if l.kind == ku {
                 sum += l.value;
             }
@@ -248,6 +368,21 @@ impl FastEngine {
                 sum += l.turns as i32;
             }
         }
+        if self.overflow.is_some() {
+            sum += self.layer_turns_ov(ku);
+        }
+        sum
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn layer_turns_ov(&self, ku: u8) -> i32 {
+        let mut sum = 0i32;
+        for l in &self.overflow.as_deref().unwrap().extra_layers {
+            if l.kind == ku {
+                sum += l.turns as i32;
+            }
+        }
         sum
     }
 
@@ -264,6 +399,21 @@ impl FastEngine {
                 m += l.value as f32 / 1000.0;
             }
         }
+        if self.overflow.is_some() {
+            m += self.layer_mult_ov(ku, live);
+        }
+        m
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn layer_mult_ov(&self, ku: u8, live: bool) -> f32 {
+        let mut m = 0.0f32;
+        for l in &self.overflow.as_deref().unwrap().extra_layers {
+            if l.kind == ku && (!live || l.turns > 0) {
+                m += l.value as f32 / 1000.0;
+            }
+        }
         m
     }
 
@@ -276,7 +426,7 @@ impl FastEngine {
 
     #[inline(always)]
     fn hand_slots(&self) -> usize {
-        (self.round.settings.hand_limit - self.st.hand_len as i32).max(0) as usize
+        (self.round.settings.hand_limit - self.hand_len() as i32).max(0) as usize
     }
 
     #[inline]
@@ -285,17 +435,22 @@ impl FastEngine {
         for i in 0..self.st.n_layers as usize {
             m |= 1u64 << self.st.layers[i].kind;
         }
+        if let Some(ov) = self.overflow.as_deref() {
+            for l in &ov.extra_layers {
+                m |= 1u64 << l.kind;
+            }
+        }
         self.st.layer_mask = m;
     }
 
     fn push_layer(&mut self, layer: FastLayer) -> FR {
         let n = self.st.n_layers as usize;
-        if n >= MAX_LAYERS {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+        if n < MAX_LAYERS && self.overflow.as_deref().is_none_or(|o| o.extra_layers.is_empty()) {
+            self.st.layers[n] = layer;
+            self.st.n_layers = (n + 1) as u8;
+        } else {
+            self.ensure_overflow().extra_layers.push(layer);
         }
-        self.st.layers[n] = layer;
-        self.st.n_layers = (n + 1) as u8;
         self.st.layer_mask |= 1u64 << layer.kind;
         Ok(())
     }
@@ -313,6 +468,22 @@ impl FastEngine {
             return;
         }
         let ku = k as u8;
+        let mut changed = false;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            for l in ov.extra_layers.iter_mut().rev() {
+                if left <= 0 { break; }
+                if l.kind == ku {
+                    let take = left.min(l.turns as i32);
+                    l.turns -= take as i16;
+                    left -= take;
+                }
+            }
+            let before = ov.extra_layers.len();
+            ov.extra_layers.retain(|l| l.turns > 0);
+            if ov.extra_layers.len() != before {
+                changed = true;
+            }
+        }
         for i in (0..self.st.n_layers as usize).rev() {
             if left <= 0 {
                 break;
@@ -324,7 +495,6 @@ impl FastEngine {
                 left -= take;
             }
         }
-        // Compact expired
         let mut w = 0usize;
         for r in 0..self.st.n_layers as usize {
             if self.st.layers[r].turns > 0 {
@@ -334,6 +504,9 @@ impl FastEngine {
         }
         if w != self.st.n_layers as usize {
             self.st.n_layers = w as u8;
+            changed = true;
+        }
+        if changed {
             self.recompute_layer_mask();
         }
     }
@@ -352,11 +525,21 @@ impl FastEngine {
                 }
             }
             self.st.n_layers = w as u8;
+            if let Some(ov) = self.overflow.as_deref_mut() {
+                ov.extra_layers.retain(|l| l.kind != ku);
+            }
             self.st.layer_mask &= !k.bit();
         } else {
             for i in 0..self.st.n_layers as usize {
                 if self.st.layers[i].kind == ku {
                     self.st.layers[i].turns = turns as i16;
+                }
+            }
+            if let Some(ov) = self.overflow.as_deref_mut() {
+                for l in &mut ov.extra_layers {
+                    if l.kind == ku {
+                        l.turns = turns as i16;
+                    }
                 }
             }
         }
@@ -392,11 +575,45 @@ impl FastEngine {
                 }
             }
         }
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            for i in 0..ov.extra_layers.len() {
+                let l = &mut ov.extra_layers[i];
+                if l.kind == ku {
+                    let stock = if (l.flags & LAYER_USES_TRUTHY) != 0 || l.uses != 0 {
+                        l.uses
+                    } else {
+                        1
+                    };
+                    if stock != 0 {
+                        let rem = stock - 1;
+                        if rem == 0 {
+                            ov.extra_layers.remove(i);
+                            self.recompute_layer_mask();
+                        } else {
+                            l.uses = rem;
+                            l.flags |= LAYER_USES_TRUTHY;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
         false
     }
 
     fn recover_debuffs(&mut self, amount: i32) {
         let mut removed = 0;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            let mut i = ov.extra_layers.len();
+            while i > 0 && removed < amount {
+                i -= 1;
+                let k: StatusKind = unsafe { std::mem::transmute(ov.extra_layers[i].kind) };
+                if k.is_debuff() {
+                    ov.extra_layers.remove(i);
+                    removed += 1;
+                }
+            }
+        }
         let mut i = self.st.n_layers as usize;
         while i > 0 && removed < amount {
             i -= 1;
@@ -435,8 +652,8 @@ impl FastEngine {
         }
         let ae = self.st.active_enchant;
         ae != NONE8
-            && (self.st.enchants[ae as usize].flags & ENC_FROM_ITEM) != 0
-            && self.st.playing == NONE8
+            && (self.enchant_ref(ae as usize).flags & ENC_FROM_ITEM) != 0
+            && self.playing_card() == NONE16
             && !self.st.resolving_play_triggers
             && !self.st.in_play_card
     }
@@ -490,8 +707,8 @@ impl FastEngine {
         match kind {
             StatusKind::cardCostFix => {
                 if self.has_layer(kind) {
-                    for i in (0..self.st.n_layers as usize).rev() {
-                        let l = &mut self.st.layers[i];
+                    for i in (0..self.layer_count()).rev() {
+                        let l = self.layer_mut(i);
                         if l.kind == ku
                             && l.value == amount
                             && l.search_idx == search_idx
@@ -531,8 +748,8 @@ impl FastEngine {
                     return Ok(());
                 }
                 if self.has_layer(kind) {
-                    for i in 0..self.st.n_layers as usize {
-                        let l = &mut self.st.layers[i];
+                    for i in 0..self.layer_count() {
+                        let l = self.layer_mut(i);
                         if l.kind == ku
                             && if kind == StatusKind::cardPlayLimit {
                                 l.search_idx == search_idx
@@ -551,8 +768,8 @@ impl FastEngine {
             }
             StatusKind::enthusiasticAddFix | StatusKind::fullPowerPointAdditive => {
                 if self.has_layer(kind) {
-                    for i in 0..self.st.n_layers as usize {
-                        let l = &mut self.st.layers[i];
+                    for i in 0..self.layer_count() {
+                        let l = self.layer_mut(i);
                         if l.kind == ku && l.turns as i32 == duration {
                             l.value += amount;
                             return Ok(());
@@ -573,8 +790,8 @@ impl FastEngine {
             | StatusKind::concentrationLessonAdditive
             | StatusKind::lessonParameterMultiple => {
                 if self.has_layer(kind) {
-                    for i in (0..self.st.n_layers as usize).rev() {
-                        let l = &mut self.st.layers[i];
+                    for i in (0..self.layer_count()).rev() {
+                        let l = self.layer_mut(i);
                         if l.kind == ku
                             && (l.turns as i32 == duration || (l.turns >= 900 && duration >= 900))
                         {
@@ -632,6 +849,23 @@ impl FastEngine {
             }
         }
         self.st.n_layers = w as u8;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.extra_layers.retain_mut(|l| {
+                if (l.flags & LAYER_TICK_ON_GRANT) != 0 || l.grant_turn != turn {
+                    l.turns -= 1;
+                }
+                if l.kind == StatusKind::metamorphoseBefore as u8 && l.turns <= 0 {
+                    l.kind = StatusKind::metamorphoseAfter as u8;
+                    l.turns = 999;
+                }
+                if l.turns > 0 {
+                    mask |= 1u64 << l.kind;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         self.st.layer_mask = mask;
     }
 
@@ -643,6 +877,13 @@ impl FastEngine {
         for i in 0..self.st.n_layers as usize {
             if self.st.layers[i].kind == ku {
                 self.st.layers[i].turns = self.st.layers[i].turns.saturating_add(add as i16);
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            for l in &mut ov.extra_layers {
+                if l.kind == ku {
+                    l.turns = l.turns.saturating_add(add as i16);
+                }
             }
         }
     }
@@ -760,8 +1001,8 @@ impl FastEngine {
                 ClauseKind::FullPowerChangeCountUp => self.st.stance_counts[2] as f64,
                 ClauseKind::DebuffCountUp => {
                     let mut cnt = 0;
-                    for i in 0..self.st.n_layers as usize {
-                        let k: StatusKind = unsafe { std::mem::transmute(self.st.layers[i].kind) };
+                    for i in 0..self.layer_count() {
+                        let k: StatusKind = unsafe { std::mem::transmute(self.layer_ref(i).kind) };
                         if k.is_debuff() { cnt += 1; }
                     }
                     cnt as f64
@@ -818,100 +1059,262 @@ impl FastEngine {
     }
 
     // ------------------------------------------------------------------
-    // Search & Card Matching (1-ns bitset + exact grown-card slow path!)
+    // Search & Card Matching (1-ns bitset + pure integer grown-card path!)
     // ------------------------------------------------------------------
     #[cold]
     #[inline(never)]
-    fn card_matches_search_grown(&self, c: u8, sidx: u16, form_override: u16) -> FR<bool> {
-        let card = &self.st.cards[c as usize];
+    fn card_matches_search_native_slow(&self, c: u16, sidx: u16, form_override: u16) -> bool {
+        const STATIC_MASK: u16 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 9);
+        let fm = self.fm();
+        let sr = fm.searches[sidx as usize];
+        let sm = fm.search_meta[sidx as usize];
+        let fb = sr.filter_bits;
+        let card = self.card_ref(c);
         let fi = if form_override != NONE16 { form_override } else { card.form_idx };
-        let sv = self.master.search_view_at(sidx as usize);
-        if card.grown_slot != NONE8 {
-            let orig = &self.round.grown_cards[card.grown_slot as usize];
+        let form = fm.forms[fi as usize];
+        if (fb & STATIC_MASK) != 0 && !fm.search_static_form_matches(&self.master, sidx as usize, fi as usize) {
+            return false;
+        }
+        if (fb & (1 << 2)) != 0 {
             let target_up = if form_override != NONE16 {
-                self.fm().forms[fi as usize].upgrade_count as i32
+                form.upgrade_count as i32
             } else {
                 card.up as i32
             };
-            let res = if orig.upgrade_count() == target_up {
-                sv.matches(&self.master, orig)
-            } else {
-                let mut cloned = (**orig).clone();
-                cloned.set_upgrade_count(target_up);
-                sv.matches(&self.master, &cloned)
-            };
-            return res.map_err(|_| FastErr::Unsupported);
+            if target_up < 0 || target_up >= 16 || (sm.upgrade_mask & (1u16 << target_up)) == 0 {
+                return false;
+            }
         }
-        Err(FastErr::Unsupported)
+        if (fb & (1 << 6)) != 0 {
+            let ok = match sm.status_kind {
+                SEARCH_STAT_LOST_PLAY => (form.status_bits & FORM_STAT_LOST_PLAY) != 0,
+                SEARCH_STAT_GRAVE_PLAY => (form.status_bits & FORM_STAT_GRAVE_PLAY) != 0,
+                SEARCH_STAT_INITIAL => (form.flags & FORM_IS_INITIAL) != 0 || (card.flags & CARD_INITIAL_GROW) != 0,
+                SEARCH_STAT_RESTRICT => (form.status_bits & FORM_STAT_RESTRICT) != 0,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        let mut need_ty = (fb & (1 << 7)) != 0;
+        let mut need_group = (fb & (1 << 8)) != 0;
+        if need_ty || need_group {
+            let want_ty = sm.want_effect_type_id;
+            let want_groups = &fm.groups[sm.groups_start as usize..sm.groups_start as usize + sm.groups_len as usize];
+            let has_matching_group = |gs: u32, gl: u16| -> bool {
+                if gl == 0 || want_groups.is_empty() {
+                    return false;
+                }
+                let slice = &fm.groups[gs as usize..gs as usize + gl as usize];
+                slice.iter().any(|g| want_groups.contains(g))
+            };
+            let check_eff = |eidx: u16, need_ty: &mut bool, need_group: &mut bool| {
+                if eidx == NONE16 || (eidx & EFF_INLINE_BIT) != 0 {
+                    return;
+                }
+                let em = fm.effect_meta[eidx as usize];
+                if *need_ty && want_ty != 0 && em.effect_type_id == want_ty {
+                    *need_ty = false;
+                }
+                if *need_group && has_matching_group(em.groups_start, em.groups_len) {
+                    *need_group = false;
+                }
+            };
+            // Base form play effects
+            let ps = form.plays_start as usize;
+            let pl = form.plays_len as usize;
+            for link in &fm.play_links[ps..ps + pl] {
+                check_eff(link.effect_idx, &mut need_ty, &mut need_group);
+                if !need_ty && !need_group {
+                    return true;
+                }
+            }
+            let check_grow = |gidx: u16, need_ty: &mut bool, need_group: &mut bool| {
+                let g = fm.grows[gidx as usize];
+                if *need_group && has_matching_group(g.groups_start, g.groups_len) {
+                    *need_group = false;
+                }
+                if g.play_effect_idx != NONE16 {
+                    check_eff(g.play_effect_idx, need_ty, need_group);
+                }
+            };
+            // Static imported customize / dynamic grows
+            if card.grown_slot != NONE8 {
+                let (s_start, s_len) = self.round.card_search_grows_spans[card.grown_slot as usize];
+                for &gidx in &self.round.card_search_grows[s_start as usize..s_start as usize + s_len as usize] {
+                    check_grow(gidx, &mut need_ty, &mut need_group);
+                    if !need_ty && !need_group {
+                        return true;
+                    }
+                }
+            } else if let Some(ov) = self.overflow.as_deref() {
+                for &(hc, s_start, s_len) in &ov.grown_slot_ov {
+                    if hc == c {
+                        for &gidx in &self.round.card_search_grows[s_start as usize..s_start as usize + s_len as usize] {
+                            check_grow(gidx, &mut need_ty, &mut need_group);
+                            if !need_ty && !need_group {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Runtime dynamic grows added during the exam
+            if let Some(ov) = self.overflow.as_deref() {
+                for &(hc, gidx) in &ov.dyn_search_grows {
+                    if hc == c {
+                        check_grow(gidx, &mut need_ty, &mut need_group);
+                        if !need_ty && !need_group {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if need_ty || need_group {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
-    fn card_matches_search_form_with(&self, c: u8, sidx: u16, form_override: u16) -> FR<bool> {
+    fn card_matches_search_form_with(&self, c: u16, sidx: u16, form_override: u16) -> bool {
         const DYNAMIC_FILTER_BITS: u16 = (1 << 6) | (1 << 7) | (1 << 8); // STATUS | EFFECT | GROUPS
         let fm = self.fm();
         let sr = fm.searches[sidx as usize];
         let fb = sr.filter_bits;
         if (fb & ((1 << 11) - 1)) == 0 {
-            return Ok(true);
+            return true;
         }
-        let card = &self.st.cards[c as usize];
+        let card = self.card_ref(c);
         if (fb & (1 << 10)) != 0 && card.cust_count <= 0 {
-            return Ok(false);
+            return false;
         }
         if (fb & DYNAMIC_FILTER_BITS) != 0 && (card.flags & CARD_HAS_SEARCH_GROW) != 0 {
-            return self.card_matches_search_grown(c, sidx, form_override);
+            return self.card_matches_search_native_slow(c, sidx, form_override);
         }
         let fi = if form_override != NONE16 { form_override } else { card.form_idx };
         if (fb & (1 << 2)) != 0 && form_override == NONE16 && card.up as i32 != fm.forms[fi as usize].upgrade_count as i32 {
-            let cid = crate::s(&self.master.form_row(fi as usize)["id"]);
-            let tmp = crate::Card::fresh(std::sync::Arc::from(cid), card.up as i32);
-            return self.master.search_view_at(sidx as usize).matches(&self.master, &tmp).map_err(|_| FastErr::Unsupported);
+            return self.card_matches_search_native_slow(c, sidx, form_override);
         }
-        Ok(self.master.search_form_matches(sidx as usize, fi as usize))
+        self.master.search_form_matches(sidx as usize, fi as usize)
     }
 
     #[inline]
-    fn card_matches_search_form(&self, c: u8, sidx: u16) -> FR<bool> {
+    fn card_matches_search_form(&self, c: u16, sidx: u16) -> bool {
         self.card_matches_search_form_with(c, sidx, NONE16)
     }
 
-    fn card_in_search_with(&mut self, c: u8, sidx: u16, form_override: u16) -> FR<bool> {
+    fn card_in_search_with(&mut self, c: u16, sidx: u16, form_override: u16) -> FR<bool> {
         let fm = self.fm();
         let sr = fm.searches[sidx as usize];
         if sr.is_direct_pos {
-            return self.card_matches_search_form_with(c, sidx, form_override);
+            return Ok(self.card_matches_search_form_with(c, sidx, form_override));
         }
-        let saved = self.st.cards[c as usize].form_idx;
+        let saved = self.card_ref(c).form_idx;
         if form_override != NONE16 {
-            self.st.cards[c as usize].form_idx = form_override;
+            self.card_mut(c).form_idx = form_override;
         }
         let res = self.card_in_search(c, sidx);
         if form_override != NONE16 {
-            self.st.cards[c as usize].form_idx = saved;
+            self.card_mut(c).form_idx = saved;
         }
         res
     }
 
-    fn card_in_search(&mut self, c: u8, sidx: u16) -> FR<bool> {
+    fn collect_search_inline(&self, sidx: u16, upgrade_only: bool, out: &mut [u16; MAX_CARDS]) -> usize {
+        let sr = self.fm().searches[sidx as usize];
+        let mut n = 0usize;
+        let mut push_pile = |pile: &[u8]| {
+            for &c8 in pile {
+                let c = c8 as u16;
+                if self.card_matches_search_form(c, sidx) {
+                    if upgrade_only && !self.can_temp_upgrade(c) {
+                        continue;
+                    }
+                    out[n] = c;
+                    n += 1;
+                }
+            }
+        };
+        let playing = self.playing_card();
+        match sr.pos {
+            SearchPos::Hand => push_pile(&self.st.hand[..self.st.hand_len as usize]),
+            SearchPos::Deck => push_pile(&self.st.deck[..self.st.deck_len as usize]),
+            SearchPos::Grave => push_pile(&self.st.grave[..self.st.grave_len as usize]),
+            SearchPos::Hold => push_pile(&self.st.hold[..self.st.hold_len as usize]),
+            SearchPos::Lost => push_pile(&self.st.lost[..self.st.lost_len as usize]),
+            SearchPos::DeckAll => {
+                push_pile(&self.st.hand[..self.st.hand_len as usize]);
+                push_pile(&self.st.deck[..self.st.deck_len as usize]);
+                push_pile(&self.st.grave[..self.st.grave_len as usize]);
+                push_pile(&self.st.lost[..self.st.lost_len as usize]);
+                push_pile(&self.st.hold[..self.st.hold_len as usize]);
+                if playing != NONE16
+                    && !out[..n].contains(&playing)
+                    && self.card_matches_search_form(playing, sidx)
+                    && (!upgrade_only || self.can_temp_upgrade(playing))
+                {
+                    out[n] = playing;
+                    n += 1;
+                }
+            }
+            SearchPos::NotLost => {
+                push_pile(&self.st.hand[..self.st.hand_len as usize]);
+                push_pile(&self.st.deck[..self.st.deck_len as usize]);
+                push_pile(&self.st.grave[..self.st.grave_len as usize]);
+                push_pile(&self.st.hold[..self.st.hold_len as usize]);
+                if playing != NONE16
+                    && self.card_matches_search_form(playing, sidx)
+                    && (!upgrade_only || self.can_temp_upgrade(playing))
+                {
+                    out[n] = playing;
+                    n += 1;
+                }
+            }
+            SearchPos::DeckGrave => {
+                push_pile(&self.st.deck[..self.st.deck_len as usize]);
+                push_pile(&self.st.grave[..self.st.grave_len as usize]);
+            }
+            SearchPos::HandGrave => {
+                push_pile(&self.st.hand[..self.st.hand_len as usize]);
+                push_pile(&self.st.grave[..self.st.grave_len as usize]);
+            }
+            SearchPos::DeckHand => {
+                push_pile(&self.st.deck[..self.st.deck_len as usize]);
+                push_pile(&self.st.hand[..self.st.hand_len as usize]);
+            }
+            SearchPos::Target => {
+                if playing != NONE16 && self.card_matches_search_form(playing, sidx) {
+                    out[n] = playing;
+                    n += 1;
+                }
+            }
+            SearchPos::RandomPool => unreachable!(),
+        }
+        n
+    }
+
+    fn card_in_search(&mut self, c: u16, sidx: u16) -> FR<bool> {
         let fm = self.fm();
         let sr = fm.searches[sidx as usize];
         if sr.is_direct_pos {
-            return self.card_matches_search_form(c, sidx);
+            return Ok(self.card_matches_search_form(c, sidx));
         }
         if sr.is_fresh_pool {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+            // Fresh pool lottery tickets are never equal to an existing live card handle;
+            // still consume Random RNG keys identically to `pools.rs:704-708`.
+            let _ = self.search_count_idx(sidx)?;
+            return Ok(false);
         }
-        let mut found = false;
-        let mut cands = [0u8; MAX_CARDS];
-        let nc = self.collect_search_candidates(sidx, false, &mut cands)?;
+        if self.overflow.is_some() && self.has_pool_overflow() {
+            return self.card_in_search_ov(c, sidx);
+        }
+        let mut cands = [0u16; MAX_CARDS];
+        let nc = self.collect_search_inline(sidx, false, &mut cands);
         if sr.limit <= 0 {
-            for i in 0..nc {
-                if cands[i] == c {
-                    found = true;
-                    break;
-                }
-            }
+            let found = cands[..nc].contains(&c);
             if sr.order == SearchOrder::Random {
                 for _ in 0..nc {
                     self.next_key();
@@ -919,95 +1322,205 @@ impl FastEngine {
             }
             return Ok(found);
         }
-        let mut n = nc;
-        self.order_cards(&mut cands[..n], sr.order);
-        n = n.min(sr.limit as usize);
-        for i in 0..n {
-            if cands[i] == c {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.order_cards(&mut cands[..nc], sr.order);
+        let n = nc.min(sr.limit as usize);
+        Ok(cands[..n].contains(&c))
     }
 
-    fn collect_search_candidates(&mut self, sidx: u16, upgrade_only: bool, out: &mut [u8; MAX_CARDS]) -> FR<usize> {
-        let fm = self.fm();
-        let sr = fm.searches[sidx as usize];
-        if sr.is_fresh_pool {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+    #[cold]
+    #[inline(never)]
+    fn card_in_search_ov(&mut self, c: u16, sidx: u16) -> FR<bool> {
+        let sr = self.fm().searches[sidx as usize];
+        let mut cands = SmallU16::new();
+        self.collect_search_candidates(sidx, false, &mut cands)?;
+        let nc = cands.len();
+        if sr.limit <= 0 {
+            let found = cands.as_slice().contains(&c);
+            if sr.order == SearchOrder::Random {
+                for _ in 0..nc {
+                    self.next_key();
+                }
+            }
+            return Ok(found);
         }
-        let mut n = 0usize;
-        let push_pile = |pile: &[u8], out: &mut [u8; MAX_CARDS], n: &mut usize| -> FR {
-            for &c in pile {
-                if self.card_matches_search_form(c, sidx)? {
+        self.order_cards(cands.as_mut_slice(), sr.order);
+        let n = nc.min(sr.limit as usize);
+        Ok(cands.as_slice()[..n].contains(&c))
+    }
+
+    fn collect_search_candidates(&mut self, sidx: u16, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
+        out.clear();
+        let sr = self.fm().searches[sidx as usize];
+        if sr.is_fresh_pool {
+            return self.collect_fresh_pool_candidates(sidx, upgrade_only, out);
+        }
+        if self.has_pool_overflow() {
+            return self.collect_search_candidates_overflow(sidx, upgrade_only, out);
+        }
+        let push_pile = |pile: &[u8], out: &mut SmallU16| {
+            for &c8 in pile {
+                let c = c8 as u16;
+                if self.card_matches_search_form(c, sidx) {
                     if upgrade_only && !self.can_temp_upgrade(c) {
                         continue;
                     }
-                    if *n < MAX_CARDS {
-                        out[*n] = c;
-                        *n += 1;
-                    }
+                    out.push(c);
                 }
             }
-            Ok(())
         };
+        let playing = self.playing_card();
         match sr.pos {
-            SearchPos::Hand => push_pile(&self.st.hand[..self.st.hand_len as usize], out, &mut n)?,
-            SearchPos::Deck => push_pile(&self.st.deck[..self.st.deck_len as usize], out, &mut n)?,
-            SearchPos::Grave => push_pile(&self.st.grave[..self.st.grave_len as usize], out, &mut n)?,
-            SearchPos::Hold => push_pile(&self.st.hold[..self.st.hold_len as usize], out, &mut n)?,
-            SearchPos::Lost => push_pile(&self.st.lost[..self.st.lost_len as usize], out, &mut n)?,
+            SearchPos::Hand => push_pile(&self.st.hand[..self.st.hand_len as usize], out),
+            SearchPos::Deck => push_pile(&self.st.deck[..self.st.deck_len as usize], out),
+            SearchPos::Grave => push_pile(&self.st.grave[..self.st.grave_len as usize], out),
+            SearchPos::Hold => push_pile(&self.st.hold[..self.st.hold_len as usize], out),
+            SearchPos::Lost => push_pile(&self.st.lost[..self.st.lost_len as usize], out),
             SearchPos::DeckAll => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out, &mut n)?;
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out, &mut n)?;
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out, &mut n)?;
-                push_pile(&self.st.lost[..self.st.lost_len as usize], out, &mut n)?;
-                push_pile(&self.st.hold[..self.st.hold_len as usize], out, &mut n)?;
-                if self.st.playing != NONE8 {
-                    let p = self.st.playing;
-                    if !out[..n].contains(&p) && self.card_matches_search_form(p, sidx)? && (!upgrade_only || self.can_temp_upgrade(p)) {
-                        out[n] = p;
-                        n += 1;
-                    }
+                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
+                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
+                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
+                push_pile(&self.st.lost[..self.st.lost_len as usize], out);
+                push_pile(&self.st.hold[..self.st.hold_len as usize], out);
+                if playing != NONE16
+                    && !out.as_slice().contains(&playing)
+                    && self.card_matches_search_form(playing, sidx)
+                    && (!upgrade_only || self.can_temp_upgrade(playing))
+                {
+                    out.push(playing);
                 }
             }
             SearchPos::NotLost => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out, &mut n)?;
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out, &mut n)?;
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out, &mut n)?;
-                push_pile(&self.st.hold[..self.st.hold_len as usize], out, &mut n)?;
-                if self.st.playing != NONE8 && self.card_matches_search_form(self.st.playing, sidx)? {
-                    if (!upgrade_only || self.can_temp_upgrade(self.st.playing)) && n < MAX_CARDS {
-                        out[n] = self.st.playing;
-                        n += 1;
-                    }
+                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
+                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
+                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
+                push_pile(&self.st.hold[..self.st.hold_len as usize], out);
+                if playing != NONE16
+                    && self.card_matches_search_form(playing, sidx)
+                    && (!upgrade_only || self.can_temp_upgrade(playing))
+                {
+                    out.push(playing);
                 }
             }
             SearchPos::DeckGrave => {
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out, &mut n)?;
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out, &mut n)?;
+                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
+                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
             }
             SearchPos::HandGrave => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out, &mut n)?;
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out, &mut n)?;
+                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
+                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
             }
             SearchPos::DeckHand => {
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out, &mut n)?;
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out, &mut n)?;
+                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
+                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
             }
             SearchPos::Target => {
-                if self.st.playing != NONE8 && self.card_matches_search_form(self.st.playing, sidx)? {
-                    out[0] = self.st.playing;
-                    n = 1;
+                if playing != NONE16 && self.card_matches_search_form(playing, sidx) {
+                    out.push(playing);
                 }
             }
-            _ => {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
+            SearchPos::RandomPool => unreachable!(),
+        }
+        Ok(out.len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_search_candidates_overflow(&self, sidx: u16, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
+        let sr = self.fm().searches[sidx as usize];
+        let p = self.overflow.as_deref().unwrap().pools.as_ref().unwrap();
+        let push_pile = |pile: &[u16], out: &mut SmallU16| {
+            for &c in pile {
+                if self.card_matches_search_form(c, sidx) {
+                    if upgrade_only && !self.can_temp_upgrade(c) {
+                        continue;
+                    }
+                    out.push(c);
+                }
+            }
+        };
+        let playing = self.playing_card();
+        match sr.pos {
+            SearchPos::Hand => push_pile(&p.hand, out),
+            SearchPos::Deck => push_pile(&p.deck, out),
+            SearchPos::Grave => push_pile(&p.grave, out),
+            SearchPos::Hold => push_pile(&p.hold, out),
+            SearchPos::Lost => push_pile(&p.lost, out),
+            SearchPos::DeckAll => {
+                push_pile(&p.hand, out);
+                push_pile(&p.deck, out);
+                push_pile(&p.grave, out);
+                push_pile(&p.lost, out);
+                push_pile(&p.hold, out);
+                if playing != NONE16
+                    && !out.as_slice().contains(&playing)
+                    && self.card_matches_search_form(playing, sidx)
+                    && (!upgrade_only || self.can_temp_upgrade(playing))
+                {
+                    out.push(playing);
+                }
+            }
+            SearchPos::NotLost => {
+                push_pile(&p.hand, out);
+                push_pile(&p.deck, out);
+                push_pile(&p.grave, out);
+                push_pile(&p.hold, out);
+                if playing != NONE16
+                    && self.card_matches_search_form(playing, sidx)
+                    && (!upgrade_only || self.can_temp_upgrade(playing))
+                {
+                    out.push(playing);
+                }
+            }
+            SearchPos::DeckGrave => {
+                push_pile(&p.deck, out);
+                push_pile(&p.grave, out);
+            }
+            SearchPos::HandGrave => {
+                push_pile(&p.hand, out);
+                push_pile(&p.grave, out);
+            }
+            SearchPos::DeckHand => {
+                push_pile(&p.deck, out);
+                push_pile(&p.hand, out);
+            }
+            SearchPos::Target => {
+                if playing != NONE16 && self.card_matches_search_form(playing, sidx) {
+                    out.push(playing);
+                }
+            }
+            SearchPos::RandomPool => unreachable!(),
+        }
+        Ok(out.len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_fresh_pool_candidates(&mut self, sidx: u16, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
+        let sr = self.fm().searches[sidx as usize];
+        let plan = self.round.plan_code;
+        let ps = sr.pool_start as usize;
+        let pl = sr.pool_len as usize;
+        let mut forms: Vec<u16> = Vec::with_capacity(pl);
+        for ent in &self.fm().pool_entries[ps..ps + pl] {
+            if (ent.plan_code != 0 && ent.plan_code != plan && !self.round.is_whitelisted(ent.form_idx))
+                || self.round.is_blacklisted(ent.form_idx)
+            {
+                continue;
+            }
+            let form = self.fm().forms[ent.form_idx as usize];
+            if upgrade_only && !(form.upgrade_count == 0 && (form.flags & FORM_CAN_UPGRADE) != 0) {
+                continue;
+            }
+            for _ in 0..ent.copies {
+                forms.push(ent.form_idx);
             }
         }
-        Ok(n)
+        for fi in forms {
+            let up = self.fm().forms[fi as usize].upgrade_count;
+            let c = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
+            out.push(c);
+        }
+        Ok(out.len())
     }
 
     fn search_count_idx(&mut self, sidx: u16) -> FR<i32> {
@@ -1017,10 +1530,6 @@ impl FastEngine {
         let sr = self.fm().searches[sidx as usize];
         let size = if sr.is_fresh_pool {
             let plan = self.round.plan_code;
-            if plan == 4 {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
             let ps = sr.pool_start as usize;
             let pl = sr.pool_len as usize;
             let mut total = 0usize;
@@ -1033,9 +1542,11 @@ impl FastEngine {
                 total += ent.copies as usize;
             }
             total
+        } else if self.overflow.is_some() && self.has_pool_overflow() {
+            self.search_count_ov(sidx)?
         } else {
-            let mut cands = [0u8; MAX_CARDS];
-            self.collect_search_candidates(sidx, false, &mut cands)?
+            let mut cands = [0u16; MAX_CARDS];
+            self.collect_search_inline(sidx, false, &mut cands)
         };
         if sr.order == SearchOrder::Random {
             for _ in 0..size {
@@ -1049,27 +1560,51 @@ impl FastEngine {
         })
     }
 
-    fn order_cards(&mut self, hits: &mut [u8], order: SearchOrder) {
+    #[cold]
+    #[inline(never)]
+    fn search_count_ov(&mut self, sidx: u16) -> FR<usize> {
+        let mut cands = SmallU16::new();
+        self.collect_search_candidates(sidx, false, &mut cands)
+    }
+
+    fn order_cards(&mut self, hits: &mut [u16], order: SearchOrder) {
         match order {
             SearchOrder::First => {}
             SearchOrder::Last => hits.reverse(),
             SearchOrder::Random => {
                 let n = hits.len();
-                let mut keyed = [(0i32, 0u8, 0u8); MAX_CARDS];
-                for i in 0..n {
-                    keyed[i] = (self.next_key() as i32, i as u8, hits[i]);
-                }
-                keyed[..n].sort_unstable_by_key(|&(k, i, _)| (k, i));
-                for i in 0..n {
-                    hits[i] = keyed[i].2;
+                if n <= MAX_CARDS {
+                    let mut keyed = [(0i32, 0u16, 0u16); MAX_CARDS];
+                    for i in 0..n {
+                        keyed[i] = (self.next_key() as i32, i as u16, hits[i]);
+                    }
+                    keyed[..n].sort_unstable_by_key(|&(k, i, _)| (k, i));
+                    for i in 0..n {
+                        hits[i] = keyed[i].2;
+                    }
+                } else {
+                    self.order_cards_ov(hits);
                 }
             }
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn order_cards_ov(&mut self, hits: &mut [u16]) {
+        let n = hits.len();
+        let mut keyed: Vec<(i32, usize, u16)> = (0..n)
+            .map(|i| (self.next_key() as i32, i, hits[i]))
+            .collect();
+        keyed.sort_unstable_by_key(|&(k, i, _)| (k, i));
+        for i in 0..n {
+            hits[i] = keyed[i].2;
+        }
+    }
+
     #[inline]
-    fn can_temp_upgrade(&self, c: u8) -> bool {
-        let card = &self.st.cards[c as usize];
+    fn can_temp_upgrade(&self, c: u16) -> bool {
+        let card = self.card_ref(c);
         let raw = if card.base_up >= 0 {
             card.base_up as i32 + card.effect_levels as i32
         } else {
@@ -1125,8 +1660,8 @@ impl FastEngine {
         f
     }
 
-    fn card_stats(&mut self, c: u8) -> FR<(FastCosts, i32)> {
-        let card = self.st.cards[c as usize];
+    fn card_stats(&mut self, c: u16) -> FR<(FastCosts, i32)> {
+        let card = *self.card_ref(c);
         let form = self.fm().forms[card.form_idx as usize];
         let is_stamina = form.cost_type == COST_STAMINA;
         let penetrate = form.force_stamina > 0;
@@ -1150,16 +1685,16 @@ impl FastEngine {
 
         let listed_raw = self.stamina_cost_factor(cost as f32).ceil() as i32;
         let surcharge = (self.st.stance_ty == 1 && self.st.stance_step >= 2) as i32;
-        let mut fixed_by = NONE8;
+        let mut fixed_by = NONE16;
         if is_stamina && self.has_layer(StatusKind::cardCostFix) {
             let ku = StatusKind::cardCostFix as u8;
-            for i in 0..self.st.n_layers as usize {
-                let l = self.st.layers[i];
+            for i in 0..self.layer_count() {
+                let l = *self.layer_ref(i);
                 if l.kind != ku || ((l.flags & LAYER_USES_TRUTHY) != 0 && l.used >= l.uses) {
                     continue;
                 }
                 if l.search_idx == NONE16 || self.card_in_search(c, l.search_idx)? {
-                    fixed_by = i as u8;
+                    fixed_by = i as u16;
                     break;
                 }
             }
@@ -1176,8 +1711,8 @@ impl FastEngine {
             }
         };
         let listed = adjust(listed_raw);
-        let final_cost = if fixed_by != NONE8 {
-            adjust(self.st.layers[fixed_by as usize].value.max(0))
+        let final_cost = if fixed_by != NONE16 {
+            adjust(self.layer_ref(fixed_by as usize).value.max(0))
         } else {
             listed
         };
@@ -1218,18 +1753,18 @@ impl FastEngine {
     }
 
     #[inline]
-    fn is_play_restricted(&mut self, c: u8) -> FR<bool> {
+    fn is_play_restricted(&self, c: u16) -> bool {
         if !self.has_layer(StatusKind::cardPlayLimit) {
-            return Ok(false);
+            return false;
         }
         let ku = StatusKind::cardPlayLimit as u8;
-        for i in 0..self.st.n_layers as usize {
-            let l = self.st.layers[i];
-            if l.kind == ku && l.search_idx != NONE16 && self.card_matches_search_form(c, l.search_idx)? {
-                return Ok(true);
+        for i in 0..self.layer_count() {
+            let l = *self.layer_ref(i);
+            if l.kind == ku && l.search_idx != NONE16 && self.card_matches_search_form(c, l.search_idx) {
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 
     /// Ultra-fast playability check (~5–10 ns vs ~436 ns in `Engine`!).
@@ -1238,22 +1773,20 @@ impl FastEngine {
         if self.is_finished() || self.st.play_count >= self.playable_this_turn() {
             return false;
         }
-        if index >= self.st.hand_len as usize {
+        if index >= self.hand_len() {
             return false;
         }
-        let c = self.st.hand[index];
-        if self.has_layer(StatusKind::cardPlayLimit) {
-            match self.is_play_restricted(c) {
-                Ok(true) => return false,
-                Ok(false) => {}
-                Err(_) => {
-                    self.st.unsupported = true;
-                    return false;
-                }
-            }
+        let c = self.hand_card_at(index);
+        self.can_play_card_unchecked(c)
+    }
+
+    #[inline]
+    fn can_play_card_unchecked(&mut self, c: u16) -> bool {
+        if self.has_layer(StatusKind::cardPlayLimit) && self.is_play_restricted(c) {
+            return false;
         }
-        let card = self.st.cards[c as usize];
-        let form = self.fm().forms[card.form_idx as usize];
+        let card = self.card_ref(c);
+        let form = &self.fm().forms[card.form_idx as usize];
         let tidx = if card.play_trigger_override != NONE16 {
             card.play_trigger_override
         } else {
@@ -1664,10 +2197,10 @@ impl FastEngine {
             };
             let gid = fm.full_power_grow_id;
             if sidx != NONE16 && gid != NONE16 {
-                let mut cands = [0u8; MAX_CARDS];
-                let nc = self.collect_search_candidates(sidx, false, &mut cands)?;
-                for i in 0..nc {
-                    self.apply_grow_to_card(cands[i], gid)?;
+                let mut cands = SmallU16::new();
+                self.collect_search_candidates(sidx, false, &mut cands)?;
+                for &ch in cands.as_slice() {
+                    self.apply_grow_to_card(ch, gid)?;
                 }
             }
         }
@@ -1675,7 +2208,7 @@ impl FastEngine {
         let entry = t == 3 || (t == 1 && cur != 1) || (matches!(t, 2 | 4) && !matches!(cur, 2 | 4));
         if entry {
             self.st.stance_counts[4] += 1;
-            if self.st.playing != NONE8 {
+            if self.playing_card() != NONE16 {
                 self.st.stance_counts[5] += 1;
             }
             if t == 4 {
@@ -1716,8 +2249,102 @@ impl FastEngine {
         e.fire_turns_mask == 0 || (turn >= 0 && turn < 32 && (e.fire_turns_mask & (1u32 << turn)) != 0)
     }
 
+    #[inline(always)]
+    fn has_phase_enchants(&self, ph: PhaseKind) -> bool {
+        if self.st.phase_masks[ph as usize] != 0 {
+            return true;
+        }
+        if self.overflow.is_none() {
+            return false;
+        }
+        (self.overflow.as_deref().unwrap().extra_phase_present & (1u32 << (ph as u32))) != 0
+    }
+
+    #[inline(always)]
+    fn push_phase_queue(&mut self, i: usize) {
+        let qn = self.st.phase_queue_len as usize;
+        if qn < MAX_ENCHANTS && i < NONE8 as usize && self.overflow.as_deref().is_none_or(|o| o.extra_phase_queue.is_empty()) {
+            self.st.phase_queue[qn] = i as u8;
+            self.st.phase_queue_len = (qn + 1) as u8;
+        } else {
+            self.ensure_overflow().extra_phase_queue.push(i as u16);
+        }
+    }
+
+    #[inline(always)]
+    fn take_phase_queue_copy(&mut self, buf: &mut [u8; MAX_ENCHANTS]) -> (usize, bool) {
+        let qn = self.st.phase_queue_len as usize;
+        if qn > 0 {
+            buf[..qn].copy_from_slice(&self.st.phase_queue[..qn]);
+            self.st.phase_queue_len = 0;
+        }
+        if self.overflow.is_none() {
+            return (qn, false);
+        }
+        self.take_phase_queue_ov_tail(qn)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_phase_queue_ov_tail(&mut self, qn: usize) -> (usize, bool) {
+        let ov = self.overflow.as_deref_mut().unwrap();
+        if ov.extra_phase_queue.is_empty() {
+            return (qn, false);
+        }
+        let tail = std::mem::take(&mut ov.extra_phase_queue);
+        ov.saved_phase_queues.push(tail);
+        (qn, true)
+    }
+
+    fn activate_queued_batch(&mut self, buf: &[u8], has_ov: bool, spend: bool) -> FR {
+        if !has_ov {
+            return self.activate_batch_u8(buf, spend);
+        }
+        self.activate_queued_batch_ov(buf, spend)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn activate_queued_batch_ov(&mut self, buf: &[u8], spend: bool) -> FR {
+        let tail = self.overflow.as_deref_mut().unwrap().saved_phase_queues.pop().unwrap_or_default();
+        let mut all = Vec::with_capacity(buf.len() + tail.len());
+        for &b in buf {
+            all.push(b as u16);
+        }
+        all.extend_from_slice(&tail);
+        self.activate_batch(&all, spend)
+    }
+
+    #[inline(always)]
+    fn clear_phase_queue(&mut self) {
+        self.st.phase_queue_len = 0;
+        if self.overflow.is_some() {
+            self.clear_phase_queue_ov();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_phase_queue_ov(&mut self) {
+        self.overflow.as_deref_mut().unwrap().extra_phase_queue.clear();
+    }
+
+    #[inline]
+    fn push_pending_grow(&mut self, card: u16, gid: u16) {
+        let pn = self.st.pending_grows_len as usize;
+        if pn < self.st.pending_grows.len()
+            && card < NONE8 as u16
+            && self.overflow.as_deref().is_none_or(|o| o.extra_pending_grows.is_empty())
+        {
+            self.st.pending_grows[pn] = (card as u8, gid);
+            self.st.pending_grows_len = (pn + 1) as u8;
+        } else {
+            self.ensure_overflow().extra_pending_grows.push((card, gid));
+        }
+    }
+
     fn enchant_condition_holds(&mut self, i: usize, evt: PhaseEvt, ignore_turns: bool) -> FR<bool> {
-        let e = self.st.enchants[i];
+        let e = *self.enchant_ref(i);
         if (e.flags & ENC_DEAD) != 0
             || self.st.turn > e.expires_turn as i32
             || (!ignore_turns && !Self::turn_allowed(&e, self.st.turn))
@@ -1727,8 +2354,14 @@ impl FastEngine {
         }
         let def = self.enchant_def(&e);
         if def.play_search_idx != NONE16 {
-            let card = if evt.search != NONE8 { evt.search } else if evt.card != NONE8 { evt.card } else { self.st.playing };
-            if card == NONE8 {
+            let card = if evt.search != NONE16 {
+                evt.search
+            } else if evt.card != NONE16 {
+                evt.card
+            } else {
+                self.playing_card()
+            };
+            if card == NONE16 {
                 return Ok(false);
             }
             if !self.card_in_search_with(card, def.play_search_idx, evt.search_form)? {
@@ -1737,7 +2370,7 @@ impl FastEngine {
         }
         if def.lesson_attr != 0 {
             if self.st.turn <= 0
-                || (!self.round.extend_last_target && self.st.turn as usize > self.round.turn_targets_len as usize)
+                || (!self.round.extend_last_target && self.st.turn as usize > self.round.n_turn_targets as usize)
                 || self.current_target_attr() != def.lesson_attr
             {
                 return Ok(false);
@@ -1761,15 +2394,19 @@ impl FastEngine {
     }
 
     fn activate_enchant(&mut self, i: usize) -> FR {
-        let e = self.st.enchants[i];
+        let e = *self.enchant_ref(i);
         if (e.flags & ENC_DEAD) != 0 {
             return Ok(());
         }
-        if self.st.enchants[i].fired_turn as i32 == self.st.turn {
-            self.st.enchants[i].fired_this_turn += 1;
-        } else {
-            self.st.enchants[i].fired_turn = self.st.turn as i16;
-            self.st.enchants[i].fired_this_turn = 1;
+        let turn = self.st.turn;
+        {
+            let em = self.enchant_mut(i);
+            if em.fired_turn as i32 == turn {
+                em.fired_this_turn += 1;
+            } else {
+                em.fired_turn = turn as i16;
+                em.fired_this_turn = 1;
+            }
         }
         let def = self.enchant_def(&e);
         if def.effects_len == 0 && def.grows_len == 0 {
@@ -1786,11 +2423,11 @@ impl FastEngine {
             }
         }
         let prev = self.st.active_enchant;
-        self.st.active_enchant = i as u8;
-        let card = e.owner_card;
+        self.st.active_enchant = i.min(NONE8 as usize - 1) as u8;
+        let card = self.enchant_owner(i);
         let res = (|| -> FR {
             for k in 0..len {
-                if (self.st.enchants[i].flags & ENC_DEAD) != 0 {
+                if (self.enchant_ref(i).flags & ENC_DEAD) != 0 {
                     break;
                 }
                 self.apply_effect_idx(effs[k], card)?;
@@ -1799,7 +2436,7 @@ impl FastEngine {
         })();
         self.st.active_enchant = prev;
         res?;
-        if card != NONE8 && (self.st.enchants[i].flags & ENC_DEAD) == 0 && def.grows_len > 0 {
+        if card != NONE16 && (self.enchant_ref(i).flags & ENC_DEAD) == 0 && def.grows_len > 0 {
             let mut gids = [0u16; 8];
             let gl = (def.grows_len as usize).min(8);
             let gs = def.grows_start as usize;
@@ -1809,14 +2446,8 @@ impl FastEngine {
                 gids[..gl].copy_from_slice(&self.fm().enchant_grows[gs..gs + gl]);
             }
             for k in 0..gl {
-                if self.st.playing == card {
-                    let pn = self.st.pending_grows_len as usize;
-                    if pn >= self.st.pending_grows.len() {
-                        self.st.unsupported = true;
-                        return Err(FastErr::Unsupported);
-                    }
-                    self.st.pending_grows[pn] = (card, gids[k]);
-                    self.st.pending_grows_len = (pn + 1) as u8;
+                if self.playing_card() == card {
+                    self.push_pending_grow(card, gids[k]);
                 } else {
                     self.apply_grow_to_card(card, gids[k])?;
                 }
@@ -1825,93 +2456,161 @@ impl FastEngine {
         self.check_score_limit()
     }
 
+    #[inline(always)]
+    fn fire_phase_slot_matches(&mut self, ph: PhaseKind, evt: PhaseEvt, boundary: bool, i: usize) -> FR<bool> {
+        let e = *self.enchant_ref(i);
+        if (e.flags & ENC_DEAD) != 0 { return Ok(false); }
+        if ph == PhaseKind::ExamCardMoveLost && self.st.active_enchant != NONE8 {
+            return Ok(false);
+        }
+        let owner = self.enchant_owner(i);
+        if evt.from_card >= 0 {
+            let want = evt.from_card != 0;
+            let is_card = owner != NONE16 && (e.flags & ENC_ENCORE) == 0;
+            if want != is_card { return Ok(false); }
+        }
+        let def = self.enchant_def(&e);
+        if evt.card != NONE16 && def.play_search_idx != NONE16 {
+            let sc = if evt.search != NONE16 { evt.search } else { evt.card };
+            if !self.card_in_search_with(sc, def.play_search_idx, evt.search_form)? {
+                return Ok(false);
+            }
+        }
+        if boundary {
+            let age = self.st.turn - e.reg_turn as i32;
+            if def.value == 0 || age <= 0 || age % def.value != 0 { return Ok(false); }
+        }
+        if ph == PhaseKind::ExamTurnTimer && self.st.turn != def.value {
+            return Ok(false);
+        }
+        if !self.enchant_condition_holds(i, evt, false)? {
+            return Ok(false);
+        }
+        if def.watch_attr != 0 && self.current_target_attr() != def.watch_attr {
+            return Ok(false);
+        }
+        if !Self::enchant_budget(self.enchant_ref(i), self.st.turn) {
+            return Ok(false);
+        }
+        if owner != NONE16
+            && (e.flags & ENC_ENCORE) == 0
+            && !boundary
+            && ph != PhaseKind::ExamCardPlay
+            && ph != PhaseKind::ExamStanceChangeFromFullPower
+            && def.play_search_is_self
+            && owner != evt.card
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn fire_phase(&mut self, ph: PhaseKind, evt: PhaseEvt) -> FR {
         let mut m = self.st.phase_masks[ph as usize];
-        if m == 0 {
+        let has_extra = if self.overflow.is_none() {
+            false
+        } else {
+            (self.overflow.as_deref().unwrap().extra_phase_present & (1u32 << (ph as u32))) != 0
+        };
+        if m == 0 && !has_extra {
             return Ok(());
         }
+        if has_extra {
+            return self.fire_phase_ov(ph, evt);
+        }
         let mut cands = [0u8; MAX_ENCHANTS];
-        let mut len = 0usize;
+        let mut cn = 0usize;
+        let boundary = ph == PhaseKind::ExamTurnInterval || ph == PhaseKind::ExamEndTurnInterval;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
-            let e = self.st.enchants[i];
-            if (e.flags & ENC_DEAD) != 0 { continue; }
-            if ph == PhaseKind::ExamCardMoveLost && self.st.active_enchant != NONE8 {
-                continue;
+            if self.fire_phase_slot_matches(ph, evt, boundary, i)? {
+                cands[cn] = i as u8;
+                cn += 1;
             }
-            let owner = e.owner_card;
-            if evt.from_card >= 0 {
-                let want = evt.from_card != 0;
-                let is_card = owner != NONE8 && (e.flags & ENC_ENCORE) == 0;
-                if want != is_card { continue; }
-            }
-            let def = self.enchant_def(&e);
-            if evt.card != NONE8 && def.play_search_idx != NONE16 {
-                let sc = if evt.search != NONE8 { evt.search } else { evt.card };
-                if !self.card_in_search_with(sc, def.play_search_idx, evt.search_form)? {
-                    continue;
-                }
-            }
-            let boundary = ph == PhaseKind::ExamTurnInterval || ph == PhaseKind::ExamEndTurnInterval;
-            if boundary {
-                let age = self.st.turn - e.reg_turn as i32;
-                if def.value == 0 || age <= 0 || age % def.value != 0 { continue; }
-            }
-            if ph == PhaseKind::ExamTurnTimer && self.st.turn != def.value {
-                continue;
-            }
-            if !self.enchant_condition_holds(i, evt, false)? {
-                continue;
-            }
-            if def.watch_attr != 0 && self.current_target_attr() != def.watch_attr {
-                continue;
-            }
-            if !Self::enchant_budget(&self.st.enchants[i], self.st.turn) {
-                continue;
-            }
-            if owner != NONE8
-                && (e.flags & ENC_ENCORE) == 0
-                && !boundary
-                && ph != PhaseKind::ExamCardPlay
-                && ph != PhaseKind::ExamStanceChangeFromFullPower
-                && def.play_search_is_self
-                && owner != evt.card
-            {
-                continue;
-            }
-            cands[len] = i as u8;
-            len += 1;
         }
-        if len == 0 {
+        if cn == 0 {
             return Ok(());
         }
         if evt.queue {
-            for k in 0..len {
-                let qn = self.st.phase_queue_len as usize;
-                if qn >= MAX_ENCHANTS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
-                self.st.phase_queue[qn] = cands[k];
-                self.st.phase_queue_len = (qn + 1) as u8;
+            for k in 0..cn {
+                self.push_phase_queue(cands[k] as usize);
             }
             return Ok(());
         }
-        self.activate_batch(&cands[..len], true)
+        self.activate_batch_u8(&cands[..cn], true)
     }
 
-    fn activate_batch(&mut self, batch: &[u8], spend: bool) -> FR {
+    fn activate_batch_u8(&mut self, batch: &[u8], spend: bool) -> FR {
         if batch.is_empty() {
             return Ok(());
         }
         let prev_def = self.st.defer_score_limit;
         self.st.defer_score_limit = true;
         let mut err = Ok(());
-        for &bi in batch {
-            let i = bi as usize;
-            if spend && self.st.enchants[i].charges > 0 {
-                self.st.enchants[i].charges -= 1;
+        for &i_u8 in batch {
+            let i = i_u8 as usize;
+            if spend {
+                let em = &mut self.st.enchants[i];
+                if em.charges > 0 {
+                    em.charges -= 1;
+                }
+            }
+            if let Err(e) = self.activate_enchant(i) {
+                err = Err(e);
+                break;
+            }
+        }
+        self.st.defer_score_limit = prev_def;
+        err?;
+        self.check_score_limit()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fire_phase_ov(&mut self, ph: PhaseKind, evt: PhaseEvt) -> FR {
+        let mut m = self.st.phase_masks[ph as usize];
+        let mut cands = Vec::with_capacity(64);
+        let boundary = ph == PhaseKind::ExamTurnInterval || ph == PhaseKind::ExamEndTurnInterval;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.fire_phase_slot_matches(ph, evt, boundary, i)? {
+                cands.push(i as u16);
+            }
+        }
+        let total = self.enchant_count();
+        for i in MAX_ENCHANTS..total {
+            if self.enchant_ref(i).phase == ph as u8 && self.fire_phase_slot_matches(ph, evt, boundary, i)? {
+                cands.push(i as u16);
+            }
+        }
+        if cands.is_empty() {
+            return Ok(());
+        }
+        if evt.queue {
+            for &idx in &cands {
+                self.push_phase_queue(idx as usize);
+            }
+            return Ok(());
+        }
+        self.activate_batch(&cands, true)
+    }
+
+    fn activate_batch(&mut self, batch: &[u16], spend: bool) -> FR {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let prev_def = self.st.defer_score_limit;
+        self.st.defer_score_limit = true;
+        let mut err = Ok(());
+        for &i_u16 in batch {
+            let i = i_u16 as usize;
+            if spend {
+                let em = self.enchant_mut(i);
+                if em.charges > 0 {
+                    em.charges -= 1;
+                }
             }
             if let Err(e) = self.activate_enchant(i) {
                 err = Err(e);
@@ -1924,23 +2623,28 @@ impl FastEngine {
     }
 
     fn tick_phase(&mut self, ph: PhaseKind, evt: PhaseEvt) -> FR {
-        let m_init = self.st.phase_masks[ph as usize];
-        if m_init == 0 {
+        if !self.has_phase_enchants(ph) {
             return Ok(());
         }
         if ph == PhaseKind::ExamAggressiveUpInterval && (self.st.in_gimmick || self.st.scheduled_src != 0) {
             return Ok(());
         }
+        let has_extra = self.overflow.is_some()
+            && (self.overflow.as_deref().unwrap().extra_phase_present & (1u32 << (ph as u32))) != 0;
+        if has_extra {
+            return self.tick_phase_ov(ph, evt);
+        }
         let after = ph == PhaseKind::ExamPlayCountIntervalAfter;
         let start = ph == PhaseKind::StartPlay;
         let mut batch = [0u8; MAX_ENCHANTS];
-        let mut batch_len = 0usize;
+        let mut bn = 0usize;
         let mut next = 0usize;
         loop {
             let m = self.st.phase_masks[ph as usize];
-            if m == 0 || next >= 64 { break; }
-            let shifted = m & (!0u64 << next);
-            if shifted == 0 { break; }
+            let shifted = if m != 0 && next < 64 { m & (!0u64 << next) } else { 0 };
+            if shifted == 0 {
+                break;
+            }
             let i = shifted.trailing_zeros() as usize;
             next = i + 1;
             let e = self.st.enchants[i];
@@ -1949,12 +2653,16 @@ impl FastEngine {
             }
             let def = self.enchant_def(&e);
             if ph == PhaseKind::ExamPlayTurnCountInterval {
-                if self.st.enchants[i].count_turn as i32 != self.st.turn {
-                    self.st.enchants[i].count_turn = self.st.turn as i8;
-                    self.st.enchants[i].count = 0;
-                }
-                self.st.enchants[i].count += 1;
-                let cnt = self.st.enchants[i].count as i32;
+                let turn = self.st.turn;
+                let cnt = {
+                    let em = &mut self.st.enchants[i];
+                    if em.count_turn as i32 != turn {
+                        em.count_turn = turn as i8;
+                        em.count = 0;
+                    }
+                    em.count += 1;
+                    em.count as i32
+                };
                 if def.value > 0 && cnt % def.value != 0 { continue; }
                 if !self.enchant_condition_holds(i, evt, false)? { continue; }
                 if self.st.enchants[i].charges > 0 { self.st.enchants[i].charges -= 1; }
@@ -1965,7 +2673,7 @@ impl FastEngine {
                 if (e.flags & (ENC_FROM_ITEM | ENC_FROM_DRINK)) == 0 && e.reg_turn as i32 == self.st.turn {
                     continue;
                 }
-                if evt.card == NONE8 && self.st.playing == NONE8 && def.play_search_idx != NONE16 {
+                if evt.card == NONE16 && self.playing_card() == NONE16 && def.play_search_idx != NONE16 {
                     continue;
                 }
                 if e.last_start_turn as i32 == self.st.turn {
@@ -2003,21 +2711,129 @@ impl FastEngine {
                 self.st.enchants[i].charges -= 1;
             }
             if evt.queue {
-                let qn = self.st.phase_queue_len as usize;
-                if qn >= MAX_ENCHANTS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
-                self.st.phase_queue[qn] = i as u8;
-                self.st.phase_queue_len = (qn + 1) as u8;
+                self.push_phase_queue(i);
             } else if start {
-                batch[batch_len] = i as u8;
-                batch_len += 1;
+                batch[bn] = i as u8;
+                bn += 1;
             } else {
                 self.activate_enchant(i)?;
             }
         }
-        self.activate_batch(&batch[..batch_len], false)
+        self.activate_batch_u8(&batch[..bn], false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tick_phase_ov(&mut self, ph: PhaseKind, evt: PhaseEvt) -> FR {
+        let after = ph == PhaseKind::ExamPlayCountIntervalAfter;
+        let start = ph == PhaseKind::StartPlay;
+        let mut batch: Vec<u16> = Vec::new();
+        let mut next = 0usize;
+        loop {
+            let i = if next < MAX_ENCHANTS {
+                let m = self.st.phase_masks[ph as usize];
+                let shifted = if m != 0 && next < 64 { m & (!0u64 << next) } else { 0 };
+                if shifted != 0 {
+                    shifted.trailing_zeros() as usize
+                } else {
+                    next = MAX_ENCHANTS;
+                    continue;
+                }
+            } else {
+                let has_extra = self
+                    .overflow
+                    .as_deref()
+                    .is_some_and(|o| (o.extra_phase_present & (1u32 << (ph as u32))) != 0);
+                if !has_extra {
+                    break;
+                }
+                let total = self.enchant_count();
+                let mut found = None;
+                for k in next..total {
+                    if self.enchant_ref(k).phase == ph as u8 {
+                        found = Some(k);
+                        break;
+                    }
+                }
+                match found {
+                    Some(k) => k,
+                    None => break,
+                }
+            };
+            next = i + 1;
+            let e = *self.enchant_ref(i);
+            if (e.flags & ENC_DEAD) != 0 || !Self::enchant_budget(&e, self.st.turn) {
+                continue;
+            }
+            let def = self.enchant_def(&e);
+            if ph == PhaseKind::ExamPlayTurnCountInterval {
+                let turn = self.st.turn;
+                let cnt = {
+                    let em = self.enchant_mut(i);
+                    if em.count_turn as i32 != turn {
+                        em.count_turn = turn as i8;
+                        em.count = 0;
+                    }
+                    em.count += 1;
+                    em.count as i32
+                };
+                if def.value > 0 && cnt % def.value != 0 { continue; }
+                if !self.enchant_condition_holds(i, evt, false)? { continue; }
+                if self.enchant_ref(i).charges > 0 { self.enchant_mut(i).charges -= 1; }
+                self.activate_enchant(i)?;
+                continue;
+            }
+            if start {
+                if (e.flags & (ENC_FROM_ITEM | ENC_FROM_DRINK)) == 0 && e.reg_turn as i32 == self.st.turn {
+                    continue;
+                }
+                if evt.card == NONE16 && self.playing_card() == NONE16 && def.play_search_idx != NONE16 {
+                    continue;
+                }
+                if e.last_start_turn as i32 == self.st.turn {
+                    continue;
+                }
+                let turn = self.st.turn as i8;
+                self.enchant_mut(i).last_start_turn = turn;
+            }
+            if after && (e.flags & ENC_PENDING) != 0 {
+                self.enchant_mut(i).flags &= !ENC_PENDING;
+                continue;
+            }
+            let interval = def.value > 1 || matches!(ph, PhaseKind::ExamPlayCountInterval | PhaseKind::ExamPlayCountIntervalAfter | PhaseKind::ExamAggressiveUpInterval);
+            let ignore_turns = if evt.ignore_turns >= 0 { evt.ignore_turns != 0 } else { interval };
+            if self.enchant_condition_holds(i, evt, ignore_turns)? {
+                self.enchant_mut(i).count += 1;
+            } else if !after {
+                continue;
+            }
+            let cnt = self.enchant_ref(i).count as i32;
+            if cnt <= 0 || cnt % def.value.max(1) != 0 { continue; }
+            if after {
+                let mut live_evt = evt;
+                live_evt.has_gate = true;
+                live_evt.gate = self.capture_gate();
+                if !self.enchant_condition_holds(i, live_evt, evt.ignore_after)? {
+                    continue;
+                }
+            }
+            if !Self::turn_allowed(self.enchant_ref(i), self.st.turn)
+                || !Self::enchant_budget(self.enchant_ref(i), self.st.turn)
+            {
+                continue;
+            }
+            if self.enchant_ref(i).charges > 0 {
+                self.enchant_mut(i).charges -= 1;
+            }
+            if evt.queue {
+                self.push_phase_queue(i);
+            } else if start {
+                batch.push(i as u16);
+            } else {
+                self.activate_enchant(i)?;
+            }
+        }
+        self.activate_batch(&batch, false)
     }
 
     fn fire_stance_enchants(&mut self, ty: i8, prev: i8, entry: bool) -> FR {
@@ -2032,20 +2848,46 @@ impl FastEngine {
         };
         let mut next = 0usize;
         loop {
-            let mut m = 0u64;
-            if let Some(tp) = typed { m |= self.st.phase_masks[tp as usize]; }
-            if entry { m |= self.st.phase_masks[PhaseKind::ExamStanceChangeCountInterval as usize]; }
-            if m == 0 || next >= 64 { break; }
-            let shifted = m & (!0u64 << next);
-            if shifted == 0 { break; }
-            let i = shifted.trailing_zeros() as usize;
+            let i = if next < MAX_ENCHANTS {
+                let mut m = 0u64;
+                if let Some(tp) = typed { m |= self.st.phase_masks[tp as usize]; }
+                if entry { m |= self.st.phase_masks[PhaseKind::ExamStanceChangeCountInterval as usize]; }
+                let shifted = if m != 0 && next < 64 { m & (!0u64 << next) } else { 0 };
+                if shifted != 0 {
+                    shifted.trailing_zeros() as usize
+                } else {
+                    next = MAX_ENCHANTS;
+                    continue;
+                }
+            } else {
+                let mut mask32 = 0u32;
+                if let Some(tp) = typed { mask32 |= 1u32 << (tp as u32); }
+                if entry { mask32 |= 1u32 << (PhaseKind::ExamStanceChangeCountInterval as u32); }
+                let has_extra = self.overflow.as_deref().is_some_and(|o| (o.extra_phase_present & mask32) != 0);
+                if !has_extra {
+                    break;
+                }
+                let total = self.enchant_count();
+                let mut found = None;
+                for k in next..total {
+                    let ph = self.enchant_ref(k).phase;
+                    if (ph as usize) < PHASE_COUNT && (mask32 & (1u32 << (ph as u32))) != 0 {
+                        found = Some(k);
+                        break;
+                    }
+                }
+                match found {
+                    Some(k) => k,
+                    None => break,
+                }
+            };
             next = i + 1;
-            let e = self.st.enchants[i];
+            let e = *self.enchant_ref(i);
             if (e.flags & ENC_DEAD) != 0 { continue; }
             let ph = e.phase;
             let interval = ph == PhaseKind::ExamStanceChangeCountInterval as u8;
-            let owner = e.owner_card;
-            if (owner != NONE8 && self.st.turn == 0)
+            let owner = self.enchant_owner(i);
+            if (owner != NONE16 && self.st.turn == 0)
                 || !((entry && interval) || typed.is_some_and(|tp| ph == tp as u8))
             {
                 continue;
@@ -2059,11 +2901,12 @@ impl FastEngine {
             if !self.enchant_condition_holds(i, EVT_NONE, false)? { continue; }
             if def.watch_attr != 0 && self.current_target_attr() != def.watch_attr { continue; }
             if def.value > 1 && interval {
-                self.st.enchants[i].count += if owner != NONE8 { 2 } else { 1 };
-                if (self.st.enchants[i].count as i32) % def.value != 0 { continue; }
+                let inc = if owner != NONE16 { 2 } else { 1 };
+                self.enchant_mut(i).count += inc;
+                if (self.enchant_ref(i).count as i32) % def.value != 0 { continue; }
             }
-            if !Self::enchant_budget(&self.st.enchants[i], self.st.turn) { continue; }
-            if self.st.enchants[i].charges > 0 { self.st.enchants[i].charges -= 1; }
+            if !Self::enchant_budget(self.enchant_ref(i), self.st.turn) { continue; }
+            if self.enchant_ref(i).charges > 0 { self.enchant_mut(i).charges -= 1; }
             self.activate_enchant(i)?;
         }
         Ok(())
@@ -2087,19 +2930,23 @@ impl FastEngine {
     fn fire_watch_slow(&mut self, watch: WatchKind, amount: i32) -> FR {
         self.st.in_status_change = true;
         let res = (|| -> FR {
-            let ne = self.st.n_enchants as usize;
+            let ne = self.enchant_count();
             for i in 0..ne {
-                let e = self.st.enchants[i];
+                let e = *self.enchant_ref(i);
                 if (e.flags & ENC_DEAD) != 0 { continue; }
                 let def = self.enchant_def(&e);
-                if def.watch != watch || (def.phase != PhaseKind::ExamReviewUpInterval && def.phase != PhaseKind::Other) {
+                if def.watch != watch
+                    || (def.phase != PhaseKind::ExamReviewUpInterval
+                        && def.phase != PhaseKind::ExamStatusChange
+                        && def.phase != PhaseKind::Other)
+                {
                     continue;
                 }
                 if !Self::enchant_budget(&e, self.st.turn) { continue; }
                 if def.phase == PhaseKind::ExamReviewUpInterval {
                     if amount <= 0 || def.value <= 0 { continue; }
-                    self.st.enchants[i].count += 1;
-                    if (self.st.enchants[i].count as i32) % def.value != 0 {
+                    self.enchant_mut(i).count += 1;
+                    if (self.enchant_ref(i).count as i32) % def.value != 0 {
                         continue;
                     }
                 } else if def.value != 0 && amount < def.value {
@@ -2107,7 +2954,7 @@ impl FastEngine {
                 }
                 if !self.enchant_condition_holds(i, EVT_NONE, false)? { continue; }
                 if def.watch_attr != 0 && self.current_target_attr() != def.watch_attr { continue; }
-                if self.st.enchants[i].charges > 0 { self.st.enchants[i].charges -= 1; }
+                if self.enchant_ref(i).charges > 0 { self.enchant_mut(i).charges -= 1; }
                 self.activate_enchant(i)?;
             }
             Ok(())
@@ -2116,21 +2963,19 @@ impl FastEngine {
         res
     }
 
-    fn register_enchant(&mut self, def_idx: u16, card: u8, from_drink: bool, encore: bool, charges_override: i16, per_turn: i8, effect_turn: i16) -> FR {
-        if def_idx == NONE16 || self.st.n_enchants as usize >= MAX_ENCHANTS {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+    fn register_enchant(&mut self, def_idx: u16, card: u16, from_drink: bool, encore: bool, charges_override: i16, per_turn: i8, effect_turn: i16) -> FR {
+        if def_idx == NONE16 {
+            return self.record_unmodeled("effect references unavailable status enchant");
         }
         let def = self.fm().enchants[def_idx as usize];
         if def.phase == PhaseKind::Other && def.watch == WatchKind::None && def.trigger_idx != NONE16 {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+            self.record_unmodeled("enchant trigger uses unmodeled phase")?;
         }
-        let idx = self.st.n_enchants as usize;
+        let idx = self.enchant_count();
         let mut flags = ENC_PENDING;
         if from_drink { flags |= ENC_FROM_DRINK; }
         if encore { flags |= ENC_ENCORE; }
-        if card != NONE8 { flags |= ENC_CARD_PROVIDED; }
+        if card != NONE16 { flags |= ENC_CARD_PROVIDED; }
         let charges = if charges_override != 0 { charges_override } else { def.default_charges };
         let turns = effect_turn;
         let expires = if turns > 0 {
@@ -2140,11 +2985,19 @@ impl FastEngine {
         } else {
             i16::MAX
         };
-        self.st.enchants[idx] = FastEnchant {
+        let owner_u8 = if card == NONE16 {
+            NONE8
+        } else if card < NONE8 as u16 {
+            card as u8
+        } else {
+            self.ensure_overflow().enchant_owners_ov.push((idx, card));
+            NONE8
+        };
+        let fe = FastEnchant {
             def_idx,
             phase: def.phase as u8,
             flags,
-            owner_card: card,
+            owner_card: owner_u8,
             per_turn_limit: if per_turn > 0 { per_turn } else { def.per_turn_limit },
             charges,
             count: 0,
@@ -2156,20 +3009,45 @@ impl FastEngine {
             expires_turn: expires,
             fire_turns_mask: 0,
         };
-        if (def.phase as usize) < PHASE_COUNT {
-            self.st.phase_masks[def.phase as usize] |= 1u64 << idx;
+        if idx < MAX_ENCHANTS && self.overflow.as_deref().is_none_or(|o| o.extra_enchants.is_empty()) {
+            self.st.enchants[idx] = fe;
+            if (def.phase as usize) < PHASE_COUNT {
+                self.st.phase_masks[def.phase as usize] |= 1u64 << idx;
+            }
+            self.st.n_enchants = (idx + 1) as u8;
+        } else {
+            let ov = self.ensure_overflow();
+            if (def.phase as usize) < PHASE_COUNT {
+                ov.extra_phase_present |= 1u32 << (def.phase as u32);
+            }
+            ov.extra_enchants.push(fe);
         }
-        if def.watch != WatchKind::None && (def.phase == PhaseKind::ExamReviewUpInterval || def.phase == PhaseKind::Other) {
+        if def.watch != WatchKind::None
+            && (def.phase == PhaseKind::ExamReviewUpInterval
+                || def.phase == PhaseKind::ExamStatusChange
+                || def.phase == PhaseKind::Other)
+        {
             self.st.watch_present |= 1u8 << (def.watch as u8);
         }
-        self.st.n_enchants = (idx + 1) as u8;
         Ok(())
     }
 
     // ------------------------------------------------------------------
-    // Pools, Draw, Move, Shuffle, Support Upgrades
+    // Pools, Draw, Move, Shuffle, Support Upgrades (inline + cold overflow)
     // ------------------------------------------------------------------
+    fn shuffle_u16_slice(&mut self, slice: &mut [u16]) {
+        let n = slice.len();
+        for i in (1..n).rev() {
+            let j = self.next_rand((i + 1) as u32) as usize;
+            slice.swap(i, j);
+        }
+    }
+
     fn shuffle_deck(&mut self) {
+        if self.has_pool_overflow() {
+            self.shuffle_deck_overflow();
+            return;
+        }
         let n = self.st.deck_len as usize;
         for i in (1..n).rev() {
             let j = self.next_rand((i + 1) as u32) as usize;
@@ -2177,13 +3055,53 @@ impl FastEngine {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn shuffle_deck_overflow(&mut self) {
+        let mut deck = std::mem::take(&mut self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().deck);
+        self.shuffle_u16_slice(&mut deck);
+        self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().deck = deck;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_from_future(&mut self) {
+        loop {
+            if self.deck_len() > 0 {
+                break;
+            }
+            let next_layer = self
+                .overflow
+                .as_deref_mut()
+                .and_then(|ov| (!ov.future_deck.is_empty()).then(|| ov.future_deck.remove(0)));
+            let Some(mut layer) = next_layer else {
+                break;
+            };
+            self.shuffle_u16_slice(&mut layer);
+            if self.has_pool_overflow() || layer.len() > MAX_CARDS || layer.iter().any(|&c| c >= NONE8 as u16) {
+                self.promote_pools_to_overflow().deck = layer;
+            } else {
+                for (i, &c) in layer.iter().enumerate() {
+                    self.st.deck[i] = c as u8;
+                }
+                self.st.deck_len = layer.len() as u8;
+            }
+        }
+    }
+
     fn shuffle_grave_into_deck(&mut self) -> FR {
+        if self.has_pool_overflow() || (self.st.deck_len as usize + self.st.grave_len as usize > MAX_CARDS) {
+            let p = self.promote_pools_to_overflow();
+            let mut g = std::mem::take(&mut p.grave);
+            p.deck.append(&mut g);
+            self.shuffle_deck_overflow();
+            return Ok(());
+        }
         let g = self.st.grave_len as usize;
         if g > 0 {
             let d = self.st.deck_len as usize;
-            let take = g.min(MAX_CARDS - d);
-            self.st.deck[d..d + take].copy_from_slice(&self.st.grave[..take]);
-            self.st.deck_len = (d + take) as u8;
+            self.st.deck[d..d + g].copy_from_slice(&self.st.grave[..g]);
+            self.st.deck_len = (d + g) as u8;
             self.st.grave_len = 0;
         }
         self.shuffle_deck();
@@ -2191,12 +3109,18 @@ impl FastEngine {
     }
 
     fn shuffle_lost_into_deck(&mut self) -> FR {
+        if self.has_pool_overflow() || (self.st.deck_len as usize + self.st.lost_len as usize > MAX_CARDS) {
+            let p = self.promote_pools_to_overflow();
+            let mut l = std::mem::take(&mut p.lost);
+            p.deck.append(&mut l);
+            self.shuffle_deck_overflow();
+            return Ok(());
+        }
         let l = self.st.lost_len as usize;
         if l > 0 {
             let d = self.st.deck_len as usize;
-            let take = l.min(MAX_CARDS - d);
-            self.st.deck[d..d + take].copy_from_slice(&self.st.lost[..take]);
-            self.st.deck_len = (d + take) as u8;
+            self.st.deck[d..d + l].copy_from_slice(&self.st.lost[..l]);
+            self.st.deck_len = (d + l) as u8;
             self.st.lost_len = 0;
         }
         self.shuffle_deck();
@@ -2216,12 +3140,12 @@ impl FastEngine {
         if req == 0 {
             return Ok(());
         }
-        let h = self.st.hand_len as usize;
-        if req > 16 || h + req > self.st.hand.len() {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+        let has_future = self.overflow.as_deref().is_some_and(|o| !o.future_deck.is_empty());
+        if self.has_pool_overflow() || has_future || req > 16 || self.st.hand_len as usize + req > self.st.hand.len() {
+            return self.draw_overflow(req, is_turn_start);
         }
-        let mut drawn = [0u8; 16];
+        let h = self.st.hand_len as usize;
+        let mut drawn = [0u16; 16];
         let mut dn = 0usize;
         while dn < req {
             if self.st.deck_len == 0 {
@@ -2229,24 +3153,36 @@ impl FastEngine {
                     break;
                 }
                 self.shuffle_grave_into_deck()?;
+                if self.has_pool_overflow() {
+                    // Spill remaining draw into overflow path
+                    self.st.hand[h..h + dn].iter_mut().enumerate().for_each(|(i, s)| *s = drawn[i] as u8);
+                    self.st.hand_len = (h + dn) as u8;
+                    if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
+                        self.check_support_upgrades(&drawn[..dn])?;
+                    }
+                    for i in 0..dn {
+                        self.apply_card_move_trigger(drawn[i], crate::master::MOVE_TRIG_HAND, is_turn_start)?;
+                    }
+                    return self.draw_overflow(req - dn, is_turn_start);
+                }
                 if self.st.deck_len == 0 {
                     break;
                 }
             }
             let take = (req - dn).min(self.st.deck_len as usize);
-            drawn[dn..dn + take].copy_from_slice(&self.st.deck[..take]);
+            for k in 0..take {
+                drawn[dn + k] = self.st.deck[k] as u16;
+            }
             let rem = self.st.deck_len as usize - take;
             self.st.deck.copy_within(take..take + rem, 0);
             self.st.deck_len = rem as u8;
             dn += take;
         }
-        if h + dn > self.st.hand.len() {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+        for k in 0..dn {
+            self.st.hand[h + k] = drawn[k] as u8;
         }
-        self.st.hand[h..h + dn].copy_from_slice(&drawn[..dn]);
         self.st.hand_len = (h + dn) as u8;
-        if self.round.n_supports > 0 && self.can_roll_arrival_support_upgrades() {
+        if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
             self.check_support_upgrades(&drawn[..dn])?;
         }
         for i in 0..dn {
@@ -2255,8 +3191,43 @@ impl FastEngine {
         Ok(())
     }
 
-    fn apply_card_move_trigger(&mut self, c: u8, want_trig: u8, defer: bool) -> FR {
-        let card = self.st.cards[c as usize];
+    #[cold]
+    #[inline(never)]
+    fn draw_overflow(&mut self, req: usize, is_turn_start: bool) -> FR {
+        self.promote_pools_to_overflow();
+        let mut drawn: Vec<u16> = Vec::with_capacity(req);
+        while drawn.len() < req {
+            if self.deck_len() == 0 {
+                self.refill_from_future();
+            }
+            if self.deck_len() == 0 {
+                if !self.round.grave_recycle || self.grave_len() == 0 {
+                    break;
+                }
+                self.shuffle_grave_into_deck()?;
+                if self.deck_len() == 0 {
+                    break;
+                }
+            }
+            let take = (req - drawn.len()).min(self.deck_len());
+            let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
+            drawn.extend(p.deck.drain(..take));
+        }
+        if drawn.is_empty() {
+            return Ok(());
+        }
+        self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand.extend_from_slice(&drawn);
+        if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
+            self.check_support_upgrades(&drawn)?;
+        }
+        for &c in &drawn {
+            self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, is_turn_start)?;
+        }
+        Ok(())
+    }
+
+    fn apply_card_move_trigger(&mut self, c: u16, want_trig: u8, defer: bool) -> FR {
+        let card = *self.card_ref(c);
         if card.move_used_turn as i32 == self.st.turn {
             return Ok(());
         }
@@ -2267,7 +3238,7 @@ impl FastEngine {
         let mut effs = [0u16; 8];
         let mut en = 0usize;
         let ms = form.moves_start as usize;
-        let ml = form.moves_len as usize;
+        let ml = (form.moves_len as usize).min(8);
         for k in 0..ml {
             let link = self.fm().move_links[ms + k];
             if link.trigger_idx != NONE16 && !self.check_trigger_idx(link.trigger_idx, None)? {
@@ -2281,17 +3252,23 @@ impl FastEngine {
         }
         if want_trig == crate::master::MOVE_TRIG_HAND && defer {
             let pn = self.st.pending_arrivals_len as usize;
-            if !self.st.pending_arrivals[..pn].contains(&c) {
-                if pn >= self.st.pending_arrivals.len() {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
+            let in_inline = c < NONE8 as u16 && self.st.pending_arrivals[..pn].contains(&(c as u8));
+            let in_ov = self.overflow.as_deref().is_some_and(|o| o.extra_pending_arrivals.contains(&c));
+            if !in_inline && !in_ov {
+                if pn < self.st.pending_arrivals.len()
+                    && c < NONE8 as u16
+                    && self.overflow.as_deref().is_none_or(|o| o.extra_pending_arrivals.is_empty())
+                {
+                    self.st.pending_arrivals[pn] = c as u8;
+                    self.st.pending_arrivals_len = (pn + 1) as u8;
+                } else {
+                    self.ensure_overflow().extra_pending_arrivals.push(c);
                 }
-                self.st.pending_arrivals[pn] = c;
-                self.st.pending_arrivals_len = (pn + 1) as u8;
             }
             return Ok(());
         }
-        self.st.cards[c as usize].move_used_turn = self.st.turn as i8;
+        let turn = self.st.turn as i8;
+        self.card_mut(c).move_used_turn = turn;
         let prev_ae = self.st.active_enchant;
         let prev_sc = self.st.in_scheduled;
         let prev_ss = self.st.scheduled_src;
@@ -2311,8 +3288,8 @@ impl FastEngine {
         res
     }
 
-    fn revert_support_upgrades(&mut self, c: u8) {
-        let card = &mut self.st.cards[c as usize];
+    fn revert_support_upgrades(&mut self, c: u16) {
+        let card = *self.card_ref(c);
         if (card.flags & CARD_HAS_SUPPORT) == 0 && card.support_len == 0 {
             return;
         }
@@ -2321,25 +3298,27 @@ impl FastEngine {
         } else {
             card.up
         };
+        let mut new_fi = card.form_idx;
         if new_up != card.up {
-            // Re-bind form index for new_up
             if let Some(fi) = self.master.form_index_of(
                 s(&self.master.form_row(card.form_idx as usize)["id"]),
                 new_up as i32,
             ) {
-                card.form_idx = fi as u16;
+                new_fi = fi as u16;
             }
-            card.up = new_up;
         }
-        card.base_up = -1;
-        card.effect_levels = 0;
-        card.support_len = 0;
-        card.flags &= !CARD_HAS_SUPPORT;
+        let cm = self.card_mut(c);
+        cm.form_idx = new_fi;
+        cm.up = new_up;
+        cm.base_up = -1;
+        cm.effect_levels = 0;
+        cm.support_len = 0;
+        cm.flags &= !CARD_HAS_SUPPORT;
         let _ = self.arm_card_growth_one(c);
     }
 
-    fn arm_card_growth_one(&mut self, c: u8) -> FR {
-        let card = self.st.cards[c as usize];
+    fn arm_card_growth_one(&mut self, c: u16) -> FR {
+        let card = *self.card_ref(c);
         let want = self.fm().forms[card.form_idx as usize].card_enchant;
         if want == NONE16 || want == card.growth_enchant {
             return Ok(());
@@ -2354,72 +3333,86 @@ impl FastEngine {
             -1
         };
         if old != NONE16 {
-            for i in 0..self.st.n_enchants as usize {
-                let e = self.st.enchants[i];
-                if (e.flags & ENC_DEAD) == 0 && e.owner_card == c && (e.flags & ENC_CARD_PROVIDED) != 0 {
+            let total_e = self.enchant_count();
+            for i in 0..total_e {
+                let e = *self.enchant_ref(i);
+                if (e.flags & ENC_DEAD) == 0 && self.enchant_owner(i) == c && (e.flags & ENC_CARD_PROVIDED) != 0 {
                     if !has_prior {
                         prior_count = e.count;
                         prior_charges = e.charges;
                         has_prior = true;
                     }
-                    self.st.enchants[i].flags |= ENC_DEAD;
-                    if (e.phase as usize) < PHASE_COUNT {
+                    self.enchant_mut(i).flags |= ENC_DEAD;
+                    if i < MAX_ENCHANTS && (e.phase as usize) < PHASE_COUNT {
                         self.st.phase_masks[e.phase as usize] &= !(1u64 << i);
                     }
                 }
             }
         }
-        let idx = self.st.n_enchants as usize;
+        let idx = self.enchant_count();
         self.register_enchant(want, c, false, false, 0, 0, 0)?;
-        self.st.enchants[idx].flags &= !ENC_PENDING;
+        self.enchant_mut(idx).flags &= !ENC_PENDING;
         if has_prior {
-            self.st.enchants[idx].count = prior_count;
+            self.enchant_mut(idx).count = prior_count;
             let new_def_c = self.fm().enchants[want as usize].default_charges;
             if old_default > 0 && prior_charges >= 0 && new_def_c > 0 {
                 let spent = (old_default - prior_charges).max(0);
-                self.st.enchants[idx].charges = (new_def_c - spent).max(0);
+                self.enchant_mut(idx).charges = (new_def_c - spent).max(0);
             }
         }
-        self.st.cards[c as usize].growth_enchant = want;
+        self.card_mut(c).growth_enchant = want;
         Ok(())
     }
 
-    fn check_support_upgrades(&mut self, cards: &[u8]) -> FR {
-        let ns = self.round.n_supports as usize;
+    fn check_support_upgrades(&mut self, cards: &[u16]) -> FR {
+        let ns = self.round.supports.len();
         if cards.is_empty() || ns == 0 {
             return Ok(());
         }
         for &c in cards {
-            if (self.st.cards[c as usize].flags & CARD_HAS_SUPPORT) != 0 {
+            if (self.card_ref(c).flags & CARD_HAS_SUPPORT) != 0 {
                 self.revert_support_upgrades(c);
             }
         }
         let target = self.current_target_attr();
-        let mut elig = [0usize; 16];
+        let mut elig_buf = [0usize; 16];
+        let mut elig_vec = Vec::new();
         for &c in cards {
-            let fi = self.st.cards[c as usize].form_idx as usize;
+            let fi = self.card_ref(c).form_idx as usize;
             if (self.fm().forms[fi].flags & FORM_CAN_UPGRADE) == 0 {
                 continue;
             }
             let mut en = 0usize;
+            elig_vec.clear();
             for si in 0..ns {
                 let sc = self.round.supports[si];
                 if sc.filter_attr != 0 && sc.filter_attr != target { continue; }
-                if (self.st.turn_used_supports & (1u16 << sc.id_idx)) != 0 { continue; }
-                if sc.search_idx == NONE16 || self.card_matches_search_form(c, sc.search_idx)? {
-                    elig[en] = si;
-                    en += 1;
+                if sc.id_idx < 16 && (self.st.turn_used_supports & (1u16 << sc.id_idx)) != 0 { continue; }
+                if sc.search_idx == NONE16 || self.card_matches_search_form(c, sc.search_idx) {
+                    if en < 16 && elig_vec.is_empty() {
+                        elig_buf[en] = si;
+                        en += 1;
+                    } else {
+                        if elig_vec.is_empty() {
+                            elig_vec.extend_from_slice(&elig_buf[..en]);
+                        }
+                        elig_vec.push(si);
+                    }
                 }
             }
-            for k in 0..en {
-                let sc = self.round.supports[elig[k]];
+            let elig_len = if elig_vec.is_empty() { en } else { elig_vec.len() };
+            for k in 0..elig_len {
+                let si = if elig_vec.is_empty() { elig_buf[k] } else { elig_vec[k] };
+                let sc = self.round.supports[si];
                 let roll = self.next_rand(1000) as i32;
                 if roll >= sc.permil as i32 { continue; }
-                self.st.turn_used_supports |= 1u16 << sc.id_idx;
-                let cur_fi = self.st.cards[c as usize].form_idx as usize;
+                if sc.id_idx < 16 {
+                    self.st.turn_used_supports |= 1u16 << sc.id_idx;
+                }
+                let cur_fi = self.card_ref(c).form_idx as usize;
                 let next_fi = self.fm().forms[cur_fi].upgrade_form;
                 if next_fi == NONE16 { continue; }
-                let card = &mut self.st.cards[c as usize];
+                let card = self.card_mut(c);
                 if card.base_up < 0 {
                     card.base_up = card.up - card.effect_levels;
                 }
@@ -2437,7 +3430,12 @@ impl FastEngine {
         Ok(())
     }
 
-    fn remove_from_all_piles(&mut self, c: u8) {
+    fn remove_from_all_piles(&mut self, c: u16) {
+        if self.overflow.is_some() && self.has_pool_overflow() {
+            self.remove_from_all_piles_ov(c);
+            return;
+        }
+        let c8 = c as u8;
         fn remove_one(arr: &mut [u8], len: &mut u8, c: u8) -> bool {
             let n = *len as usize;
             for i in 0..n {
@@ -2449,100 +3447,164 @@ impl FastEngine {
             }
             false
         }
-        if remove_one(&mut self.st.hand, &mut self.st.hand_len, c) { return; }
-        if remove_one(&mut self.st.deck, &mut self.st.deck_len, c) { return; }
-        if remove_one(&mut self.st.grave, &mut self.st.grave_len, c) { return; }
-        if remove_one(&mut self.st.lost, &mut self.st.lost_len, c) { return; }
-        remove_one(&mut self.st.hold, &mut self.st.hold_len, c);
+        if remove_one(&mut self.st.hand, &mut self.st.hand_len, c8) { return; }
+        if remove_one(&mut self.st.deck, &mut self.st.deck_len, c8) { return; }
+        if remove_one(&mut self.st.grave, &mut self.st.grave_len, c8) { return; }
+        if remove_one(&mut self.st.lost, &mut self.st.lost_len, c8) { return; }
+        remove_one(&mut self.st.hold, &mut self.st.hold_len, c8);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_from_all_piles_ov(&mut self, c: u16) {
+        let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
+        for pile in [&mut p.hand, &mut p.deck, &mut p.grave, &mut p.lost, &mut p.hold] {
+            if let Some(pos) = pile.iter().position(|&x| x == c) {
+                pile.remove(pos);
+                return;
+            }
+        }
     }
 
     #[inline]
-    fn card_in_any_pile(&self, c: u8) -> bool {
-        self.st.hand[..self.st.hand_len as usize].contains(&c)
-            || self.st.deck[..self.st.deck_len as usize].contains(&c)
-            || self.st.grave[..self.st.grave_len as usize].contains(&c)
-            || self.st.lost[..self.st.lost_len as usize].contains(&c)
-            || self.st.hold[..self.st.hold_len as usize].contains(&c)
+    fn card_in_any_pile(&self, c: u16) -> bool {
+        if self.overflow.is_some() && self.has_pool_overflow() {
+            return self.card_in_any_pile_ov(c);
+        }
+        let c8 = c as u8;
+        self.st.hand[..self.st.hand_len as usize].contains(&c8)
+            || self.st.deck[..self.st.deck_len as usize].contains(&c8)
+            || self.st.grave[..self.st.grave_len as usize].contains(&c8)
+            || self.st.lost[..self.st.lost_len as usize].contains(&c8)
+            || self.st.hold[..self.st.hold_len as usize].contains(&c8)
     }
 
-    fn card_pile_kind(&self, c: u8) -> usize {
-        if self.st.hand[..self.st.hand_len as usize].contains(&c) { 0 }
-        else if self.st.deck[..self.st.deck_len as usize].contains(&c) { 1 }
-        else if self.st.grave[..self.st.grave_len as usize].contains(&c) { 2 }
-        else if self.st.lost[..self.st.lost_len as usize].contains(&c) { 3 }
-        else if self.st.hold[..self.st.hold_len as usize].contains(&c) { 4 }
+    #[cold]
+    #[inline(never)]
+    fn card_in_any_pile_ov(&self, c: u16) -> bool {
+        let p = self.overflow.as_deref().unwrap().pools.as_ref().unwrap();
+        p.hand.contains(&c)
+            || p.deck.contains(&c)
+            || p.grave.contains(&c)
+            || p.lost.contains(&c)
+            || p.hold.contains(&c)
+    }
+
+    fn card_pile_kind(&self, c: u16) -> usize {
+        if self.overflow.is_some() && self.has_pool_overflow() {
+            return self.card_pile_kind_ov(c);
+        }
+        let c8 = c as u8;
+        if self.st.hand[..self.st.hand_len as usize].contains(&c8) { 0 }
+        else if self.st.deck[..self.st.deck_len as usize].contains(&c8) { 1 }
+        else if self.st.grave[..self.st.grave_len as usize].contains(&c8) { 2 }
+        else if self.st.lost[..self.st.lost_len as usize].contains(&c8) { 3 }
+        else if self.st.hold[..self.st.hold_len as usize].contains(&c8) { 4 }
         else { 5 }
     }
 
-    fn move_cards(&mut self, cards: &[u8], dest: MovePos, roll_upgrades: bool) -> FR {
+    #[cold]
+    #[inline(never)]
+    fn card_pile_kind_ov(&self, c: u16) -> usize {
+        let p = self.overflow.as_deref().unwrap().pools.as_ref().unwrap();
+        if p.hand.contains(&c) { 0 }
+        else if p.deck.contains(&c) { 1 }
+        else if p.grave.contains(&c) { 2 }
+        else if p.lost.contains(&c) { 3 }
+        else if p.hold.contains(&c) { 4 }
+        else { 5 }
+    }
+
+    fn move_cards(&mut self, cards: &[u16], dest: MovePos, roll_upgrades: bool) -> FR {
         if cards.is_empty() { return Ok(()); }
-        let mut norm_buf = [0u8; MAX_CARDS];
+        if cards.len() > MAX_CARDS {
+            return self.move_cards_norm_ov(cards, dest, roll_upgrades);
+        }
+        if cards.len() > 1 {
+            return self.move_cards_multi(cards, dest, roll_upgrades);
+        }
+        self.move_cards_body(cards, dest, roll_upgrades)
+    }
+
+    fn move_cards_multi(&mut self, cards: &[u16], dest: MovePos, roll_upgrades: bool) -> FR {
+        let mut rank = [usize::MAX; 6];
+        let mut groups = 0usize;
+        let mut previous = 0usize;
+        let mut normalize = false;
+        for (i, &c) in cards.iter().enumerate() {
+            let k = self.card_pile_kind(c);
+            if rank[k] == usize::MAX {
+                rank[k] = groups;
+                groups += 1;
+            }
+            normalize |= previous > rank[k] || cards[..i].contains(&c);
+            previous = rank[k];
+        }
+        if !normalize {
+            return self.move_cards_body(cards, dest, roll_upgrades);
+        }
+        let mut norm_buf = [0u16; MAX_CARDS];
         let mut norm_len = 0usize;
-        let selected: &[u8] = if cards.len() > 1 {
-            let mut rank = [usize::MAX; 6];
-            let mut groups = 0usize;
-            let mut previous = 0usize;
-            let mut normalize = false;
-            for (i, &c) in cards.iter().enumerate() {
-                let k = self.card_pile_kind(c);
-                if rank[k] == usize::MAX {
-                    rank[k] = groups;
-                    groups += 1;
+        for r in 0..groups {
+            for &c in cards {
+                if rank[self.card_pile_kind(c)] == r && !norm_buf[..norm_len].contains(&c) {
+                    norm_buf[norm_len] = c;
+                    norm_len += 1;
                 }
-                normalize |= previous > rank[k] || cards[..i].contains(&c);
-                previous = rank[k];
             }
-            if normalize {
-                for r in 0..groups {
-                    for &c in cards {
-                        if rank[self.card_pile_kind(c)] == r && !norm_buf[..norm_len].contains(&c) {
-                            norm_buf[norm_len] = c;
-                            norm_len += 1;
-                        }
-                    }
-                }
-                &norm_buf[..norm_len]
-            } else {
-                cards
-            }
-        } else {
-            cards
-        };
-        let cards = selected;
+        }
+        self.move_cards_body(&norm_buf[..norm_len], dest, roll_upgrades)
+    }
+
+    fn move_cards_body(&mut self, cards: &[u16], dest: MovePos, roll_upgrades: bool) -> FR {
         for &c in cards {
             self.remove_from_all_piles(c);
             self.revert_support_upgrades(c);
         }
+        // Check if overflow path is needed
+        let need_ov = self.has_pool_overflow()
+            || cards.iter().any(|&c| c >= NONE8 as u16)
+            || match dest {
+                MovePos::Hold => {
+                    let cap = self.round.settings.hold_limit.max(0) as usize;
+                    let total = self.st.hold_len as usize + cards.len();
+                    let ov = total.saturating_sub(cap);
+                    cap > self.st.hold.len()
+                        || total > MAX_CARDS
+                        || self.st.grave_len as usize + ov > MAX_CARDS
+                        || (total - ov) > self.st.hold.len()
+                }
+                MovePos::Hand => {
+                    let take_n = self.hand_slots().min(cards.len());
+                    let ov = cards.len() - take_n;
+                    self.st.hand_len as usize + take_n > self.st.hand.len()
+                        || self.st.deck_len as usize + ov > MAX_CARDS
+                }
+                MovePos::Grave | MovePos::Default => self.st.grave_len as usize + cards.len() > MAX_CARDS,
+                MovePos::Lost => self.st.lost_len as usize + cards.len() > MAX_CARDS,
+                MovePos::DeckTop | MovePos::DeckRandom | MovePos::Deck => {
+                    self.st.deck_len as usize + cards.len() > MAX_CARDS
+                }
+            };
+        if need_ov {
+            return self.move_cards_overflow(cards, dest, roll_upgrades);
+        }
         if dest == MovePos::Hold {
             let cap = self.round.settings.hold_limit.max(0) as usize;
-            if cap > self.st.hold.len() {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
             let cur0 = self.st.hold_len as usize;
             let total = cur0 + cards.len();
-            if total > MAX_CARDS {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
             let mut merged = [0u8; MAX_CARDS];
             merged[..cur0].copy_from_slice(&self.st.hold[..cur0]);
-            merged[cur0..total].copy_from_slice(cards);
+            for (k, &c) in cards.iter().enumerate() {
+                merged[cur0 + k] = c as u8;
+            }
             let overflow = total.saturating_sub(cap);
             if overflow > 0 {
                 let gn = self.st.grave_len as usize;
-                if gn + overflow > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
                 self.st.grave[gn..gn + overflow].copy_from_slice(&merged[..overflow]);
                 self.st.grave_len = (gn + overflow) as u8;
             }
             let keep = total - overflow;
-            if keep > self.st.hold.len() {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
             self.st.hold[..keep].copy_from_slice(&merged[overflow..total]);
             self.st.hold_len = keep as u8;
             for &c in cards {
@@ -2553,47 +3615,37 @@ impl FastEngine {
         let mut take_n = cards.len();
         if dest == MovePos::Hand {
             take_n = self.hand_slots().min(cards.len());
-            if self.st.hand_len as usize + take_n > self.st.hand.len() {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
             if take_n < cards.len() {
                 let overflow = &cards[take_n..];
                 let ov = overflow.len();
                 let dn = self.st.deck_len as usize;
-                if dn + ov > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
                 self.st.deck.copy_within(0..dn, ov);
-                self.st.deck[..ov].copy_from_slice(overflow);
+                for (k, &c) in overflow.iter().enumerate() {
+                    self.st.deck[k] = c as u8;
+                }
                 self.st.deck_len = (dn + ov) as u8;
             }
-            if roll_upgrades && self.round.n_supports > 0 && self.can_roll_arrival_support_upgrades() {
+            if roll_upgrades && !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
                 self.check_support_upgrades(&cards[..take_n])?;
             }
         }
         let sel = &cards[..take_n];
         for &c in sel {
-            self.st.cards[c as usize].flags &= !CARD_HOLD_RELEASE;
+            self.card_mut(c).flags &= !CARD_HOLD_RELEASE;
         }
         match dest {
             MovePos::Grave | MovePos::Default => {
                 let gn = self.st.grave_len as usize;
-                if gn + sel.len() > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
+                for (k, &c) in sel.iter().enumerate() {
+                    self.st.grave[gn + k] = c as u8;
                 }
-                self.st.grave[gn..gn + sel.len()].copy_from_slice(sel);
                 self.st.grave_len = (gn + sel.len()) as u8;
             }
             MovePos::Lost => {
                 let ln = self.st.lost_len as usize;
-                if ln + sel.len() > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
+                for (k, &c) in sel.iter().enumerate() {
+                    self.st.lost[ln + k] = c as u8;
                 }
-                self.st.lost[ln..ln + sel.len()].copy_from_slice(sel);
                 self.st.lost_len = (ln + sel.len()) as u8;
                 for &c in sel {
                     let mut evt = EVT_NONE;
@@ -2603,11 +3655,9 @@ impl FastEngine {
             }
             MovePos::Hand => {
                 let hn = self.st.hand_len as usize;
-                if hn + sel.len() > self.st.hand.len() {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
+                for (k, &c) in sel.iter().enumerate() {
+                    self.st.hand[hn + k] = c as u8;
                 }
-                self.st.hand[hn..hn + sel.len()].copy_from_slice(sel);
                 self.st.hand_len = (hn + sel.len()) as u8;
                 for &c in sel {
                     self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, false)?;
@@ -2616,31 +3666,25 @@ impl FastEngine {
             MovePos::DeckTop => {
                 let dn = self.st.deck_len as usize;
                 let sl = sel.len();
-                if dn + sl > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
                 self.st.deck.copy_within(0..dn, sl);
-                self.st.deck[..sl].copy_from_slice(sel);
+                for (k, &c) in sel.iter().enumerate() {
+                    self.st.deck[k] = c as u8;
+                }
                 self.st.deck_len = (dn + sl) as u8;
             }
             MovePos::DeckRandom => {
-                if self.st.deck_len as usize + sel.len() > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
                 let bound = self.st.deck_len as u32;
                 if sel.len() == 1 {
                     let dn = self.st.deck_len as usize;
                     let pos = self.next_rand(bound) as usize;
                     self.st.deck.copy_within(pos..dn, pos + 1);
-                    self.st.deck[pos] = sel[0];
+                    self.st.deck[pos] = sel[0] as u8;
                     self.st.deck_len = (dn + 1) as u8;
                 } else {
                     let mut keyed = [(0usize, 0usize, 0u8); MAX_CARDS];
                     let sl = sel.len().min(MAX_CARDS);
                     for k in 0..sl {
-                        keyed[k] = (self.next_rand(bound) as usize, k, sel[k]);
+                        keyed[k] = (self.next_rand(bound) as usize, k, sel[k] as u8);
                     }
                     keyed[..sl].sort_unstable_by_key(|&(i, o, _)| (i, o));
                     for k in 0..sl {
@@ -2654,11 +3698,9 @@ impl FastEngine {
             }
             MovePos::Deck => {
                 let dn = self.st.deck_len as usize;
-                if dn + sel.len() > MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
+                for (k, &c) in sel.iter().enumerate() {
+                    self.st.deck[dn + k] = c as u8;
                 }
-                self.st.deck[dn..dn + sel.len()].copy_from_slice(sel);
                 self.st.deck_len = (dn + sel.len()) as u8;
             }
             MovePos::Hold => unreachable!(),
@@ -2666,46 +3708,182 @@ impl FastEngine {
         Ok(())
     }
 
-    fn apply_grow_to_card(&mut self, c: u8, gid: u16) -> FR {
+    #[cold]
+    #[inline(never)]
+    fn move_cards_norm_ov(&mut self, cards: &[u16], dest: MovePos, roll_upgrades: bool) -> FR {
+        let mut rank = [usize::MAX; 6];
+        let mut groups = 0usize;
+        let mut previous = 0usize;
+        let mut normalize = false;
+        for (i, &c) in cards.iter().enumerate() {
+            let k = self.card_pile_kind(c);
+            if rank[k] == usize::MAX {
+                rank[k] = groups;
+                groups += 1;
+            }
+            normalize |= previous > rank[k] || cards[..i].contains(&c);
+            previous = rank[k];
+        }
+        let owned;
+        let sel: &[u16] = if normalize {
+            let mut v = Vec::with_capacity(cards.len());
+            for r in 0..groups {
+                for &c in cards {
+                    if rank[self.card_pile_kind(c)] == r && !v.contains(&c) {
+                        v.push(c);
+                    }
+                }
+            }
+            owned = v;
+            &owned
+        } else {
+            cards
+        };
+        for &c in sel {
+            self.remove_from_all_piles(c);
+            self.revert_support_upgrades(c);
+        }
+        self.move_cards_overflow(sel, dest, roll_upgrades)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn move_cards_overflow(&mut self, cards: &[u16], dest: MovePos, roll_upgrades: bool) -> FR {
+        self.promote_pools_to_overflow();
+        if dest == MovePos::Hold {
+            let cap = self.round.settings.hold_limit.max(0) as usize;
+            {
+                let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
+                p.hold.extend_from_slice(cards);
+                let overflow = p.hold.len().saturating_sub(cap);
+                if overflow > 0 {
+                    p.grave.extend(p.hold.drain(..overflow));
+                }
+            }
+            for &c in cards {
+                self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HOLD, false)?;
+            }
+            return Ok(());
+        }
+        let mut take_n = cards.len();
+        if dest == MovePos::Hand {
+            take_n = self.hand_slots().min(cards.len());
+            if take_n < cards.len() {
+                let overflow = &cards[take_n..];
+                let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
+                p.deck.splice(0..0, overflow.iter().copied());
+            }
+            if roll_upgrades && !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
+                self.check_support_upgrades(&cards[..take_n])?;
+            }
+        }
+        let sel = &cards[..take_n];
+        for &c in sel {
+            self.card_mut(c).flags &= !CARD_HOLD_RELEASE;
+        }
+        match dest {
+            MovePos::Grave | MovePos::Default => {
+                self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().grave.extend_from_slice(sel);
+            }
+            MovePos::Lost => {
+                self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().lost.extend_from_slice(sel);
+                for &c in sel {
+                    let mut evt = EVT_NONE;
+                    evt.card = c;
+                    self.fire_phase(PhaseKind::ExamCardMoveLost, evt)?;
+                }
+            }
+            MovePos::Hand => {
+                self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand.extend_from_slice(sel);
+                for &c in sel {
+                    self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, false)?;
+                }
+            }
+            MovePos::DeckTop => {
+                self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().deck.splice(0..0, sel.iter().copied());
+            }
+            MovePos::DeckRandom => {
+                let bound = self.deck_len() as u32;
+                let mut keyed: Vec<(usize, usize, u16)> = sel
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &c)| (self.next_rand(bound) as usize, k, c))
+                    .collect();
+                keyed.sort_unstable_by_key(|&(i, o, _)| (i, o));
+                let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
+                for (pos_raw, _, c) in keyed {
+                    let pos = pos_raw.min(p.deck.len());
+                    p.deck.insert(pos, c);
+                }
+            }
+            MovePos::Deck => {
+                self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().deck.extend_from_slice(sel);
+            }
+            MovePos::Hold => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn apply_grow_to_card(&mut self, c: u16, gid: u16) -> FR {
         let g = self.fm().grows[gid as usize];
-        let card = &mut self.st.cards[c as usize];
+        // Engine only records runtime dynamic_ids (checked by pools.rs) when hosted_audition is true.
+        if self.round.hosted_audition && (g.groups_len > 0 || g.play_effect_idx != NONE16) {
+            self.record_dyn_search_grow(c, gid, g);
+        }
         match g.kind {
-            GrowKind::LessonAdd => card.lesson_val_add = card.lesson_val_add.saturating_add(g.value as i16),
-            GrowKind::LessonCountAdd => card.lesson_hit_add = card.lesson_hit_add.saturating_add(g.value as i8),
+            GrowKind::LessonAdd => {
+                let cm = self.card_mut(c);
+                cm.lesson_val_add = cm.lesson_val_add.saturating_add(g.value as i16);
+            }
+            GrowKind::LessonCountAdd => {
+                let cm = self.card_mut(c);
+                cm.lesson_hit_add = cm.lesson_hit_add.saturating_add(g.value as i8);
+            }
+            GrowKind::LessonReduce
+            | GrowKind::LessonCountReduce
+            | GrowKind::ReviewReduce
+            | GrowKind::AggressiveReduce
+            | GrowKind::LessonBuffReduce
+            | GrowKind::FullPowerPointReduce => {
+                self.ensure_overflow().post_play_grows.push((c, gid));
+            }
             GrowKind::CostReduce | GrowKind::CostAdd => {
-                let fi = card.form_idx as usize;
+                let fi = self.card_ref(c).form_idx as usize;
                 let form = self.fm().forms[fi];
                 if form.cost_type == COST_STAMINA && form.force_stamina <= 0 {
+                    let cm = self.card_mut(c);
                     if g.kind == GrowKind::CostReduce {
-                        self.st.cards[c as usize].cost_stam_delta = self.st.cards[c as usize].cost_stam_delta.saturating_sub(g.value as i8);
+                        cm.cost_stam_delta = cm.cost_stam_delta.saturating_sub(g.value as i8);
                     } else {
-                        self.st.cards[c as usize].cost_stam_delta = self.st.cards[c as usize].cost_stam_delta.saturating_add(g.value as i8);
+                        cm.cost_stam_delta = cm.cost_stam_delta.saturating_add(g.value as i8);
                     }
                 }
             }
             GrowKind::CostPenetrateReduce | GrowKind::CostPenetrateAdd => {
-                let fi = card.form_idx as usize;
+                let fi = self.card_ref(c).form_idx as usize;
                 let form = self.fm().forms[fi];
                 if form.cost_type == COST_STAMINA && form.force_stamina > 0 {
+                    let cm = self.card_mut(c);
                     if g.kind == GrowKind::CostPenetrateReduce {
-                        self.st.cards[c as usize].cost_pen_reduce = self.st.cards[c as usize].cost_pen_reduce.saturating_add(g.value as i8);
+                        cm.cost_pen_reduce = cm.cost_pen_reduce.saturating_add(g.value as i8);
                     } else {
-                        self.st.cards[c as usize].cost_pen_reduce = self.st.cards[c as usize].cost_pen_reduce.saturating_sub(g.value as i8);
+                        cm.cost_pen_reduce = cm.cost_pen_reduce.saturating_sub(g.value as i8);
                     }
                 }
             }
-            GrowKind::CostReviewReduce => card.cost_review_reduce = card.cost_review_reduce.saturating_add(g.value as i8),
-            GrowKind::CostReviewAdd => card.cost_review_reduce = card.cost_review_reduce.saturating_sub(g.value as i8),
-            GrowKind::CostLessonBuffReduce => card.cost_conc_reduce = card.cost_conc_reduce.saturating_add(g.value as i8),
-            GrowKind::CostLessonBuffAdd => card.cost_conc_reduce = card.cost_conc_reduce.saturating_sub(g.value as i8),
-            GrowKind::CostAggressiveReduce => card.cost_aggr_reduce = card.cost_aggr_reduce.saturating_add(g.value as i8),
-            GrowKind::CostAggressiveAdd => card.cost_aggr_reduce = card.cost_aggr_reduce.saturating_sub(g.value as i8),
-            GrowKind::CostParameterBuffReduce => card.cost_good_reduce = card.cost_good_reduce.saturating_add(g.value as i8),
-            GrowKind::CostParameterBuffAdd => card.cost_good_reduce = card.cost_good_reduce.saturating_sub(g.value as i8),
-            GrowKind::CostParameterBuffPerTurnReduce => card.cost_excl_reduce = card.cost_excl_reduce.saturating_add(g.value as i8),
-            GrowKind::CostFullPowerPointReduce => card.cost_fpp_delta = card.cost_fpp_delta.saturating_sub(g.value as i8),
-            GrowKind::CostFullPowerPointAdd => card.cost_fpp_delta = card.cost_fpp_delta.saturating_add(g.value as i8),
+            GrowKind::CostReviewReduce => { let cm = self.card_mut(c); cm.cost_review_reduce = cm.cost_review_reduce.saturating_add(g.value as i8); }
+            GrowKind::CostReviewAdd => { let cm = self.card_mut(c); cm.cost_review_reduce = cm.cost_review_reduce.saturating_sub(g.value as i8); }
+            GrowKind::CostLessonBuffReduce => { let cm = self.card_mut(c); cm.cost_conc_reduce = cm.cost_conc_reduce.saturating_add(g.value as i8); }
+            GrowKind::CostLessonBuffAdd => { let cm = self.card_mut(c); cm.cost_conc_reduce = cm.cost_conc_reduce.saturating_sub(g.value as i8); }
+            GrowKind::CostAggressiveReduce => { let cm = self.card_mut(c); cm.cost_aggr_reduce = cm.cost_aggr_reduce.saturating_add(g.value as i8); }
+            GrowKind::CostAggressiveAdd => { let cm = self.card_mut(c); cm.cost_aggr_reduce = cm.cost_aggr_reduce.saturating_sub(g.value as i8); }
+            GrowKind::CostParameterBuffReduce => { let cm = self.card_mut(c); cm.cost_good_reduce = cm.cost_good_reduce.saturating_add(g.value as i8); }
+            GrowKind::CostParameterBuffAdd => { let cm = self.card_mut(c); cm.cost_good_reduce = cm.cost_good_reduce.saturating_sub(g.value as i8); }
+            GrowKind::CostParameterBuffPerTurnReduce => { let cm = self.card_mut(c); cm.cost_excl_reduce = cm.cost_excl_reduce.saturating_add(g.value as i8); }
+            GrowKind::CostFullPowerPointReduce => { let cm = self.card_mut(c); cm.cost_fpp_delta = cm.cost_fpp_delta.saturating_sub(g.value as i8); }
+            GrowKind::CostFullPowerPointAdd => { let cm = self.card_mut(c); cm.cost_fpp_delta = cm.cost_fpp_delta.saturating_add(g.value as i8); }
             GrowKind::BlockAdd => {
+                let card = *self.card_ref(c);
                 let fi = card.form_idx as usize;
                 let fl = card.flags;
                 let cs = card.custom_plays_start as usize;
@@ -2713,48 +3891,89 @@ impl FastEngine {
                 let fm = self.fm();
                 let has_blk = (fm.forms[fi].flags & FORM_HAS_BLOCK) != 0
                     || ((fl & CARD_HAS_CUSTOM_PLAYS) != 0
-                        && self.round.custom_play_rules[cs..cs + cl]
+                        && (self.round.custom_play_rules[cs..cs + cl]
                             .iter()
-                            .any(|r| r.kind == 0 && fm.effects[r.effect_idx as usize].op == EffectOp::ExamBlock));
+                            .any(|r| r.kind == 0 && fm.effects[r.effect_idx as usize].op == EffectOp::ExamBlock)
+                            || self.overflow.as_deref().is_some_and(|o| {
+                                o.dyn_play_rules.iter().any(|&(hc, r)| {
+                                    hc == c && r.kind == 0 && fm.effects[r.effect_idx as usize].op == EffectOp::ExamBlock
+                                })
+                            })));
                 if has_blk {
-                    self.st.cards[c as usize].block_add += g.value as i16;
+                    self.card_mut(c).block_add += g.value as i16;
                 }
             }
-            GrowKind::ReviewAdd => card.review_add += g.value as i16,
-            GrowKind::AggressiveAdd => card.aggr_add += g.value as i16,
-            GrowKind::LessonBuffAdd => card.conc_add += g.value as i16,
-            GrowKind::FullPowerPointAdd => card.fpp_add += g.value as i16,
-            GrowKind::LessonDependAggressiveAdd => card.dep_aggr_add += g.value as i16,
-            GrowKind::PlayMovePositionChange => card.play_move_override = g.move_pos,
+            GrowKind::BlockReduce => {}
+            GrowKind::ReviewAdd => self.card_mut(c).review_add += g.value as i16,
+            GrowKind::AggressiveAdd => self.card_mut(c).aggr_add += g.value as i16,
+            GrowKind::LessonBuffAdd => self.card_mut(c).conc_add += g.value as i16,
+            GrowKind::FullPowerPointAdd => self.card_mut(c).fpp_add += g.value as i16,
+            GrowKind::LessonDependAggressiveAdd => self.card_mut(c).dep_aggr_add += g.value as i16,
+            GrowKind::PlayMovePositionChange => self.card_mut(c).play_move_override = g.move_pos,
             GrowKind::InitialAdd => {
-                card.flags |= CARD_INITIAL_GROW | CARD_HAS_SEARCH_GROW;
+                self.card_mut(c).flags |= CARD_INITIAL_GROW | CARD_HAS_SEARCH_GROW;
             }
-            GrowKind::EffectAdd | GrowKind::EffectChange | GrowKind::PlayEffectTriggerChange | GrowKind::PlayTriggerChange => {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
+            // Engine::add_grow_effects / grant_self_grows emit `{growType, value, effectId: ""}`
+            // without target/effect/trigger/enchant IDs; EffectAdd/EffectChange/PlayTriggerChange/
+            // PlayEffectTriggerChange/CardStatusEnchantChange only take effect from customizeGrowEffectIds
+            // (compiled at import). Keep runtime apply_grow_to_card strictly aligned with Engine.
+            GrowKind::PlayTriggerChange
+            | GrowKind::EffectAdd
+            | GrowKind::EffectChange
+            | GrowKind::PlayEffectTriggerChange
+            | GrowKind::CardStatusEnchantChange => {}
             _ => {}
         }
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_dyn_search_grow(&mut self, c: u16, gid: u16, g: FastGrow) {
+        // Only spill into OverflowState if this grow actually introduces a play effect or
+        // an effectGroupId not already present on the card's base play effects.
+        let adds_new = if g.play_effect_idx != NONE16 {
+            true
+        } else {
+            let fm = self.fm();
+            let form = fm.forms[self.card_ref(c).form_idx as usize];
+            let ps = form.plays_start as usize;
+            let pl = form.plays_len as usize;
+            let g_groups = &fm.groups[g.groups_start as usize..g.groups_start as usize + g.groups_len as usize];
+            g_groups.iter().any(|want| {
+                !fm.play_links[ps..ps + pl].iter().any(|link| {
+                    let eidx = link.effect_idx;
+                    if eidx == NONE16 || (eidx & EFF_INLINE_BIT) != 0 {
+                        return false;
+                    }
+                    let em = fm.effect_meta[eidx as usize];
+                    let e_groups = &fm.groups[em.groups_start as usize..em.groups_start as usize + em.groups_len as usize];
+                    e_groups.contains(want)
+                })
+            })
+        };
+        if adds_new {
+            self.card_mut(c).flags |= CARD_HAS_SEARCH_GROW;
+            self.ensure_overflow().dyn_search_grows.push((c, gid));
+        }
+    }
+
     // ------------------------------------------------------------------
     // Effect Execution VM (dense match jump table, ZERO Cell!)
     // ------------------------------------------------------------------
-    fn apply_effect_idx(&mut self, eidx: u16, card: u8) -> FR {
-        let eff = self.fm().effects[eidx as usize];
+    fn apply_effect_idx(&mut self, eidx: u16, card: u16) -> FR {
+        let (eff, is_inline) = self.get_effect(eidx);
         if eff.op == EffectOp::Unsupported {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
+            return self.record_unmodeled("unsupported effect type");
         }
-        let prior_card = self.st.effect_source_card;
+        let prior_card = self.effect_source();
         let prior_non_lesson = self.st.non_lesson_source;
         let prior_red = self.st.effect_stamina_reduced;
-        self.st.effect_source_card = card;
+        self.set_effect_source(card);
         self.st.non_lesson_source = eff.non_lesson_source;
         self.st.effect_stamina_reduced = false;
 
-        let mut res = self.exec_effect(eff, card);
+        let mut res = self.exec_effect(eff, is_inline, card);
         if res.is_ok()
             && self.st.effect_stamina_reduced
             && self.st.active_enchant == NONE8
@@ -2768,7 +3987,7 @@ impl FastEngine {
         if res.is_ok() {
             res = self.check_score_limit();
         }
-        self.st.effect_source_card = prior_card;
+        self.set_effect_source(prior_card);
         self.st.non_lesson_source = prior_non_lesson;
         self.st.effect_stamina_reduced = prior_red;
         res
@@ -2787,8 +4006,9 @@ impl FastEngine {
         let mut i = 0;
         let base = eff.lesson_count as i32;
         loop {
-            let hits = base + if self.st.effect_source_card != NONE8 {
-                self.st.cards[self.st.effect_source_card as usize].lesson_hit_add as i32
+            let src = self.effect_source();
+            let hits = base + if src != NONE16 {
+                self.card_ref(src).lesson_hit_add as i32
             } else {
                 0
             };
@@ -2821,17 +4041,62 @@ impl FastEngine {
 
     #[inline]
     fn effect_prior_plays(&self) -> i32 {
-        self.st.played_len as i32 - i32::from(self.st.playing != NONE8)
+        self.st.played_len as i32 - i32::from(self.playing_card() != NONE16)
     }
 
-    fn exec_effect(&mut self, e: FastEffect, card: u8) -> FR {
+    #[inline]
+    fn push_force_play(&mut self, card: u16, flags: u8) {
+        let fn_len = self.st.force_play_len as usize;
+        if fn_len < self.st.force_plays.len()
+            && card < NONE8 as u16
+            && self.overflow.as_deref().is_none_or(|o| o.extra_force_plays.is_empty())
+        {
+            self.st.force_plays[fn_len] = (card as u8, flags);
+            self.st.force_play_len = (fn_len + 1) as u8;
+        } else {
+            self.ensure_overflow().extra_force_plays.push((card, flags));
+        }
+    }
+
+    #[inline]
+    fn has_force_plays(&self) -> bool {
+        self.st.force_play_len > 0
+            || self.overflow.as_deref().is_some_and(|o| !o.extra_force_plays.is_empty())
+    }
+
+    #[inline]
+    fn push_sched(&mut self, sc: FastSched) {
+        let sn = self.st.n_sched as usize;
+        if sn < MAX_SCHED && self.overflow.as_deref().is_none_or(|o| o.extra_sched.is_empty()) {
+            self.st.sched[sn] = sc;
+            self.st.n_sched = (sn + 1) as u8;
+        } else {
+            self.ensure_overflow().extra_sched.push(sc);
+        }
+    }
+
+    #[inline]
+    fn push_deferred_after(&mut self, card: u16, played_form: u16) {
+        let dn = self.st.deferred_after_len as usize;
+        if dn < self.st.deferred_after.len()
+            && card < NONE8 as u16
+            && self.overflow.as_deref().is_none_or(|o| o.extra_deferred_after.is_empty())
+        {
+            self.st.deferred_after[dn] = (card as u8, played_form);
+            self.st.deferred_after_len = (dn + 1) as u8;
+        } else {
+            self.ensure_overflow().extra_deferred_after.push((card, played_form));
+        }
+    }
+
+    fn exec_effect(&mut self, e: FastEffect, is_inline: bool, card: u16) -> FR {
         let count = nz(e.count as i32, 1);
         let raw_count = e.count as i32;
         let turns = e.turns as i32;
         let card_cnt = nz(e.v1, e.count as i32).max(1);
         // Apply card-level grow deltas for root card effects
-        let is_card_root = card != NONE8 && card == self.st.playing && self.st.active_enchant == NONE8;
-        let fc = if is_card_root { self.st.cards[card as usize] } else { FastCard::default() };
+        let is_card_root = card != NONE16 && card == self.playing_card() && self.st.active_enchant == NONE8;
+        let fc = if is_card_root { *self.card_ref(card) } else { FastCard::default() };
 
         match e.op {
             EffectOp::ExamAggressive => self.add_score(e.v1 * count),
@@ -3052,8 +4317,9 @@ impl FastEngine {
                 let lim = e.v1;
                 self.apply_status(StatusKind::itemFireLimitAdd, lim, nz(turns, 1), 0, 0, 0, NONE16)?;
                 if lim != 0 {
-                    for i in 0..self.st.n_enchants as usize {
-                        let enc = &mut self.st.enchants[i];
+                    let ne = self.enchant_count();
+                    for i in 0..ne {
+                        let enc = self.enchant_mut(i);
                         if (enc.flags & ENC_FROM_ITEM) != 0 && enc.charges >= 0 {
                             enc.charges += lim as i16;
                         }
@@ -3081,7 +4347,8 @@ impl FastEngine {
                 if add != 0 {
                     self.st.aggressive = (self.st.aggressive + add).max(0);
                     self.note_batch_aggressive(add, add);
-                    let from_item = self.st.active_enchant != NONE8 && (self.st.enchants[self.st.active_enchant as usize].flags & ENC_FROM_ITEM) != 0;
+                    let from_item = self.st.active_enchant != NONE8
+                        && (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0;
                     if !from_item { self.st.aggressive_pending = true; }
                 }
                 Ok(())
@@ -3090,7 +4357,7 @@ impl FastEngine {
             EffectOp::ExamCardPlayAggressive => {
                 self.add_aggressive((e.v1 + fc.aggr_add as i32) * count)?;
                 let ae = self.st.active_enchant;
-                if ae == NONE8 || (self.st.enchants[ae as usize].flags & ENC_ENCORE) != 0 {
+                if ae == NONE8 || (self.enchant_ref(ae as usize).flags & ENC_ENCORE) != 0 {
                     self.flush_aggressive_hooks()?;
                     self.tick_phase(PhaseKind::ExamAggressiveUpInterval, EVT_NONE)?;
                 }
@@ -3179,146 +4446,33 @@ impl FastEngine {
             }
             EffectOp::ExamStatusEnchant => {
                 let lim = if raw_count > 0 { raw_count as i16 } else { 0 };
-                self.register_enchant(e.enchant_idx, NONE8, self.st.using_drink, false, lim, 0, e.turns)
+                self.register_enchant(e.enchant_idx, NONE16, self.st.using_drink, false, lim, 0, e.turns)
             }
             EffectOp::ExamStatusEnchantEncore => {
-                if card != NONE8 {
-                    self.st.cards[card as usize].flags |= CARD_ENCORE_REG;
+                if card != NONE16 {
+                    self.card_mut(card).flags |= CARD_ENCORE_REG;
                 }
                 self.register_enchant(e.enchant_idx, card, self.st.using_drink, true, count as i16, e.v1 as i8, e.turns)
             }
             EffectOp::ExamCardDraw => self.draw(card_cnt, false),
-            EffectOp::ExamCardUpgrade => {
-                if e.search_idx == NONE16 {
-                    let hn = self.st.hand_len as usize;
-                    for i in 0..hn {
-                        let c = self.st.hand[i];
-                        if self.can_temp_upgrade(c) {
-                            let fi = self.st.cards[c as usize].form_idx as usize;
-                            let nfi = self.fm().forms[fi].upgrade_form;
-                            if nfi != NONE16 {
-                                self.st.cards[c as usize].form_idx = nfi;
-                                self.st.cards[c as usize].up += 1;
-                            }
-                            self.st.cards[c as usize].effect_levels = 1;
-                            self.st.cards[c as usize].flags |= CARD_UPGRADED;
-                            self.arm_card_growth_one(c)?;
-                        }
-                    }
-                    Ok(())
-                } else {
-                    let mut picked = [0u8; MAX_CARDS];
-                    let np = self.pick_cards(e.search_idx, 0, e, true, &mut picked)?;
-                    for i in 0..np {
-                        let c = picked[i];
-                        let fi = self.st.cards[c as usize].form_idx as usize;
-                        let nfi = self.fm().forms[fi].upgrade_form;
-                        if nfi != NONE16 {
-                            self.st.cards[c as usize].form_idx = nfi;
-                            self.st.cards[c as usize].up += 1;
-                        }
-                        self.st.cards[c as usize].effect_levels = 1;
-                        self.st.cards[c as usize].flags |= CARD_UPGRADED;
-                        self.arm_card_growth_one(c)?;
-                    }
-                    Ok(())
-                }
-            }
-            EffectOp::ExamCardMove => {
-                if e.search_idx == NONE16 {
-                    if self.st.playing != NONE8 {
-                        let p = self.st.playing;
-                        self.move_cards(&[p], e.move_pos, false)?;
-                    }
-                    return Ok(());
-                }
-                let explicit = nz(e.pick_max as i32, e.pick_min as i32);
-                let cnt = if explicit > 0 { explicit } else { self.fm().searches[e.search_idx as usize].limit.max(0) as i32 };
-                let mut picked = [0u8; MAX_CARDS];
-                let np = self.pick_cards(e.search_idx, cnt, e, false, &mut picked)?;
-                self.move_cards(&picked[..np], e.move_pos, true)
-            }
+            EffectOp::ExamCardUpgrade => self.exec_card_upgrade(e),
+            EffectOp::ExamCardMove => self.exec_card_move(e),
             EffectOp::ExamCardShuffleDeckGrave => self.shuffle_grave_into_deck(),
             EffectOp::ExamCardShuffleDeckLost => self.shuffle_lost_into_deck(),
-            EffectOp::ExamHandGraveCountCardDraw => {
-                if e.v1 != 0 {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
-                let hn = self.st.hand_len as usize;
-                let mut tmp = [0u8; 16];
-                tmp[..hn].copy_from_slice(&self.st.hand[..hn]);
-                self.st.hand_len = 0;
-                self.move_cards(&tmp[..hn], MovePos::Grave, false)?;
-                self.draw(hn as i32, false)
-            }
-            EffectOp::ExamAddGrowEffect => {
-                let mut cands = [0u8; MAX_CARDS];
-                let nc = self.pick_cards(e.search_idx, 0, e, false, &mut cands)?;
-                let gs = e.grow_start as usize;
-                let gl = e.grow_len as usize;
-                for i in 0..nc {
-                    let c = cands[i];
-                    for k in 0..gl {
-                        let gid = self.fm().grow_ids[gs + k];
-                        if self.st.playing == c {
-                            let pn = self.st.pending_grows_len as usize;
-                            if pn >= self.st.pending_grows.len() {
-                                self.st.unsupported = true;
-                                return Err(FastErr::Unsupported);
-                            }
-                            self.st.pending_grows[pn] = (c, gid);
-                            self.st.pending_grows_len = (pn + 1) as u8;
-                        } else {
-                            self.apply_grow_to_card(c, gid)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
+            EffectOp::ExamHandGraveCountCardDraw => self.exec_hand_grave_draw(e),
+            EffectOp::ExamAddGrowEffect => self.exec_add_grow(e, is_inline),
             EffectOp::ExamForcePlayCardSearch | EffectOp::ExamForcePlayCardSearchWithCost => {
-                let free = e.op == EffectOp::ExamForcePlayCardSearch;
-                if free && e.v1 != 0 {
-                    self.effect_set_stamina(self.st.stamina - e.v1);
-                }
-                let mut picked = [0u8; MAX_CARDS];
-                let sr = self.fm().searches[e.search_idx as usize];
-                let np = if sr.is_direct_pos {
-                    if card != NONE8 && self.card_matches_search_form(card, e.search_idx)? {
-                        picked[0] = card;
-                        1
-                    } else {
-                        0
-                    }
-                } else {
-                    if sr.is_self
-                        && self.st.active_enchant != NONE8
-                        && (self.st.enchants[self.st.active_enchant as usize].flags & ENC_ENCORE) != 0
-                    {
-                        return Ok(());
-                    }
-                    let cnt = if e.pick_is_all { 0 } else { 1 };
-                    self.pick_cards(e.search_idx, cnt, e, false, &mut picked)?
-                };
-                let cmd_owned = self.st.in_play_card;
-                let fl = (free as u8) | ((cmd_owned as u8) << 1);
-                for i in 0..np {
-                    let fn_len = self.st.force_play_len as usize;
-                    if fn_len >= self.st.force_plays.len() {
-                        self.st.unsupported = true;
-                        return Err(FastErr::Unsupported);
-                    }
-                    self.st.force_plays[fn_len] = (picked[i], fl);
-                    self.st.force_play_len = (fn_len + 1) as u8;
-                }
-                Ok(())
+                self.exec_force_play_search(e, card)
             }
             EffectOp::ExamEffectPerSearchCount => {
                 if e.chain_len == 0 {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
+                    return self.record_unmodeled("ExamEffectPerSearchCount without a chain effect");
                 }
-                let inner = self.fm().chain_effects[e.chain_start as usize];
+                let inner = if is_inline {
+                    self.round.inline_chain_effects[e.chain_start as usize]
+                } else {
+                    self.fm().chain_effects[e.chain_start as usize]
+                };
                 let matches = self.search_count_idx(e.search_idx)?;
                 for _ in 0..matches {
                     self.apply_effect_idx(inner, card)?;
@@ -3330,7 +4484,7 @@ impl FastEngine {
                 let delay = if phase == 0 { nz(turns, e.v1).max(1) } else { e.v1 };
                 let at = (self.st.turn + delay) as i16;
                 let src = if self.st.active_enchant != NONE8 {
-                    if (self.st.enchants[self.st.active_enchant as usize].flags & ENC_FROM_ITEM) != 0 { 1 } else { 0 }
+                    if (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0 { 1 } else { 0 }
                 } else if self.st.scheduled_src != 0 {
                     self.st.scheduled_src
                 } else if self.st.in_gimmick {
@@ -3341,18 +4495,17 @@ impl FastEngine {
                 let cs = e.chain_start as usize;
                 let cl = e.chain_len as usize;
                 for k in 0..cl {
-                    let sn = self.st.n_sched as usize;
-                    if sn >= MAX_SCHED {
-                        self.st.unsupported = true;
-                        return Err(FastErr::Unsupported);
-                    }
-                    self.st.sched[sn] = FastSched {
+                    let effect_idx = if is_inline {
+                        self.round.inline_chain_effects[cs + k]
+                    } else {
+                        self.fm().chain_effects[cs + k]
+                    };
+                    self.push_sched(FastSched {
                         at_turn: at,
                         phase,
                         src,
-                        effect_idx: self.fm().chain_effects[cs + k],
-                    };
-                    self.st.n_sched = (sn + 1) as u8;
+                        effect_idx,
+                    });
                 }
                 Ok(())
             }
@@ -3360,61 +4513,198 @@ impl FastEngine {
                 let cs = e.chain_start as usize;
                 let cl = e.chain_len as usize;
                 for k in 0..cl {
-                    let ce = self.fm().chain_effects[cs + k];
+                    let ce = if is_inline {
+                        self.round.inline_chain_effects[cs + k]
+                    } else {
+                        self.fm().chain_effects[cs + k]
+                    };
                     self.apply_effect_idx(ce, card)?;
                 }
                 Ok(())
             }
-            EffectOp::ExamCardCreateId => {
-                if e.create_len == 0 {
-                    return Ok(());
-                }
-                let mut min = e.pick_min as i32;
-                let mut max = if e.pick_max != 0 { e.pick_max as i32 } else { min };
-                if e.pick_shortage {
-                    let found = if e.pick_ref_search != NONE16 {
-                        self.search_count_idx(e.pick_ref_search)?
-                    } else {
-                        0
-                    };
-                    min = (min - found).max(0);
-                    max = (max - found).max(0);
-                }
-                let count = if min == max {
-                    min
-                } else {
-                    self.next_rand(max.wrapping_sub(min) as u32)
-                        .wrapping_add(min as u32) as i32
-                };
-                if count <= 0 {
-                    return Ok(());
-                }
-                let fi = self.fm().create_forms[e.create_start as usize];
-                let up = self.fm().forms[fi as usize].upgrade_count;
-                let mut created = [0u8; 16];
-                let cn = (count as usize).min(16);
-                for k in 0..cn {
-                    let nc = self.st.n_cards as usize;
-                    if nc >= MAX_CARDS {
-                        self.st.unsupported = true;
-                        return Err(FastErr::Unsupported);
-                    }
-                    self.st.cards[nc] = FastCard { form_idx: fi, up, ..FastCard::default() };
-                    self.st.n_cards = (nc + 1) as u8;
-                    self.arm_card_growth_one(nc as u8)?;
-                    created[k] = nc as u8;
-                }
-                let dest = if e.move_pos == MovePos::Default { MovePos::DeckRandom } else { e.move_pos };
-                self.move_cards(&created[..cn], dest, dest == MovePos::Hand)
-            }
+            EffectOp::ExamCardCreateId => self.exec_card_create_id(e, is_inline),
             EffectOp::ExamCardDuplicate | EffectOp::ExamCardCreateSearch => {
                 self.create_copies_fast(e, card_cnt)
             }
-            EffectOp::Unsupported => {
-                self.st.unsupported = true;
-                Err(FastErr::Unsupported)
+            EffectOp::Unsupported => self.record_unmodeled("unsupported effect type"),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_card_upgrade(&mut self, e: FastEffect) -> FR {
+        if e.search_idx == NONE16 {
+            let hn = self.hand_len();
+            for i in 0..hn {
+                let c = self.hand_card_at(i);
+                if self.can_temp_upgrade(c) {
+                    let fi = self.card_ref(c).form_idx as usize;
+                    let nfi = self.fm().forms[fi].upgrade_form;
+                    let cm = self.card_mut(c);
+                    if nfi != NONE16 {
+                        cm.form_idx = nfi;
+                        cm.up += 1;
+                    }
+                    cm.effect_levels = 1;
+                    cm.flags |= CARD_UPGRADED;
+                    self.arm_card_growth_one(c)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut picked = SmallU16::new();
+        let np = self.pick_cards(e.search_idx, 0, e, true, &mut picked)?;
+        for i in 0..np {
+            let c = picked.as_slice()[i];
+            let fi = self.card_ref(c).form_idx as usize;
+            let nfi = self.fm().forms[fi].upgrade_form;
+            let cm = self.card_mut(c);
+            if nfi != NONE16 {
+                cm.form_idx = nfi;
+                cm.up += 1;
+            }
+            cm.effect_levels = 1;
+            cm.flags |= CARD_UPGRADED;
+            self.arm_card_growth_one(c)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_card_move(&mut self, e: FastEffect) -> FR {
+        if e.search_idx == NONE16 {
+            let p = self.playing_card();
+            if p != NONE16 {
+                self.move_cards(&[p], e.move_pos, false)?;
+            }
+            return Ok(());
+        }
+        let explicit = nz(e.pick_max as i32, e.pick_min as i32);
+        let cnt = if explicit > 0 { explicit } else { self.fm().searches[e.search_idx as usize].limit.max(0) as i32 };
+        let mut picked = SmallU16::new();
+        let np = self.pick_cards(e.search_idx, cnt, e, false, &mut picked)?;
+        self.move_cards(&picked.as_slice()[..np], e.move_pos, true)
+    }
+
+    #[inline(never)]
+    fn exec_hand_grave_draw(&mut self, e: FastEffect) -> FR {
+        if e.v1 != 0 {
+            return self.record_unmodeled("ExamHandGraveCountCardDraw with effectValue1 != 0 (grave-side branch)");
+        }
+        let mut tmp = SmallU16::new();
+        if self.has_pool_overflow() {
+            let hand = &mut self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand;
+            for &c in hand.iter() {
+                tmp.push(c);
+            }
+            hand.clear();
+        } else {
+            let hn = self.st.hand_len as usize;
+            for k in 0..hn {
+                tmp.push(self.st.hand[k] as u16);
+            }
+            self.st.hand_len = 0;
+        }
+        let hn = tmp.len();
+        self.move_cards(tmp.as_slice(), MovePos::Grave, false)?;
+        self.draw(hn as i32, false)
+    }
+
+    #[inline(never)]
+    fn exec_add_grow(&mut self, e: FastEffect, is_inline: bool) -> FR {
+        let mut cands = SmallU16::new();
+        let nc = self.pick_cards(e.search_idx, 0, e, false, &mut cands)?;
+        let gs = e.grow_start as usize;
+        let gl = e.grow_len as usize;
+        for i in 0..nc {
+            let c = cands.as_slice()[i];
+            for k in 0..gl {
+                let gid = if is_inline {
+                    self.round.inline_grow_ids[gs + k]
+                } else {
+                    self.fm().grow_ids[gs + k]
+                };
+                if self.playing_card() == c {
+                    self.push_pending_grow(c, gid);
+                } else {
+                    self.apply_grow_to_card(c, gid)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_force_play_search(&mut self, e: FastEffect, card: u16) -> FR {
+        let free = e.op == EffectOp::ExamForcePlayCardSearch;
+        if free && e.v1 != 0 {
+            self.effect_set_stamina(self.st.stamina - e.v1);
+        }
+        let mut picked = SmallU16::new();
+        let sr = self.fm().searches[e.search_idx as usize];
+        let np = if sr.is_direct_pos {
+            if card != NONE16 && self.card_matches_search_form(card, e.search_idx) {
+                picked.push(card);
+                1
+            } else {
+                0
+            }
+        } else {
+            if sr.is_self
+                && self.st.active_enchant != NONE8
+                && (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_ENCORE) != 0
+            {
+                return Ok(());
+            }
+            let cnt = if e.pick_is_all { 0 } else { 1 };
+            self.pick_cards(e.search_idx, cnt, e, false, &mut picked)?
+        };
+        let cmd_owned = self.st.in_play_card;
+        let fl = (free as u8) | ((cmd_owned as u8) << 1);
+        for i in 0..np {
+            self.push_force_play(picked.as_slice()[i], fl);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_card_create_id(&mut self, e: FastEffect, is_inline: bool) -> FR {
+        if e.create_len == 0 {
+            return Ok(());
+        }
+        let mut min = e.pick_min as i32;
+        let mut max = if e.pick_max != 0 { e.pick_max as i32 } else { min };
+        if e.pick_shortage {
+            let found = if e.pick_ref_search != NONE16 {
+                self.search_count_idx(e.pick_ref_search)?
+            } else {
+                0
+            };
+            min = (min - found).max(0);
+            max = (max - found).max(0);
+        }
+        let count = if min == max {
+            min
+        } else {
+            self.next_rand(max.wrapping_sub(min) as u32)
+                .wrapping_add(min as u32) as i32
+        };
+        if count <= 0 {
+            return Ok(());
+        }
+        let fi = if is_inline {
+            self.round.inline_create_forms[e.create_start as usize]
+        } else {
+            self.fm().create_forms[e.create_start as usize]
+        };
+        let up = self.fm().forms[fi as usize].upgrade_count;
+        let mut created = SmallU16::new();
+        for _ in 0..count as usize {
+            let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
+            self.arm_card_growth_one(nc)?;
+            created.push(nc);
+        }
+        let dest = if e.move_pos == MovePos::Default { MovePos::DeckRandom } else { e.move_pos };
+        self.move_cards(created.as_slice(), dest, dest == MovePos::Hand)
     }
 
     #[inline]
@@ -3429,36 +4719,26 @@ impl FastEngine {
         let sr = self.fm().searches[eff.search_idx as usize];
         let dest = if eff.move_pos == MovePos::Default { MovePos::Hand } else { eff.move_pos };
         if !sr.is_fresh_pool {
-            let mut picked = [0u8; MAX_CARDS];
+            let mut picked = SmallU16::new();
             let np = self.pick_cards(eff.search_idx, count, eff, false, &mut picked)?;
             if np == 0 {
                 return Ok(());
             }
-            let mut created = [0u8; MAX_CARDS];
+            let mut created = SmallU16::new();
             for k in 0..np {
-                let nc = self.st.n_cards as usize;
-                if nc >= MAX_CARDS {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
-                let mut copy = self.st.cards[picked[k] as usize];
+                let mut copy = *self.card_ref(picked.as_slice()[k]);
                 copy.flags &= !CARD_HOLD_RELEASE;
                 copy.move_used_turn = -1;
-                self.st.cards[nc] = copy;
-                self.st.n_cards = (nc + 1) as u8;
+                let nc = self.alloc_card(copy);
                 if (copy.flags & CARD_HAS_SUPPORT) != 0 || copy.support_len > 0 {
-                    self.revert_support_upgrades(nc as u8);
+                    self.revert_support_upgrades(nc);
                 }
-                created[k] = nc as u8;
+                created.push(nc);
             }
-            return self.move_cards(&created[..np], dest, dest == MovePos::Hand);
+            return self.move_cards(created.as_slice(), dest, dest == MovePos::Hand);
         }
         // Fresh pool (ProduceCardPool) creation (e.g. SSR random drink!)
         let plan = self.round.plan_code;
-        if plan == 4 {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
-        }
         let ps = sr.pool_start as usize;
         let pl = sr.pool_len as usize;
         let mut forms: Vec<u16> = Vec::with_capacity(pl.max(32));
@@ -3550,36 +4830,58 @@ impl FastEngine {
         if take_n == 0 {
             return Ok(());
         }
-        if take_n > 16 {
-            self.st.unsupported = true;
-            return Err(FastErr::Unsupported);
-        }
-        let mut created = [0u8; 16];
-        let cn = take_n;
-        for k in 0..cn {
-            let nc = self.st.n_cards as usize;
-            if nc >= MAX_CARDS {
-                self.st.unsupported = true;
-                return Err(FastErr::Unsupported);
-            }
+        let mut created = SmallU16::new();
+        for k in 0..take_n {
             let fi = forms[k];
             let up = self.fm().forms[fi as usize].upgrade_count;
-            self.st.cards[nc] = FastCard { form_idx: fi, up, ..FastCard::default() };
-            self.st.n_cards = (nc + 1) as u8;
-            self.arm_card_growth_one(nc as u8)?;
-            created[k] = nc as u8;
+            let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
+            self.arm_card_growth_one(nc)?;
+            created.push(nc);
         }
-        self.move_cards(&created[..cn], dest, dest == MovePos::Hand)
+        self.move_cards(created.as_slice(), dest, dest == MovePos::Hand)
     }
 
-    fn pick_cards_hooked_select(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut [u8; MAX_CARDS]) -> FR<usize> {
+    #[inline]
+    fn hand_contains(&self, c: u16) -> bool {
+        if let Some(ov) = self.overflow.as_deref() {
+            if let Some(p) = ov.pools.as_ref() {
+                return p.hand.contains(&c);
+            }
+        }
+        c < NONE8 as u16 && self.st.hand[..self.st.hand_len as usize].contains(&(c as u8))
+    }
+
+    #[inline]
+    fn card_pile_rposition(&self, c: u16) -> Option<usize> {
+        if let Some(ov) = self.overflow.as_deref() {
+            if let Some(p) = ov.pools.as_ref() {
+                return p.hold.iter().rposition(|&x| x == c)
+                    .or_else(|| p.lost.iter().rposition(|&x| x == c))
+                    .or_else(|| p.grave.iter().rposition(|&x| x == c))
+                    .or_else(|| p.deck.iter().rposition(|&x| x == c))
+                    .or_else(|| p.hand.iter().rposition(|&x| x == c));
+            }
+        }
+        if c >= NONE8 as u16 {
+            return None;
+        }
+        let cb = c as u8;
+        self.st.hold[..self.st.hold_len as usize].iter().rposition(|&x| x == cb)
+            .or_else(|| self.st.lost[..self.st.lost_len as usize].iter().rposition(|&x| x == cb))
+            .or_else(|| self.st.grave[..self.st.grave_len as usize].iter().rposition(|&x| x == cb))
+            .or_else(|| self.st.deck[..self.st.deck_len as usize].iter().rposition(|&x| x == cb))
+            .or_else(|| self.st.hand[..self.st.hand_len as usize].iter().rposition(|&x| x == cb))
+    }
+
+    fn pick_cards_hooked_select(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
         let sr = self.fm().searches[sidx as usize];
+        out.clear();
         let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
         if sr.order == SearchOrder::Random && nc > 0 {
             for _ in 0..nc { self.next_key(); }
-            self.order_cards(&mut out[..nc], sr.order);
+            self.order_cards(out.as_mut_slice(), sr.order);
         } else if nc > 0 {
-            self.order_cards(&mut out[..nc], sr.order);
+            self.order_cards(out.as_mut_slice(), sr.order);
         }
         let pool_len = if sr.limit > 0 { nc.min(sr.limit as usize) } else { nc };
         let mut min = (eff.pick_min as i32).max(0);
@@ -3602,38 +4904,43 @@ impl FastEngine {
         };
         self.record_select((start..start + n_take).collect());
         if start > 0 && n_take > 0 {
-            out.copy_within(start..start + n_take, 0);
+            out.as_mut_slice().copy_within(start..start + n_take, 0);
         }
+        out.truncate(n_take);
         Ok(n_take)
     }
 
-    fn pick_cards(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut [u8; MAX_CARDS]) -> FR<usize> {
+    fn pick_cards(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
         if sidx == NONE16 { return Ok(0); }
         let sr = self.fm().searches[sidx as usize];
-        if eff.op == EffectOp::ExamCardMove && eff.move_pos == MovePos::Hand && self.st.hand_len as i32 >= self.round.settings.hand_limit {
+        if eff.op == EffectOp::ExamCardMove && eff.move_pos == MovePos::Hand && self.hand_len() as i32 >= self.round.settings.hand_limit {
             let inc_hand = matches!(sr.pos, SearchPos::Hand | SearchPos::NotLost | SearchPos::DeckAll);
             if eff.pick_is_select && self.st.strict_select_replay {
                 let before_rng = self.st.rng;
                 let n_picked = self.pick_cards_hooked_select(sidx, count, eff, upgrade_only, out)?;
                 if inc_hand
-                    && out[..n_picked]
+                    && out.as_slice()[..n_picked]
                         .iter()
-                        .any(|c| self.st.hand[..self.st.hand_len as usize].contains(c))
+                        .any(|&c| self.hand_contains(c))
                 {
                     return Ok(n_picked);
                 }
                 self.st.rng = before_rng;
                 if sr.order == SearchOrder::Random {
+                    out.clear();
                     let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
                     for _ in 0..nc { self.next_key(); }
                 }
+                out.clear();
                 return Ok(0);
             }
             if !inc_hand && !eff.pick_is_select {
                 if sr.order == SearchOrder::Random {
+                    out.clear();
                     let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
                     for _ in 0..nc { self.next_key(); }
                 }
+                out.clear();
                 return Ok(0);
             }
         }
@@ -3646,20 +4953,23 @@ impl FastEngine {
             let max = (nz(eff.pick_max as i32, eff.pick_min as i32) - found).max(0);
             if max <= 0 {
                 if sr.order == SearchOrder::Random {
+                    out.clear();
                     let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
                     for _ in 0..nc { self.next_key(); }
                 }
+                out.clear();
                 return Ok(0);
             }
             take = max;
         }
+        out.clear();
         let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
         if nc == 0 { return Ok(0); }
         if !eff.pick_is_random {
             if sr.order == SearchOrder::Random {
                 for _ in 0..nc { self.next_key(); }
             }
-            self.order_cards(&mut out[..nc], sr.order);
+            self.order_cards(out.as_mut_slice(), sr.order);
             let desired = if take > 0 { take as usize } else { nc };
             let lim = if sr.limit > 0 { sr.limit as usize } else { nc };
             let n_take = desired.min(lim).min(nc);
@@ -3669,8 +4979,9 @@ impl FastEngine {
                 && n_take < nc
             {
                 let start = nc - n_take;
-                out.copy_within(start..nc, 0);
+                out.as_mut_slice().copy_within(start..nc, 0);
             }
+            out.truncate(n_take);
             return Ok(n_take);
         }
         // pickRangeType == Random (exact match with pools.rs:1022-1061)
@@ -3678,9 +4989,10 @@ impl FastEngine {
         if sr.order == SearchOrder::Random {
             for _ in 0..n { self.next_key(); }
         }
-        self.order_cards(&mut out[..n], sr.order);
+        self.order_cards(out.as_mut_slice(), sr.order);
         if sr.limit > 0 && (sr.limit as usize) < n {
             n = sr.limit as usize;
+            out.truncate(n);
         }
         let (min, max) = if eff.pick_shortage {
             let found = if eff.pick_ref_search != NONE16 {
@@ -3697,23 +5009,33 @@ impl FastEngine {
         let sampled = self
             .next_rand((max.wrapping_add(1).wrapping_sub(min)) as u32)
             .wrapping_add(min as u32) as usize;
-        self.order_cards(&mut out[..n], SearchOrder::Random);
+        self.order_cards(&mut out.as_mut_slice()[..n], SearchOrder::Random);
         let take_n = n.min(sampled);
+        out.truncate(take_n);
         if take_n > 1 {
             // Sort by pile index descending (matching pools.rs:1048-1061)
-            let mut ranked = [(0usize, 0u8); MAX_CARDS];
-            for k in 0..take_n {
-                let c = out[k];
-                let mut rank = k;
-                if let Some(p) = self.st.hold[..self.st.hold_len as usize].iter().rposition(|&x| x == c) { rank = p; }
-                else if let Some(p) = self.st.lost[..self.st.lost_len as usize].iter().rposition(|&x| x == c) { rank = p; }
-                else if let Some(p) = self.st.grave[..self.st.grave_len as usize].iter().rposition(|&x| x == c) { rank = p; }
-                else if let Some(p) = self.st.deck[..self.st.deck_len as usize].iter().rposition(|&x| x == c) { rank = p; }
-                else if let Some(p) = self.st.hand[..self.st.hand_len as usize].iter().rposition(|&x| x == c) { rank = p; }
-                ranked[k] = (rank, c);
+            if take_n <= MAX_CARDS {
+                let mut ranked = [(0usize, 0u16); MAX_CARDS];
+                let slice = out.as_slice();
+                for k in 0..take_n {
+                    let c = slice[k];
+                    let rank = self.card_pile_rposition(c).unwrap_or(k);
+                    ranked[k] = (rank, c);
+                }
+                ranked[..take_n].sort_by_key(|&(r, _)| r);
+                let out_s = out.as_mut_slice();
+                for k in 0..take_n { out_s[k] = ranked[k].1; }
+            } else {
+                let mut ranked: Vec<(usize, u16)> = out
+                    .as_slice()
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &c)| (self.card_pile_rposition(c).unwrap_or(k), c))
+                    .collect();
+                ranked.sort_by_key(|&(r, _)| r);
+                let out_s = out.as_mut_slice();
+                for k in 0..take_n { out_s[k] = ranked[k].1; }
             }
-            ranked[..take_n].sort_by_key(|&(r, _)| r);
-            for k in 0..take_n { out[k] = ranked[k].1; }
         }
         Ok(take_n)
     }
@@ -3747,18 +5069,22 @@ impl FastEngine {
     }
 
     fn use_drink(&mut self, slot: usize) -> FR {
-        if self.is_finished() || slot >= self.st.n_drinks as usize || self.st.drinks[slot].uses <= 0 {
+        if self.is_finished() || slot >= self.drinks_len() || self.drink_uses(slot) <= 0 {
             return Err(FastErr::Illegal);
         }
-        self.st.drinks[slot].uses -= 1;
+        if slot < MAX_DRINKS {
+            self.st.drinks[slot].uses -= 1;
+        } else {
+            self.overflow.as_deref_mut().unwrap().extra_drinks[slot - MAX_DRINKS].uses -= 1;
+        }
         let prev_def = self.st.defer_score_limit;
         self.st.defer_score_limit = true;
         self.st.using_drink = true;
-        let (start, len) = self.round.drink_spans[slot];
+        let (start, len) = self.round.drink_span(slot);
         let mut res = Ok(());
         for k in 0..len as usize {
             let eidx = self.fm().drink_effect_ids[start as usize + k];
-            if let Err(e) = self.apply_effect_idx(eidx, NONE8) {
+            if let Err(e) = self.apply_effect_idx(eidx, NONE16) {
                 res = Err(e);
                 break;
             }
@@ -3773,26 +5099,26 @@ impl FastEngine {
     }
 
     fn play_card(&mut self, index: usize, free: bool, forced: bool) -> FR {
-        if self.is_finished() || index >= self.st.hand_len as usize {
+        if self.is_finished() || index >= self.hand_len() {
             return Err(FastErr::Illegal);
         }
-        let card = self.st.hand[index];
+        let card = self.hand_card_at(index);
         let interactive = !forced;
-        if interactive && self.is_play_restricted(card)? {
+        if interactive && self.is_play_restricted(card) {
             return Err(FastErr::Illegal);
         }
         if interactive && self.st.play_count >= self.playable_this_turn() {
             return Err(FastErr::Illegal);
         }
         let (stats, req) = if free {
-            (FastCosts::default(), 0)
+            (FastCosts { fixed_by: NONE16, ..FastCosts::default() }, 0)
         } else {
             self.card_stats(card)?
         };
         if !self.can_pay(&stats, if forced { 0 } else { req }) {
             return Err(FastErr::Illegal);
         }
-        let fc = self.st.cards[card as usize];
+        let fc = *self.card_ref(card);
         let tidx = if fc.play_trigger_override != NONE16 {
             fc.play_trigger_override
         } else {
@@ -3852,9 +5178,9 @@ impl FastEngine {
         Ok(())
     }
 
-    fn play_command(&mut self, card: u8, stats: &FastCosts, free: bool, forced: bool, usable: bool, gate: &FastGate, saved_limit: bool) -> FR {
-        if stats.fixed_by != NONE8 && !free {
-            self.st.layers[stats.fixed_by as usize].used += 1;
+    fn play_command(&mut self, card: u16, stats: &FastCosts, free: bool, forced: bool, usable: bool, gate: &FastGate, saved_limit: bool) -> FR {
+        if stats.fixed_by != NONE16 && !free {
+            self.layer_mut(stats.fixed_by as usize).used += 1;
         }
         let from_block = stats.blockable.min(self.st.block);
         let from_stam = stats.stamina - from_block;
@@ -3898,33 +5224,42 @@ impl FastEngine {
         // Payment callbacks may move any hand card, including this one. The paid
         // play still resolves; a callback-selected destination is kept by the
         // post-play placement below rather than removing or placing it twice.
-        let hn = self.st.hand_len as usize;
-        if let Some(pos) = self.st.hand[..hn].iter().position(|&c| c == card) {
-            self.st.hand.copy_within(pos + 1..hn, pos);
-            self.st.hand_len = (hn - 1) as u8;
+        if self.has_pool_overflow() {
+            let hand = &mut self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand;
+            if let Some(pos) = hand.iter().position(|&c| c == card) {
+                hand.remove(pos);
+            }
+        } else if card < NONE8 as u16 {
+            let hn = self.st.hand_len as usize;
+            let cb = card as u8;
+            if let Some(pos) = self.st.hand[..hn].iter().position(|&c| c == cb) {
+                self.st.hand.copy_within(pos + 1..hn, pos);
+                self.st.hand_len = (hn - 1) as u8;
+            }
         }
         self.st.play_count += 1;
         self.st.played_len += 1;
-        self.st.playing = card;
+        self.set_playing_card(card);
 
         let mut consume_q = [0u8; MAX_ENCHANTS];
         let mut consume_qn = 0usize;
-        if stats.pays_buff() && self.st.phase_masks[PhaseKind::ExamBuffConsume as usize] != 0 {
+        let mut consume_ov = false;
+        if stats.pays_buff() && self.has_phase_enchants(PhaseKind::ExamBuffConsume) {
             let mut cevt = evt;
             cevt.has_gate = true;
             cevt.gate = self.capture_gate();
             cevt.queue = true;
-            self.st.phase_queue_len = 0;
+            self.clear_phase_queue();
             self.fire_phase(PhaseKind::ExamBuffConsume, cevt)?;
-            consume_qn = self.st.phase_queue_len as usize;
-            consume_q[..consume_qn].copy_from_slice(&self.st.phase_queue[..consume_qn]);
-            self.st.phase_queue_len = 0;
+            let (n, ov) = self.take_phase_queue_copy(&mut consume_q);
+            consume_qn = n;
+            consume_ov = ov;
         }
 
         // Fire ExamCardPlay + ExamPlayTurnCountInterval + ExamPlayCountInterval with pre-payment gate!
-        if (self.st.phase_masks[PhaseKind::ExamCardPlay as usize]
-            | self.st.phase_masks[PhaseKind::ExamPlayTurnCountInterval as usize]
-            | self.st.phase_masks[PhaseKind::ExamPlayCountInterval as usize]) != 0
+        if self.has_phase_enchants(PhaseKind::ExamCardPlay)
+            || self.has_phase_enchants(PhaseKind::ExamPlayTurnCountInterval)
+            || self.has_phase_enchants(PhaseKind::ExamPlayCountInterval)
         {
             let mut pevt = evt;
             pevt.has_gate = true;
@@ -3943,9 +5278,10 @@ impl FastEngine {
         self.st.eg_aggr = self.st.aggressive;
         self.st.eg_conc = self.st.concentration;
 
+        let has_consume = consume_qn > 0 || consume_ov;
         if usable {
             let repeats = self.take_effect_play_count_buff(card)?;
-            let fc = self.st.cards[card as usize];
+            let fc = *self.card_ref(card);
             let form = self.fm().forms[fc.form_idx as usize];
             if (fc.flags & CARD_HAS_CUSTOM_PLAYS) == 0 {
                 let s = form.plays_start as usize;
@@ -3953,8 +5289,8 @@ impl FastEngine {
                 for _ in 0..repeats {
                     for k in 0..n_links {
                         let link = self.fm().play_links[s + k];
-                        if self.fm().effects[link.effect_idx as usize].op == EffectOp::ExamStatusEnchantEncore
-                            && (self.st.cards[card as usize].flags & CARD_ENCORE_REG) != 0
+                        if self.effect_op(link.effect_idx) == EffectOp::ExamStatusEnchantEncore
+                            && (self.card_ref(card).flags & CARD_ENCORE_REG) != 0
                         {
                             continue;
                         }
@@ -3965,49 +5301,16 @@ impl FastEngine {
                     }
                 }
             } else {
-                let mut links = [FastPlayLink { effect_idx: NONE16, trigger_idx: NONE16 }; 12];
-                let s = form.plays_start as usize;
-                let mut n_links = (form.plays_len as usize).min(12);
-                links[..n_links].copy_from_slice(&self.fm().play_links[s..s + n_links]);
-                let cs = fc.custom_plays_start as usize;
-                let cl = fc.custom_plays_len as usize;
-                let rules = &self.round.custom_play_rules[cs..cs + cl];
-                for k in 0..n_links {
-                    let cur = &mut links[k];
-                    for r in rules {
-                        if r.kind == 1 && cur.effect_idx == r.target_idx {
-                            cur.effect_idx = r.effect_idx;
-                        } else if r.kind == 2 && (r.target_idx == NONE16 || cur.trigger_idx == r.target_idx) {
-                            cur.trigger_idx = r.trigger_idx;
-                        }
-                    }
-                }
-                for r in rules {
-                    if r.kind == 0 && n_links < 12 {
-                        links[n_links] = FastPlayLink { effect_idx: r.effect_idx, trigger_idx: r.trigger_idx };
-                        n_links += 1;
-                    }
-                }
-                for _ in 0..repeats {
-                    for k in 0..n_links {
-                        let link = links[k];
-                        if self.fm().effects[link.effect_idx as usize].op == EffectOp::ExamStatusEnchantEncore
-                            && (self.st.cards[card as usize].flags & CARD_ENCORE_REG) != 0
-                        {
-                            continue;
-                        }
-                        if link.trigger_idx != NONE16 && !self.check_trigger_idx(link.trigger_idx, Some(gate))? {
-                            continue;
-                        }
-                        self.apply_effect_idx(link.effect_idx, card)?;
-                    }
-                }
+                self.play_custom_links(card, fc, form, repeats, gate)?;
             }
-            self.st.defer_score_limit = saved_limit || consume_qn > 0;
+            self.st.defer_score_limit = saved_limit || has_consume;
             self.check_score_limit()?;
             if self.st.pending_conc != i32::MIN {
                 self.st.concentration = self.st.pending_conc.max(0);
                 self.st.pending_conc = i32::MIN;
+            }
+            if self.overflow.is_some() {
+                self.apply_post_play_grows_ov(card)?;
             }
             self.flush_aggressive_hooks()?;
         }
@@ -4018,7 +5321,7 @@ impl FastEngine {
         self.st.eg_aggr = i32::MIN;
         self.st.eg_fpp = i32::MIN;
         self.st.eg_review = i32::MIN;
-        self.st.defer_score_limit = saved_limit || consume_qn > 0;
+        self.st.defer_score_limit = saved_limit || has_consume;
         self.st.deferred_aggressive = 0;
 
         // Fire card-sourced ExamCardPlayAfter
@@ -4029,23 +5332,24 @@ impl FastEngine {
         // Queue ExamPlayCountIntervalAfter
         let mut after_int_q = [0u8; MAX_ENCHANTS];
         let mut after_int_n = 0usize;
-        if self.st.phase_masks[PhaseKind::ExamPlayCountIntervalAfter as usize] != 0 {
+        let mut after_int_ov = false;
+        if self.has_phase_enchants(PhaseKind::ExamPlayCountIntervalAfter) {
             let mut aevt = evt;
             aevt.has_gate = true;
             aevt.gate = *gate;
             aevt.queue = true;
-            self.st.phase_queue_len = 0;
+            self.clear_phase_queue();
             self.tick_phase(PhaseKind::ExamPlayCountIntervalAfter, aevt)?;
-            after_int_n = self.st.phase_queue_len as usize;
-            after_int_q[..after_int_n].copy_from_slice(&self.st.phase_queue[..after_int_n]);
-            self.st.phase_queue_len = 0;
+            let (n, ov) = self.take_phase_queue_copy(&mut after_int_q);
+            after_int_n = n;
+            after_int_ov = ov;
         }
 
         // Save played form before move_cards reverts temporary support upgrades
-        let played_form = self.st.cards[card as usize].form_idx;
+        let played_form = self.card_ref(card).form_idx;
         // Move played card if not already moved by its own effects
         if !self.card_in_any_pile(card) {
-            let fc = self.st.cards[card as usize];
+            let fc = *self.card_ref(card);
             let form = self.fm().forms[fc.form_idx as usize];
             let dest = if fc.play_move_override != MovePos::Default {
                 fc.play_move_override
@@ -4058,15 +5362,18 @@ impl FastEngine {
             };
             self.move_cards(&[card], dest, false)?;
         }
-        self.st.playing = NONE8;
+        self.set_playing_card(NONE16);
         if self.st.pending_grows_len > 0 {
             let pn = self.st.pending_grows_len as usize;
             let mut tmp = [(0u8, 0u16); 16];
             tmp[..pn].copy_from_slice(&self.st.pending_grows[..pn]);
             self.st.pending_grows_len = 0;
             for k in 0..pn {
-                self.apply_grow_to_card(tmp[k].0, tmp[k].1)?;
+                self.apply_grow_to_card(tmp[k].0 as u16, tmp[k].1)?;
             }
+        }
+        if self.overflow.is_some() {
+            self.drain_extra_pending_grows_ov()?;
         }
         if !forced && !free {
             if self.st.playable_add > 0 {
@@ -4075,59 +5382,187 @@ impl FastEngine {
                 self.st.base_plays_spent += 1;
             }
         }
-        self.st.last_played_card = card;
+        self.set_last_played(card);
         self.st.resolving_play_triggers = true;
         let after_res = (|| -> FR {
-            if self.st.force_play_len == 0 {
+            if !self.has_force_plays() {
                 let dn = self.st.deferred_after_len as usize;
                 if dn > 0 {
                     let mut tmp = [(0u8, NONE16); 16];
                     tmp[..dn].copy_from_slice(&self.st.deferred_after[..dn]);
                     self.st.deferred_after_len = 0;
                     for k in 0..dn {
-                        self.fire_noncard_after(tmp[k].0, tmp[k].1)?;
+                        self.fire_noncard_after(tmp[k].0 as u16, tmp[k].1)?;
                     }
+                }
+                if self.overflow.is_some() {
+                    self.drain_extra_deferred_after_ov()?;
                 }
                 self.fire_noncard_after(card, played_form)?;
             } else {
-                let dn = self.st.deferred_after_len as usize;
-                if dn >= self.st.deferred_after.len() {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
-                self.st.deferred_after[dn] = (card, played_form);
-                self.st.deferred_after_len = (dn + 1) as u8;
+                self.push_deferred_after(card, played_form);
             }
-            if consume_qn > 0 {
-                self.activate_batch(&consume_q[..consume_qn], true)?;
+            if has_consume {
+                self.activate_queued_batch(&consume_q[..consume_qn], consume_ov, true)?;
             }
             Ok(())
         })();
         self.st.resolving_play_triggers = false;
         after_res?;
-        if after_int_n > 0 {
-            self.activate_batch(&after_int_q[..after_int_n], false)?;
+        if after_int_n > 0 || after_int_ov {
+            self.activate_queued_batch(&after_int_q[..after_int_n], after_int_ov, false)?;
         }
         self.st.defer_score_limit = saved_limit;
         self.check_score_limit()
     }
 
-    fn take_effect_play_count_buff(&mut self, card: u8) -> FR<i32> {
+    #[cold]
+    #[inline(never)]
+    fn play_custom_links(&mut self, card: u16, fc: FastCard, form: FastForm, repeats: i32, gate: &FastGate) -> FR {
+        let s = form.plays_start as usize;
+        let n_base = form.plays_len as usize;
+        let mut links: Vec<FastPlayLink> = self.fm().play_links[s..s + n_base].to_vec();
+        let cs = fc.custom_plays_start as usize;
+        let cl = fc.custom_plays_len as usize;
+        let apply_rule = |links: &mut Vec<FastPlayLink>, r: FastCustomRule| {
+            match r.kind {
+                0 => {
+                    links.push(FastPlayLink { effect_idx: r.effect_idx, trigger_idx: r.trigger_idx });
+                }
+                1 => {
+                    for cur in links.iter_mut() {
+                        if cur.effect_idx == r.target_idx {
+                            cur.effect_idx = r.effect_idx;
+                        }
+                    }
+                }
+                2 => {
+                    for cur in links.iter_mut() {
+                        if r.target_idx == NONE16 || cur.trigger_idx == r.target_idx {
+                            cur.trigger_idx = r.trigger_idx;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        if cl > 0 {
+            for &r in &self.round.custom_play_rules[cs..cs + cl] {
+                if r.kind != 0 {
+                    apply_rule(&mut links, r);
+                }
+            }
+            for &r in &self.round.custom_play_rules[cs..cs + cl] {
+                if r.kind == 0 {
+                    apply_rule(&mut links, r);
+                }
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref() {
+            for &(rc, r) in &ov.dyn_play_rules {
+                if rc == card {
+                    apply_rule(&mut links, r);
+                }
+            }
+        }
+        for _ in 0..repeats {
+            for &link in &links {
+                if self.effect_op(link.effect_idx) == EffectOp::ExamStatusEnchantEncore
+                    && (self.card_ref(card).flags & CARD_ENCORE_REG) != 0
+                {
+                    continue;
+                }
+                if link.trigger_idx != NONE16 && !self.check_trigger_idx(link.trigger_idx, Some(gate))? {
+                    continue;
+                }
+                self.apply_effect_idx(link.effect_idx, card)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_extra_pending_grows_ov(&mut self) -> FR {
+        let ov = self.overflow.as_deref_mut().unwrap();
+        if ov.extra_pending_grows.is_empty() {
+            return Ok(());
+        }
+        let extra = std::mem::take(&mut ov.extra_pending_grows);
+        for (c, gid) in extra {
+            self.apply_grow_to_card(c, gid)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_extra_deferred_after_ov(&mut self) -> FR {
+        let ov = self.overflow.as_deref_mut().unwrap();
+        if ov.extra_deferred_after.is_empty() {
+            return Ok(());
+        }
+        let extra = std::mem::take(&mut ov.extra_deferred_after);
+        for (dc, df) in extra {
+            self.fire_noncard_after(dc, df)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_post_play_grows_ov(&mut self, card: u16) -> FR {
+        let Some(ov) = self.overflow.as_deref() else { return Ok(()); };
+        if ov.post_play_grows.is_empty() {
+            return Ok(());
+        }
+        let gids: Vec<u16> = ov
+            .post_play_grows
+            .iter()
+            .filter(|&&(hc, _)| hc == card)
+            .map(|&(_, gid)| gid)
+            .collect();
+        for gid in gids {
+            let g = self.fm().grows[gid as usize];
+            let signed = -g.value;
+            match g.kind {
+                GrowKind::LessonReduce => {
+                    let cm = self.card_mut(card);
+                    cm.lesson_val_add = cm.lesson_val_add.saturating_add(signed as i16);
+                }
+                GrowKind::LessonCountReduce => {
+                    let cm = self.card_mut(card);
+                    cm.lesson_hit_add = cm.lesson_hit_add.saturating_add(signed as i8);
+                }
+                GrowKind::ReviewReduce => self.add_review(signed, false)?,
+                GrowKind::AggressiveReduce => self.add_aggressive(signed)?,
+                GrowKind::LessonBuffReduce => self.add_concentration(signed)?,
+                GrowKind::FullPowerPointReduce => self.add_fpp(signed)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn take_effect_play_count_buff(&mut self, card: u16) -> FR<i32> {
         if !self.has_layer(StatusKind::effectPlayCountBuff) {
             return Ok(1);
         }
         let ku = StatusKind::effectPlayCountBuff as u8;
-        for i in 0..self.st.n_layers as usize {
-            let l = self.st.layers[i];
+        let nl = self.layer_count();
+        for i in 0..nl {
+            let l = *self.layer_ref(i);
             if l.kind != ku || ((l.flags & LAYER_USES_TRUTHY) != 0 && l.used >= l.uses) {
                 continue;
             }
             if l.search_idx == NONE16 || self.card_in_search(card, l.search_idx)? {
                 let repeats = 1 + l.value.max(0);
-                self.st.layers[i].used += 1;
-                if (self.st.layers[i].flags & LAYER_USES_TRUTHY) != 0
-                    && self.st.layers[i].used >= self.st.layers[i].uses
-                {
+                let exhausted = {
+                    let lm = self.layer_mut(i);
+                    lm.used += 1;
+                    (lm.flags & LAYER_USES_TRUTHY) != 0 && lm.used >= lm.uses
+                };
+                if exhausted {
                     let mut w = 0usize;
                     for r in 0..self.st.n_layers as usize {
                         let lr = self.st.layers[r];
@@ -4138,6 +5573,16 @@ impl FastEngine {
                         w += 1;
                     }
                     self.st.n_layers = w as u8;
+                    if let Some(ov) = self.overflow.as_deref_mut() {
+                        ov.extra_layers.retain(|lr| {
+                            !(lr.kind == ku && (lr.flags & LAYER_USES_TRUTHY) != 0 && lr.used >= lr.uses)
+                        });
+                        while (self.st.n_layers as usize) < MAX_LAYERS && !ov.extra_layers.is_empty() {
+                            let lr = ov.extra_layers.remove(0);
+                            self.st.layers[self.st.n_layers as usize] = lr;
+                            self.st.n_layers += 1;
+                        }
+                    }
                     self.recompute_layer_mask();
                 }
                 return Ok(repeats);
@@ -4146,7 +5591,7 @@ impl FastEngine {
         Ok(1)
     }
 
-    fn fire_noncard_after(&mut self, card: u8, played_form: u16) -> FR {
+    fn fire_noncard_after(&mut self, card: u16, played_form: u16) -> FR {
         let mut evt = EVT_NONE;
         evt.card = card;
         evt.search_form = played_form;
@@ -4154,29 +5599,66 @@ impl FastEngine {
         self.fire_phase(PhaseKind::ExamCardPlayAfter, evt)
     }
 
-    fn drain_force_plays(&mut self, force_in_play: bool) -> FR {
-        if !force_in_play && self.st.in_play_card {
-            return Ok(());
-        }
-        while !self.is_finished() && self.st.force_play_len > 0 {
+    fn pop_force_play(&mut self) -> Option<(u16, u8)> {
+        if self.st.force_play_len > 0 {
             let (c, fl) = self.st.force_plays[0];
             let n = self.st.force_play_len as usize;
             self.st.force_plays.copy_within(1..n, 0);
             self.st.force_play_len = (n - 1) as u8;
+            return Some((c as u16, fl));
+        }
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            if !ov.extra_force_plays.is_empty() {
+                return Some(ov.extra_force_plays.remove(0));
+            }
+        }
+        None
+    }
+
+    fn drain_force_plays(&mut self, force_in_play: bool) -> FR {
+        if !force_in_play && self.st.in_play_card {
+            return Ok(());
+        }
+        while !self.is_finished() {
+            let Some((c, fl)) = self.pop_force_play() else { break; };
             let free = (fl & 1) != 0;
             // Ensure card is in hand for forced play
-            let hpos = if let Some(p) = self.st.hand[..self.st.hand_len as usize].iter().position(|&x| x == c) {
-                p
+            let hpos = if self.has_pool_overflow() {
+                let pos_opt = self.overflow.as_deref().unwrap().pools.as_ref().unwrap().hand.iter().position(|&x| x == c);
+                if let Some(p) = pos_opt {
+                    p
+                } else {
+                    self.remove_from_all_piles(c);
+                    let hand = &mut self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand;
+                    let idx = hand.len();
+                    hand.push(c);
+                    idx
+                }
+            } else if c < NONE8 as u16 {
+                let hn = self.st.hand_len as usize;
+                let cb = c as u8;
+                if let Some(p) = self.st.hand[..hn].iter().position(|&x| x == cb) {
+                    p
+                } else {
+                    self.remove_from_all_piles(c);
+                    let hn2 = self.st.hand_len as usize;
+                    if hn2 < 16 {
+                        self.st.hand[hn2] = cb;
+                        self.st.hand_len = (hn2 + 1) as u8;
+                        hn2
+                    } else {
+                        let pools = self.promote_pools_to_overflow();
+                        let idx = pools.hand.len();
+                        pools.hand.push(c);
+                        idx
+                    }
+                }
             } else {
                 self.remove_from_all_piles(c);
-                let hn = self.st.hand_len as usize;
-                if hn < 16 {
-                    self.st.hand[hn] = c;
-                    self.st.hand_len = (hn + 1) as u8;
-                    hn
-                } else {
-                    continue;
-                }
+                let pools = self.promote_pools_to_overflow();
+                let idx = pools.hand.len();
+                pools.hand.push(c);
+                idx
             };
             let prior_ae = self.st.active_enchant;
             self.st.active_enchant = NONE8;
@@ -4212,17 +5694,20 @@ impl FastEngine {
     }
 
     fn fire_scheduled(&mut self, phase: u8) -> FR {
+        if self.overflow.is_some() && !self.overflow.as_deref().unwrap().extra_sched.is_empty() {
+            return self.fire_scheduled_ov(phase);
+        }
         if self.st.n_sched == 0 {
             return Ok(());
         }
         let turn = self.st.turn as i16;
-        let mut due = [FastSched::default(); MAX_SCHED];
+        let mut due_inline = [FastSched::default(); MAX_SCHED];
         let mut dn = 0usize;
         let mut w = 0usize;
         for r in 0..self.st.n_sched as usize {
             let sc = self.st.sched[r];
             if sc.phase == phase && sc.at_turn <= turn {
-                due[dn] = sc;
+                due_inline[dn] = sc;
                 dn += 1;
             } else {
                 self.st.sched[w] = sc;
@@ -4236,8 +5721,57 @@ impl FastEngine {
         self.st.in_scheduled = true;
         let mut res = Ok(());
         for k in 0..dn {
-            self.st.scheduled_src = due[k].src;
-            if let Err(e) = self.apply_effect_idx(due[k].effect_idx, NONE8) {
+            self.st.scheduled_src = due_inline[k].src;
+            if let Err(e) = self.apply_effect_idx(due_inline[k].effect_idx, NONE16) {
+                res = Err(e);
+                break;
+            }
+        }
+        self.st.in_scheduled = prev_in;
+        self.st.scheduled_src = prev_src;
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fire_scheduled_ov(&mut self, phase: u8) -> FR {
+        let turn = self.st.turn as i16;
+        let mut due = Vec::new();
+        let mut w = 0usize;
+        for r in 0..self.st.n_sched as usize {
+            let sc = self.st.sched[r];
+            if sc.phase == phase && sc.at_turn <= turn {
+                due.push(sc);
+            } else {
+                self.st.sched[w] = sc;
+                w += 1;
+            }
+        }
+        self.st.n_sched = w as u8;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            let mut keep = Vec::with_capacity(ov.extra_sched.len());
+            for sc in ov.extra_sched.drain(..) {
+                if sc.phase == phase && sc.at_turn <= turn {
+                    due.push(sc);
+                } else {
+                    keep.push(sc);
+                }
+            }
+            ov.extra_sched = keep;
+            while (self.st.n_sched as usize) < MAX_SCHED && !ov.extra_sched.is_empty() {
+                let sc = ov.extra_sched.remove(0);
+                self.st.sched[self.st.n_sched as usize] = sc;
+                self.st.n_sched += 1;
+            }
+        }
+        if due.is_empty() { return Ok(()); }
+        let prev_in = self.st.in_scheduled;
+        let prev_src = self.st.scheduled_src;
+        self.st.in_scheduled = true;
+        let mut res = Ok(());
+        for sc in due {
+            self.st.scheduled_src = sc.src;
+            if let Err(e) = self.apply_effect_idx(sc.effect_idx, NONE16) {
                 res = Err(e);
                 break;
             }
@@ -4249,17 +5783,96 @@ impl FastEngine {
 
     #[inline]
     fn last_play_has_flag(&self, flag: u8) -> bool {
-        let c = self.st.last_played_card;
-        if c == NONE8 {
+        let c = self.last_played();
+        if c == NONE16 {
             return false;
         }
-        let fi = self.st.cards[c as usize].form_idx as usize;
+        let fi = self.card_ref(c).form_idx as usize;
         (self.fm().forms[fi].flags & flag) != 0
     }
 
+    #[inline(always)]
+    fn gimmick_uses_get(&self, i: usize) -> i8 {
+        if i < 16 {
+            self.st.gimmick_uses[i]
+        } else {
+            self.overflow
+                .as_deref()
+                .and_then(|o| o.extra_gimmick_uses.get(i - 16).copied())
+                .unwrap_or(-1)
+        }
+    }
+
+    #[inline(always)]
+    fn gimmick_uses_set(&mut self, i: usize, v: i8) {
+        if i < 16 {
+            self.st.gimmick_uses[i] = v;
+        } else {
+            let ov = self.ensure_overflow();
+            let idx = i - 16;
+            if ov.extra_gimmick_uses.len() <= idx {
+                ov.extra_gimmick_uses.resize(idx + 1, -1);
+            }
+            ov.extra_gimmick_uses[idx] = v;
+        }
+    }
+
+    #[inline(always)]
+    fn gimmick_done_get(&self, i: usize) -> bool {
+        if i < 16 {
+            (self.st.gimmick_done & (1u16 << i)) != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .and_then(|o| o.extra_gimmick_done.get(i - 16).copied())
+                .unwrap_or(false)
+        }
+    }
+
+    #[inline(always)]
+    fn gimmick_done_set(&mut self, i: usize) {
+        if i < 16 {
+            self.st.gimmick_done |= 1u16 << i;
+        } else {
+            let ov = self.ensure_overflow();
+            let idx = i - 16;
+            if ov.extra_gimmick_done.len() <= idx {
+                ov.extra_gimmick_done.resize(idx + 1, false);
+            }
+            ov.extra_gimmick_done[idx] = true;
+        }
+    }
+
+    #[inline(always)]
+    fn gimmick_turn_fired_get(&self, i: usize) -> bool {
+        if i < 16 {
+            (self.st.gimmick_turn_fired & (1u16 << i)) != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .and_then(|o| o.extra_gimmick_turn_fired.get(i - 16).copied())
+                .unwrap_or(false)
+        }
+    }
+
+    #[inline(always)]
+    fn gimmick_turn_fired_set(&mut self, i: usize) {
+        if i < 16 {
+            self.st.gimmick_turn_fired |= 1u16 << i;
+        } else {
+            let ov = self.ensure_overflow();
+            let idx = i - 16;
+            if ov.extra_gimmick_turn_fired.len() <= idx {
+                ov.extra_gimmick_turn_fired.resize(idx + 1, false);
+            }
+            ov.extra_gimmick_turn_fired[idx] = true;
+        }
+    }
+
     fn gimmick_condition(&self, i: usize, g: &FastGimmick) -> bool {
-        let uses = if self.st.gimmick_uses[i] >= 0 {
-            Some(self.st.gimmick_uses[i] as i32)
+        let gu = self.gimmick_uses_get(i);
+        let uses = if gu >= 0 {
+            Some(gu as i32)
         } else if g.max_uses >= 0 {
             Some(g.max_uses as i32)
         } else {
@@ -4291,8 +5904,8 @@ impl FastEngine {
             ClauseKind::PlayCardSkill => self.last_play_has_flag(FORM_IS_MEN) as i32 as f64,
             ClauseKind::DebuffCountUp => {
                 let mut cnt = 0;
-                for j in 0..self.st.n_layers as usize {
-                    let k: StatusKind = unsafe { std::mem::transmute(self.st.layers[j].kind) };
+                for j in 0..self.layer_count() {
+                    let k: StatusKind = unsafe { std::mem::transmute(self.layer_ref(j).kind) };
                     if k.is_debuff() { cnt += 1; }
                 }
                 cnt as f64
@@ -4318,18 +5931,23 @@ impl FastEngine {
 
     fn rearm_per_turn_gimmicks(&mut self) {
         self.st.gimmick_turn_fired = 0;
-        let ng = self.round.n_gimmicks as usize;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.extra_gimmick_turn_fired.fill(false);
+        }
+        let ng = self.round.gimmicks.len();
         for i in 0..ng {
             let g = self.round.gimmicks[i];
             if (g.flags & GIM_REARM_PER_TURN) != 0 {
-                self.st.gimmick_uses[i] = if g.max_uses >= 0 { g.max_uses as i8 } else { -1 };
+                let v = if g.max_uses >= 0 { g.max_uses as i8 } else { -1 };
+                self.gimmick_uses_set(i, v);
             }
         }
     }
 
     fn execute_gimmick_hook(&mut self, i: usize, g: FastGimmick, phase: u8, passive_depth: u8) -> FR {
-        let uses = if self.st.gimmick_uses[i] >= 0 {
-            Some(self.st.gimmick_uses[i] as i32)
+        let gu = self.gimmick_uses_get(i);
+        let uses = if gu >= 0 {
+            Some(gu as i32)
         } else if g.max_uses >= 0 {
             Some(g.max_uses as i32)
         } else {
@@ -4339,7 +5957,7 @@ impl FastEngine {
             if left <= 0 {
                 return Ok(());
             }
-            self.st.gimmick_uses[i] = (left - 1) as i8;
+            self.gimmick_uses_set(i, (left - 1) as i8);
         }
         let a_start = g.actions_start as usize;
         let a_len = g.actions_len as usize;
@@ -4347,7 +5965,7 @@ impl FastEngine {
             let act = self.round.gimmick_actions[a_start + k];
             let v = act.value;
             match act.op {
-                0 => self.apply_effect_idx(act.effect_idx, NONE8)?,
+                0 => self.apply_effect_idx(act.effect_idx, NONE16)?,
                 1 => {
                     let sk: StatusKind = unsafe { std::mem::transmute(act.status_kind) };
                     self.apply_status(sk, v, act.turns as i32, 0, 0, 0, NONE16)?;
@@ -4364,7 +5982,7 @@ impl FastEngine {
                         self.st.aggressive = (self.st.aggressive + add).max(0);
                         self.note_batch_aggressive(v, add);
                         let from_item = self.st.active_enchant != NONE8
-                            && (self.st.enchants[self.st.active_enchant as usize].flags & ENC_FROM_ITEM) != 0;
+                            && (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0;
                         if !from_item {
                             self.st.aggressive_pending = true;
                         }
@@ -4400,8 +6018,8 @@ impl FastEngine {
         self.apply_turn_gimmicks_inner(phase, None, 0)
     }
 
-    fn apply_turn_gimmicks_inner(&mut self, phase: u8, pre_gates: Option<&[i8; 16]>, passive_depth: u8) -> FR {
-        let ng = self.round.n_gimmicks as usize;
+    fn apply_turn_gimmicks_inner(&mut self, phase: u8, pre_gates: Option<&[i8]>, passive_depth: u8) -> FR {
+        let ng = self.round.gimmicks.len();
         if ng == 0 { return Ok(()); }
         let t = self.st.turn as i16;
         for i in 0..ng {
@@ -4410,20 +6028,20 @@ impl FastEngine {
             let once = (g.flags & GIM_ONCE) != 0;
             let every = (g.flags & GIM_EVERY) != 0;
             let per_turn = (g.flags & GIM_PER_TURN) != 0;
-            if (once && (self.st.gimmick_done & (1u16 << i)) != 0)
+            if (once && self.gimmick_done_get(i))
                 || (!once && !every && g.turn_start != t)
-                || (per_turn && (self.st.gimmick_turn_fired & (1u16 << i)) != 0)
+                || (per_turn && self.gimmick_turn_fired_get(i))
             {
                 continue;
             }
-            let cond_ok = match pre_gates.and_then(|pg| (pg[i] >= 0).then_some(pg[i] != 0)) {
+            let cond_ok = match pre_gates.and_then(|pg| pg.get(i).copied()).and_then(|v| (v >= 0).then_some(v != 0)) {
                 Some(b) => b,
                 None => self.gimmick_condition(i, &g),
             };
             if !cond_ok { continue; }
-            self.st.gimmick_done |= 1u16 << i;
+            self.gimmick_done_set(i);
             if per_turn {
-                self.st.gimmick_turn_fired |= 1u16 << i;
+                self.gimmick_turn_fired_set(i);
             }
             let before = self.st.aggressive;
             let prev = self.st.in_gimmick;
@@ -4506,12 +6124,18 @@ impl FastEngine {
         self.st.base_plays_spent = 0;
 
         // Discard hand to grave
-        let hn = self.st.hand_len as usize;
-        if hn > 0 {
-            let mut tmp = [0u8; 16];
-            tmp[..hn].copy_from_slice(&self.st.hand[..hn]);
-            self.st.hand_len = 0;
-            self.move_cards(&tmp[..hn], MovePos::Grave, false)?;
+        if !self.has_pool_overflow() {
+            let hn = self.st.hand_len as usize;
+            if hn > 0 {
+                let mut tmp = [0u16; 16];
+                for k in 0..hn {
+                    tmp[k] = self.st.hand[k] as u16;
+                }
+                self.st.hand_len = 0;
+                self.move_cards(&tmp[..hn], MovePos::Grave, false)?;
+            }
+        } else {
+            self.discard_hand_ov()?;
         }
         self.rearm_per_turn_gimmicks();
         self.st.turn_used_supports = 0;
@@ -4530,18 +6154,22 @@ impl FastEngine {
                 self.st.turn_start_stance_trans = false;
                 rel = res?;
             }
-            let mut gates = [-1i8; 16];
-            let ng = self.round.n_gimmicks as usize;
-            for i in 0..ng {
-                let g = self.round.gimmicks[i];
-                if g.phase == 0 && ((g.flags & (GIM_HAS_COND | GIM_PASSIVE)) != 0 || g.max_uses >= 0 || g.attr != 0) {
-                    gates[i] = i8::from(self.gimmick_condition(i, &g));
+            let ng = self.round.gimmicks.len();
+            if ng <= 16 {
+                let mut gates_inline = [-1i8; 16];
+                for i in 0..ng {
+                    let g = self.round.gimmicks[i];
+                    if g.phase == 0 && ((g.flags & (GIM_HAS_COND | GIM_PASSIVE)) != 0 || g.max_uses >= 0 || g.attr != 0) {
+                        gates_inline[i] = i8::from(self.gimmick_condition(i, &g));
+                    }
                 }
+                if full {
+                    self.fire_phase(PhaseKind::ExamStanceChangeFromFullPower, EVT_NONE)?;
+                }
+                self.apply_turn_gimmicks_inner(0, Some(&gates_inline[..ng]), 0)?;
+            } else {
+                self.apply_turn_start_gimmicks_ov(full)?;
             }
-            if full {
-                self.fire_phase(PhaseKind::ExamStanceChangeFromFullPower, EVT_NONE)?;
-            }
-            self.apply_turn_gimmicks_inner(0, Some(&gates), 0)?;
             Ok(rel)
         })()?;
         self.st.in_turn_start = false;
@@ -4554,18 +6182,27 @@ impl FastEngine {
 
         let mut qevt = EVT_NONE;
         qevt.queue = true;
-        self.st.phase_queue_len = 0;
-        self.fire_phase(PhaseKind::ExamTurnTimer, qevt)?;
-        let mut timers = [0u8; MAX_ENCHANTS];
-        let tn = self.st.phase_queue_len as usize;
-        timers[..tn].copy_from_slice(&self.st.phase_queue[..tn]);
-        self.st.phase_queue_len = 0;
+        let mut timers_buf = [0u8; MAX_ENCHANTS];
+        let mut timers_n = 0usize;
+        let mut timers_ov = false;
+        if self.has_phase_enchants(PhaseKind::ExamTurnTimer) {
+            self.clear_phase_queue();
+            self.fire_phase(PhaseKind::ExamTurnTimer, qevt)?;
+            let (n, ov) = self.take_phase_queue_copy(&mut timers_buf);
+            timers_n = n;
+            timers_ov = ov;
+        }
 
-        self.fire_phase(PhaseKind::ExamTurnInterval, qevt)?;
-        let mut intervals = [0u8; MAX_ENCHANTS];
-        let in_n = self.st.phase_queue_len as usize;
-        intervals[..in_n].copy_from_slice(&self.st.phase_queue[..in_n]);
-        self.st.phase_queue_len = 0;
+        let mut intervals_buf = [0u8; MAX_ENCHANTS];
+        let mut intervals_n = 0usize;
+        let mut intervals_ov = false;
+        if self.has_phase_enchants(PhaseKind::ExamTurnInterval) {
+            self.clear_phase_queue();
+            self.fire_phase(PhaseKind::ExamTurnInterval, qevt)?;
+            let (n, ov) = self.take_phase_queue_copy(&mut intervals_buf);
+            intervals_n = n;
+            intervals_ov = ov;
+        }
 
         let prev_def = self.st.defer_score_limit;
         self.st.defer_score_limit = true;
@@ -4575,23 +6212,26 @@ impl FastEngine {
                 let cnt = (self.st.draw_per_turn - self.layer_val(StatusKind::drawDown)).max(0);
                 self.draw(cnt, true)?;
             }
-            if release && self.st.hold_len > 0 {
-                let hln = self.st.hold_len as usize;
-                let hn = self.st.hand_len as usize;
-                if hn + hln > self.st.hand.len() {
-                    self.st.unsupported = true;
-                    return Err(FastErr::Unsupported);
-                }
-                let mut held = [0u8; 16];
-                held[..hln].copy_from_slice(&self.st.hold[..hln]);
-                self.st.hold_len = 0;
-                self.st.hand[hn..hn + hln].copy_from_slice(&held[..hln]);
-                self.st.hand_len = (hn + hln) as u8;
-                for k in 0..hln {
-                    self.apply_card_move_trigger(held[k], crate::master::MOVE_TRIG_HAND, true)?;
-                }
-                if self.round.n_supports > 0 {
-                    self.check_support_upgrades(&held[..hln])?;
+            if release && self.hold_len() > 0 {
+                if !self.has_pool_overflow() && (self.st.hand_len as usize + self.st.hold_len as usize) <= 16 {
+                    let hln = self.st.hold_len as usize;
+                    let hn = self.st.hand_len as usize;
+                    let mut held = [0u16; 16];
+                    for k in 0..hln {
+                        let cb = self.st.hold[k];
+                        held[k] = cb as u16;
+                        self.st.hand[hn + k] = cb;
+                    }
+                    self.st.hold_len = 0;
+                    self.st.hand_len = (hn + hln) as u8;
+                    for k in 0..hln {
+                        self.apply_card_move_trigger(held[k], crate::master::MOVE_TRIG_HAND, true)?;
+                    }
+                    if !self.round.supports.is_empty() {
+                        self.check_support_upgrades(&held[..hln])?;
+                    }
+                } else {
+                    self.release_hold_ov()?;
                 }
             }
             let pn = self.st.pending_arrivals_len as usize;
@@ -4600,19 +6240,28 @@ impl FastEngine {
                 arr[..pn].copy_from_slice(&self.st.pending_arrivals[..pn]);
                 self.st.pending_arrivals_len = 0;
                 for k in 0..pn {
-                    self.apply_card_move_trigger(arr[k], crate::master::MOVE_TRIG_HAND, false)?;
+                    self.apply_card_move_trigger(arr[k] as u16, crate::master::MOVE_TRIG_HAND, false)?;
                 }
             }
-            self.st.phase_queue_len = 0;
-            self.tick_phase(PhaseKind::StartPlay, qevt)?;
-            let sn = self.st.phase_queue_len as usize;
-            let mut starts = [0u8; MAX_ENCHANTS];
-            starts[..sn].copy_from_slice(&self.st.phase_queue[..sn]);
-            self.st.phase_queue_len = 0;
-            if sn > 0 { self.activate_batch(&starts[..sn], false)?; }
-            if tn > 0 { self.activate_batch(&timers[..tn], true)?; }
+            if self.overflow.is_some() {
+                self.drain_extra_pending_arrivals_ov()?;
+            }
+            if self.has_phase_enchants(PhaseKind::StartPlay) {
+                self.clear_phase_queue();
+                self.tick_phase(PhaseKind::StartPlay, qevt)?;
+                let mut starts_buf = [0u8; MAX_ENCHANTS];
+                let (sn, sov) = self.take_phase_queue_copy(&mut starts_buf);
+                if sn > 0 || sov {
+                    self.activate_queued_batch(&starts_buf[..sn], sov, false)?;
+                }
+            }
+            if timers_n > 0 || timers_ov {
+                self.activate_queued_batch(&timers_buf[..timers_n], timers_ov, true)?;
+            }
             self.fire_scheduled(0)?;
-            if in_n > 0 { self.activate_batch(&intervals[..in_n], true)?; }
+            if intervals_n > 0 || intervals_ov {
+                self.activate_queued_batch(&intervals_buf[..intervals_n], intervals_ov, true)?;
+            }
             Ok(())
         })();
         self.st.in_turn_start_seq = false;
@@ -4621,6 +6270,60 @@ impl FastEngine {
         self.drain_force_plays(false)?;
         self.st.turn_start_limit_turn = -1;
         self.check_score_limit()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn discard_hand_ov(&mut self) -> FR {
+        if self.hand_len() == 0 { return Ok(()); }
+        let tmp = std::mem::take(&mut self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand);
+        self.move_cards(&tmp, MovePos::Grave, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_turn_start_gimmicks_ov(&mut self, full: bool) -> FR {
+        let ng = self.round.gimmicks.len();
+        let mut gates_heap = vec![-1i8; ng];
+        for i in 0..ng {
+            let g = self.round.gimmicks[i];
+            if g.phase == 0 && ((g.flags & (GIM_HAS_COND | GIM_PASSIVE)) != 0 || g.max_uses >= 0 || g.attr != 0) {
+                gates_heap[i] = i8::from(self.gimmick_condition(i, &g));
+            }
+        }
+        if full {
+            self.fire_phase(PhaseKind::ExamStanceChangeFromFullPower, EVT_NONE)?;
+        }
+        self.apply_turn_gimmicks_inner(0, Some(&gates_heap), 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_hold_ov(&mut self) -> FR {
+        let pools = self.promote_pools_to_overflow();
+        let held = std::mem::take(&mut pools.hold);
+        pools.hand.extend_from_slice(&held);
+        for &c in &held {
+            self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, true)?;
+        }
+        if !self.round.supports.is_empty() {
+            self.check_support_upgrades(&held)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_extra_pending_arrivals_ov(&mut self) -> FR {
+        let ov = self.overflow.as_deref_mut().unwrap();
+        if ov.extra_pending_arrivals.is_empty() {
+            return Ok(());
+        }
+        let extra = std::mem::take(&mut ov.extra_pending_arrivals);
+        for c in extra {
+            self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, false)?;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -4632,7 +6335,9 @@ impl FastEngine {
     pub fn legal_actions(&mut self, out: &mut [i32; 28], filter: Option<&[i32]>) -> (usize, bool) {
         let mut n = 0usize;
         let mut has_card = false;
-        let hn = self.st.hand_len as usize;
+        let no_ov = self.overflow.is_none();
+        let hn = if no_ov { self.st.hand_len as usize } else { self.hand_len() };
+        let nd = if no_ov { self.st.n_drinks as usize } else { self.drinks_len() };
         if let Some(allowed) = filter {
             for &a in allowed {
                 if n >= 28 { break; }
@@ -4648,7 +6353,12 @@ impl FastEngine {
                     }
                 } else {
                     let slot = (-2 - a) as usize;
-                    if slot < self.st.n_drinks as usize && self.st.drinks[slot].uses > 0 {
+                    let ok = if no_ov {
+                        slot < nd && self.st.drinks[slot].uses > 0
+                    } else {
+                        slot < nd && self.drink_uses(slot) > 0
+                    };
+                    if ok {
                         out[n] = a;
                         n += 1;
                     }
@@ -4656,17 +6366,37 @@ impl FastEngine {
             }
             return (n, has_card);
         }
-        for i in 0..hn {
-            if self.can_play_card(i) {
-                has_card = true;
-                out[n] = i as i32;
-                n += 1;
+        if no_ov {
+            if !self.is_finished() && self.st.play_count < self.playable_this_turn() {
+                for i in 0..hn {
+                    if self.can_play_card_unchecked(self.st.hand[i] as u16) {
+                        has_card = true;
+                        out[n] = i as i32;
+                        n += 1;
+                    }
+                }
             }
-        }
-        for i in 0..self.st.n_drinks as usize {
-            if self.st.drinks[i].uses > 0 {
-                out[n] = -2 - i as i32;
-                n += 1;
+            for i in 0..nd {
+                if self.st.drinks[i].uses > 0 {
+                    out[n] = -2 - i as i32;
+                    n += 1;
+                }
+            }
+        } else {
+            for i in 0..hn {
+                if n >= 27 { break; }
+                if self.can_play_card(i) {
+                    has_card = true;
+                    out[n] = i as i32;
+                    n += 1;
+                }
+            }
+            for i in 0..nd {
+                if n >= 27 { break; }
+                if self.drink_uses(i) > 0 {
+                    out[n] = -2 - i as i32;
+                    n += 1;
+                }
             }
         }
         out[n] = -1;

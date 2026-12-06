@@ -145,10 +145,19 @@ impl FastRank {
         let score = e.score_of();
         let capped = e.st.limit_border > 0 && score >= e.st.limit_border;
         let mut dr = 0i32;
-        for i in 0..e.st.n_drinks as usize {
-            let u = e.st.drinks[i].uses as i32;
-            if u > 0 {
-                dr += u;
+        if e.overflow.is_none() {
+            for i in 0..e.st.n_drinks as usize {
+                let u = e.st.drinks[i].uses as i32;
+                if u > 0 {
+                    dr += u;
+                }
+            }
+        } else {
+            for i in 0..e.drinks_len() {
+                let u = e.drink_uses(i);
+                if u > 0 {
+                    dr += u;
+                }
             }
         }
         Self {
@@ -242,15 +251,18 @@ fn move_key(e: &FastEngine, action: i32, context: u64) -> u64 {
     let tag = if action == -1 {
         END_ACTION_TAG
     } else if action >= 0 {
-        let cid = e.st.hand[action as usize] as usize;
-        let c = &e.st.cards[cid];
+        let c = if e.overflow.is_none() {
+            &e.st.cards[e.st.hand[action as usize] as usize]
+        } else {
+            e.card_ref(e.hand_card_at(action as usize))
+        };
         let fm = e.fm();
         fm.forms[c.form_idx as usize].id_hash
             ^ (((c.up.clamp(0, 15) as u64) << 44)
                 | ((c.cust_count.clamp(0, 15) as u64) << 40))
     } else {
         let slot = (-2 - action) as usize;
-        e.round.drink_hashes[slot]
+        e.round.drink_hash(slot)
     };
     (tag & 0x0001_ffff_ffff_ffff) | context
 }
@@ -262,8 +274,12 @@ fn move_bias(e: &FastEngine, action: i32, has_card: bool) -> f32 {
     } else if action <= -2 {
         if e.st.limit_turn - e.st.turn > 2 { -0.5 } else { 0.15 }
     } else {
-        let cid = e.st.hand[action as usize] as usize;
-        let fl = e.fm().forms[e.st.cards[cid].form_idx as usize].flags;
+        let fi = if e.overflow.is_none() {
+            e.st.cards[e.st.hand[action as usize] as usize].form_idx as usize
+        } else {
+            e.card_ref(e.hand_card_at(action as usize)).form_idx as usize
+        };
+        let fl = e.fm().forms[fi].flags;
         if (fl & FORM_IS_TRB) != 0 {
             return -1.8;
         }

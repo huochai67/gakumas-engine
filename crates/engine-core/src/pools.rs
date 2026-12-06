@@ -437,6 +437,57 @@ fn matches_form_uncached(
         && (!filter.has(CardFilter::CUSTOMIZED) || physical.is_some_and(|c| c.customize_count() > 0)))
 }
 
+/// Static-only form filter check (TAG, IDS, PLAN, CATEGORIES, COST, RARITIES),
+/// independent of upgrade-count list, dynamic status/effects/groups, or customize count.
+pub(crate) fn matches_form_static(
+    master: &Master,
+    search: SearchView<'_>,
+    id: &str,
+    upgrade: i32,
+) -> bool {
+    let SearchView { row, filter } = search;
+    let m = master.card(id, upgrade);
+    if m.is_null() {
+        return true;
+    }
+    if filter.has(CardFilter::TAG) && !norm_eq(&row["cardSearchTag"], &m["searchTag"]) {
+        return false;
+    }
+    if filter.has(CardFilter::IDS) && !arr(&row["produceCardIds"]).contains(&m["id"]) {
+        return false;
+    }
+    if filter.has(CardFilter::PLAN) && !norm_eq(&row["planType"], &m["planType"]) {
+        return false;
+    }
+    if filter.has(CardFilter::CATEGORIES)
+        && !arr(&row["cardCategories"]).iter().any(|v| norm_eq(v, &m["category"]))
+    {
+        return false;
+    }
+    if filter.has(CardFilter::COST) {
+        let mm = scalar(&row["staminaMinMaxType"]);
+        if !norm_eq(&row["costType"], &m["costType"]) {
+            return false;
+        }
+        let cost = n(&m[if unset(&row["costType"]) {
+            "stamina"
+        } else {
+            "costValue"
+        }]);
+        let min = n(&row["staminaMin"]);
+        let max = n(&row["staminaMax"]);
+        if norm_ends(&mm, b"MINMAX") {
+            if cost < min || cost > max {
+                return false;
+            }
+        } else if norm_ends(&mm, b"MIN") && cost < min || norm_ends(&mm, b"MAX") && cost > max {
+            return false;
+        }
+    }
+    !filter.has(CardFilter::RARITIES)
+        || arr(&row["cardRarities"]).iter().any(|r| norm_eq(r, &m["rarity"]))
+}
+
 // Weighted entries refer to immutable master ratios until actually returned. In particular
 // a random search doesn't allocate an arena card for each discarded lottery ticket.
 #[derive(Clone, Copy)]

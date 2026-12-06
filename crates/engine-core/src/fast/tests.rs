@@ -217,17 +217,22 @@ fn r4_33_end_turn_enchants_fire_without_panic_or_truncation() {
     assert_eq!(eng.score_of(), 330);
     assert_eq!(fast.score_of(), eng.score_of(), "all 33 enchants must fire without truncation");
 
-    // 49 enchants exceed MAX_ENCHANTS=48 -> explicit import rejection (fallback to Engine)
-    for _ in 33..49 {
+    // 60 enchants exceed MAX_ENCHANTS=48 -> seamless overflow into OverflowState matching Engine!
+    for _ in 33..60 {
         b.register_enchant("enc_end", &data!({})).unwrap();
     }
-    assert!(FastEngine::try_from_engine(&b).is_none(), "49 enchants must reject cleanly at import");
+    let mut fast_ov = FastEngine::try_from_engine(&b).expect("60 enchants must import via OverflowState");
+    let mut eng_ov = b.clone();
+    eng_ov.step(-1).unwrap();
+    fast_ov.step(-1).unwrap();
+    assert_eq!(eng_ov.score_of(), 600);
+    assert_eq!(fast_ov.score_of(), eng_ov.score_of(), "all 60 enchants must fire via OverflowState");
 }
 
-/// R5 (explicit import rejection): `handLimit = 17` or `holdLimit = 17` exceeds fixed 16-slot
-/// arrays and must be rejected cleanly at import instead of panicking or truncating draw count.
+/// R5 (Phase 1 overflow parity): `handLimit = 17` exceeds fixed 16-slot array and seamlessly
+/// spills into `OverflowPools`, matching `Engine` cleanly without panic or truncation.
 #[test]
-fn r5_hand_limit_17_is_rejected_not_panicked_or_truncated() {
+fn r5_hand_limit_17_spills_to_overflow_pools_matching_engine() {
     let mut tables = empty_tables();
     tables["ProduceExamEffect"] = data!([
         {"id": "d1", "effectType": "ProduceExamEffectType_ExamCardDraw", "effectValue1": 1}
@@ -236,23 +241,31 @@ fn r5_hand_limit_17_is_rejected_not_panicked_or_truncated() {
         {"id": "c", "playEffects": [{"produceExamEffectId": "d1"}]}
     ]);
     let master = make_master(tables, data!({"handLimit": 17, "holdLimit": 5}));
-    let mut b = Engine::empty(master, &mut data!({}));
+    let mut b = Engine::empty(master, &mut data!({"noDraw": true}));
     b.turn = 1;
     b.limit_turn = 3;
+    b.play_per_turn = 1;
     for _ in 0..16 {
         let c = b.add_card(data!({"id": "c"}));
         b.pools.hand.push(c);
     }
-    let d = b.add_card(data!({"id": "c"}));
-    b.pools.deck.push(d);
+    for _ in 0..3 {
+        let d = b.add_card(data!({"id": "c"}));
+        b.pools.deck.push(d);
+    }
 
-    assert!(
-        FastEngine::try_from_engine(&b).is_none(),
-        "handLimit=17 must explicitly fall back to Engine"
-    );
-    // And Engine handles drawing the 17th card cleanly!
+    let fast = FastEngine::try_from_engine(&b).expect("handLimit=17 must import via OverflowPools");
+    // Play a card that draws 1 -> hand goes 16 -> 15 -> 16; then add 17th card via draw
     b.draw(1, &data!({})).unwrap();
     assert_eq!(b.pools.hand.len(), 17);
+    let mut fast17 = FastEngine::try_from_engine(&b).expect("17 cards in hand must import via OverflowPools");
+    assert_eq!(fast17.hand_len(), 17);
+    assert_eq!(fast.hand_len(), 16);
+    b.step(0).unwrap();
+    fast17.step(0).unwrap();
+    assert_eq!(fast17.hand_len(), b.pools.hand.len());
+    assert_eq!(fast17.deck_len(), b.pools.deck.len());
+    assert_eq!(fast17.grave_len(), b.pools.grave.len());
 }
 
 /// R6 (fast execution + differential): `ExamForcePlayCardSearch` with `PickRangeType_All`
@@ -711,4 +724,256 @@ fn p0_synthetic_differential_fuzz_matches_engine_step_by_step() {
         assert!(fast.is_finished() && eng.is_finished(), "trial={trial} should finish");
         assert_eq!(fast.score_of(), eng.score_of(), "trial={trial} terminal score");
     }
+}
+
+/// Phase 1: Overflow parity for >64 cards, handLimit/holdLimit=20, hold release >16,
+/// >48 status layers, >16 scheduled timers, >8 drinks, and `future_deck` refill.
+#[test]
+fn p1_overflow_cards_hand_hold_drinks_layers_sched_and_future_deck() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ping", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 5},
+        {"id": "add_pb", "effectType": "ProduceExamEffectType_ExamParameterBuffAdditiveFix", "effectValue1": 1, "effectTurn": 4},
+        {"id": "timer_ping", "effectType": "ProduceExamEffectType_ExamEffectTimer", "effectTurn": 1, "chainProduceExamEffectIds": ["ping"]},
+        {"id": "mk20", "effectType": "ProduceExamEffectType_ExamCardCreateId", "targetProduceCardId": "c_ping", "pickCountMin": 20, "pickCountMax": 20, "movePositionType": "ProduceCardMovePositionType_Deck"},
+        {"id": "fpp10", "effectType": "ProduceExamEffectType_ExamFullPowerPoint", "effectValue1": 10},
+        {"id": "les", "effectType": "ProduceExamEffectType_ExamLesson", "effectValue1": 10, "effectCount": 1}
+    ]);
+    tables["ProduceDrink"] = data!([
+        {"id": "dr_ping", "produceDrinkEffectIds": ["ping"]},
+        {"id": "dr_mk20", "produceDrinkEffectIds": ["mk20"]},
+        {"id": "dr_timer", "produceDrinkEffectIds": ["timer_ping"]}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_ping", "stamina": 0, "playEffects": [{"produceExamEffectId": "ping"}, {"produceExamEffectId": "les"}]},
+        {"id": "c_fpp", "stamina": 0, "playEffects": [{"produceExamEffectId": "fpp10"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 20, "holdLimit": 20, "fullPowerAutoEntry": 10}));
+    let mut cfg = data!({"randomState": 9999});
+    let mut eng = Engine::empty(master.clone(), &mut cfg);
+    eng.turn = 1;
+    eng.limit_turn = 4;
+    eng.play_per_turn = 1;
+    eng.draw_per_turn = 4;
+    // 12 drinks (> MAX_DRINKS=8)
+    for _ in 0..10 {
+        eng.drinks.push(Drink::new(data!("dr_ping")).unwrap());
+    }
+    eng.drinks.push(Drink::new(data!("dr_mk20")).unwrap());
+    eng.drinks.push(Drink::new(data!("dr_timer")).unwrap());
+    // 70 initial cards (> MAX_CARDS=64): 2 in hand, 18 in hold, 2 in deck, 48 split across future_deck
+    let cf = eng.add_card(data!({"id": "c_fpp"}));
+    eng.pools.hand.push(cf);
+    let cp = eng.add_card(data!({"id": "c_ping"}));
+    eng.pools.hand.push(cp);
+    for _ in 0..18 {
+        let c = eng.add_card(data!({"id": "c_ping"}));
+        eng.pools.hold.push(c);
+    }
+    for _ in 0..2 {
+        let c = eng.add_card(data!({"id": "c_ping"}));
+        eng.pools.deck.push(c);
+    }
+    let mut fut1 = Vec::new();
+    for _ in 0..48 {
+        fut1.push(eng.add_card(data!({"id": "c_ping"})));
+    }
+    eng.future_deck.push(fut1);
+    // 55 status layers (> MAX_LAYERS=48)
+    let ef_add_pb = master.effect("add_pb");
+    for _ in 0..55 {
+        eng.apply_effect(ef_add_pb, None, None).unwrap();
+    }
+    // 20 scheduled timers (> MAX_SCHED=16)
+    let ef_timer = master.effect("timer_ping");
+    for _ in 0..20 {
+        eng.apply_effect(ef_timer, None, None).unwrap();
+    }
+
+    let mut fast = FastEngine::try_from_engine(&eng).expect("overflow board must import");
+    assert_eq!(fast.drinks_len(), 12);
+    assert_eq!(fast.hold_len(), 18);
+
+    // Use drink slot 10 (mk20 -> creates 20 more cards, total 90 cards!) and slot 9 (ping)
+    for act in [-2 - 10, -2 - 9, -2 - 11, 0, -1, 0, -1] {
+        if eng.is_finished() { break; }
+        eng.step(act).unwrap();
+        fast.step(act).unwrap();
+        assert_eq!(fast.score_of(), eng.score_of(), "act={act} score mismatch");
+        assert_eq!(fast.turn(), eng.turn, "act={act} turn mismatch");
+        assert_eq!(fast.hand_len(), eng.pools.hand.len(), "act={act} hand_len mismatch");
+        assert_eq!(fast.hold_len(), eng.pools.hold.len(), "act={act} hold_len mismatch");
+        assert_eq!(fast.deck_len(), eng.pools.deck.len(), "act={act} deck_len mismatch");
+        assert_eq!(fast.grave_len(), eng.pools.grave.len(), "act={act} grave_len mismatch");
+        assert_eq!(fast.rng(), eng.rng, "act={act} rng mismatch");
+    }
+    // Hold release pushed 18 cards + 4 drawn -> 22 cards in hand on turn 2!
+    assert!(eng.score_of() > 0);
+}
+
+/// Phase 1: >16 queued force-plays and deferred after-play hooks overflow cleanly matching Engine.
+#[test]
+fn p1_overflow_force_plays_and_deferred_after_match_engine() {
+    let mut tables = empty_tables();
+    tables["ProduceExamTrigger"] = data!([
+        {"id": "t_after", "phaseTypes": ["ProduceExamPhaseType_ExamCardPlayAfter"]}
+    ]);
+    tables["ProduceCardSearch"] = data!([
+        {"id": "all_hold", "cardPositionType": "ProduceCardPositionType_Hold", "limitCount": 0}
+    ]);
+    tables["ProduceExamStatusEnchant"] = data!([
+        {"id": "enc_after", "produceExamTriggerId": "t_after", "produceExamEffectIds": ["ping1"], "triggerCount": 0, "effectTurn": -1}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "fp_all", "effectType": "ProduceExamEffectType_ExamForcePlayCardSearch", "produceCardSearchId": "all_hold", "pickRangeType": "PickRangeType_All"},
+        {"id": "ping10", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 10},
+        {"id": "ping1", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "launcher", "stamina": 0, "playEffects": [{"produceExamEffectId": "fp_all"}]},
+        {"id": "h", "stamina": 0, "playEffects": [{"produceExamEffectId": "ping10"}]}
+    ]);
+    let master = make_master(tables, data!({"holdLimit": 20, "handLimit": 20}));
+    let mut eng = Engine::empty(master, &mut data!({"noDraw": true}));
+    eng.turn = 1;
+    eng.limit_turn = 3;
+    eng.play_per_turn = 1;
+    eng.register_enchant("enc_after", &data!({})).unwrap();
+    let l = eng.add_card(data!({"id": "launcher"}));
+    eng.pools.hand.push(l);
+    for _ in 0..18 {
+        let h = eng.add_card(data!({"id": "h"}));
+        eng.pools.hold.push(h);
+    }
+    let mut fast = FastEngine::try_from_engine(&eng).expect("must import");
+    eng.step(0).unwrap();
+    fast.step(0).unwrap();
+    // 18 forced cards * 10 + 19 after-play hooks * 1 = 199
+    assert_eq!(eng.score_of(), 199);
+    assert_eq!(fast.score_of(), eng.score_of());
+    assert_eq!(fast.hold_len(), 0);
+    assert_eq!(fast.grave_len(), eng.pools.grave.len());
+}
+
+/// Phase 1: Runtime dynamic `EffectAdd`/`EffectChange`/`PlayTriggerChange`, Reduce grows,
+/// `EffectBinding::Inline`, and `ExamStatusChange` phase enchant parity with `Engine`.
+#[test]
+fn p1_inline_effects_runtime_grows_reduce_grows_and_status_change_phase() {
+    let mut tables = empty_tables();
+    tables["ProduceExamTrigger"] = data!([
+        {"id": "t_status_chg", "phaseTypes": ["ProduceExamPhaseType_ExamStatusChange"]},
+        {"id": "t_end", "phaseTypes": ["ProduceExamPhaseType_ExamEndTurn"]},
+        {"id": "t_block_up", "phaseTypes": [], "condition": {"kind": "BlockUp", "value": 999}}
+    ]);
+    tables["ProduceCardSearch"] = data!([
+        {"id": "s_hand", "cardPositionType": "ProduceCardPositionType_Hand"}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ef_les", "effectType": "ProduceExamEffectType_ExamLesson", "effectValue1": 20, "effectCount": 1},
+        {"id": "ef_blk", "effectType": "ProduceExamEffectType_ExamBlock", "effectValue1": 10},
+        {"id": "ef_ping", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 7},
+        {"id": "ef_ping50", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 50},
+        {"id": "ef_pb", "effectType": "ProduceExamEffectType_ExamParameterBuff", "effectValue1": 1, "effectTurn": 2},
+        {"id": "ef_grow_all", "effectType": "ProduceExamEffectType_ExamAddGrowEffect", "produceCardSearchId": "s_hand",
+            "produceCardGrowEffectIds": ["g_les_red", "g_blk_red"]}
+    ]);
+    tables["ProduceCardGrowEffect"] = data!([
+        {"id": "g_les_red", "effectType": "LessonReduce", "value": 5},
+        {"id": "g_blk_red", "effectType": "BlockReduce", "value": 3},
+        {"id": "g_add_ping", "effectType": "EffectAdd", "playProduceExamEffectId": "ef_ping"},
+        {"id": "g_chg_ping", "effectType": "EffectChange", "targetProduceExamEffectIds": ["ef_ping"], "playProduceExamEffectId": "ef_ping50"}
+    ]);
+    tables["ProduceExamStatusEnchant"] = data!([
+        {"id": "enc_status", "produceExamTriggerId": "t_status_chg", "produceExamEffectIds": ["ef_ping"], "triggerCount": 2, "effectTurn": -1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_grower", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_grow_all"}, {"produceExamEffectId": "ef_pb"}]},
+        {"id": "c_target", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_les"}, {"produceExamEffectId": "ef_blk"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "examParameterBuffPermil": 1500}));
+    let mut cfg = data!({
+        "noDraw": true,
+        "turnScoring": true,
+        "turnTargets": ["vocal", "vocal", "vocal"],
+        "turnPermils": [1000, 1000, 1000],
+        "attributePermils": {"vocal": 1000, "dance": 1000, "visual": 1000}
+    });
+    let mut eng = Engine::empty(master, &mut cfg);
+    eng.turn = 1;
+    eng.limit_turn = 3;
+    eng.play_per_turn = 2;
+    eng.register_enchant("enc_status", &data!({})).unwrap();
+    // Register an inline effect scheduled timer (EffectBinding::Inline)
+    eng.scheduled.push(crate::enchant_state::Scheduled {
+        at: 1,
+        phase: crate::enchant_state::ScheduledPhase::End,
+        effect: crate::enchant_state::EffectBinding::inline(data!({"effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 13})),
+        source: Some("item".into()),
+    });
+    let cg = eng.add_card(data!({"id": "c_grower"}));
+    let ct = eng.add_card(data!({
+        "id": "c_target",
+        "customizeCount": 2,
+        "customizeGrowEffectIds": ["g_add_ping", "g_chg_ping"]
+    }));
+    eng.pools.hand.push(cg);
+    eng.pools.hand.push(ct);
+
+    let mut fast = FastEngine::try_from_engine(&eng).expect("inline + ExamStatusChange must import");
+    // Play grower (applies runtime LessonReduce, BlockReduce, and triggers ExamStatusChange!)
+    eng.step(0).unwrap();
+    fast.step(0).unwrap();
+    assert_eq!(fast.score_of(), eng.score_of(), "after grower score");
+    // Play grown + customized target card (Lesson 20-5=15 with parameterBuff +50%, BlockReduce is a no-op matching Engine -> block 10, EffectAdd+EffectChange -> +50)
+    eng.step(0).unwrap();
+    fast.step(0).unwrap();
+    assert_eq!(fast.score_of(), eng.score_of(), "after grown target score");
+    assert_eq!(fast.block(), eng.block, "after grown target block");
+    assert_eq!(fast.block(), 10);
+    // End turn triggers inline scheduled timer (+13)
+    eng.step(-1).unwrap();
+    fast.step(-1).unwrap();
+    assert_eq!(fast.score_of(), eng.score_of(), "after inline timer end_turn score");
+    assert!(eng.score_of() >= 43, "expected Lesson(20-5)*1.5 + EffectAdd + inline timer, got {}", eng.score_of());
+}
+
+/// Phase 1: `strict = false` vs `strict = true` parity on unmodeled effects.
+#[test]
+fn p1_strict_vs_non_strict_unmodeled_parity() {
+    let mut tables = empty_tables();
+    tables["ProduceExamEffect"] = data!([
+        {"id": "ef_unk", "effectType": "ProduceExamEffectType_TotallyUnknownFutureEffect", "effectValue1": 1},
+        {"id": "ef_ping", "effectType": "ProduceExamEffectType_ExamAggressive", "effectValue1": 25}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_mix", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_unk"}, {"produceExamEffectId": "ef_ping"}]}
+    ]);
+    let master = make_master(tables, data!({"handLimit": 5, "examParameterBuffPermil": 1500}));
+
+    // Non-strict: records unmodeled message and continues to execute ef_ping (+25)
+    let mut eng_loose = Engine::empty(master.clone(), &mut data!({"noDraw": true, "strict": false}));
+    eng_loose.turn = 1;
+    eng_loose.limit_turn = 3;
+    eng_loose.play_per_turn = 1;
+    let c1 = eng_loose.add_card(data!({"id": "c_mix"}));
+    eng_loose.pools.hand.push(c1);
+    let mut fast_loose = FastEngine::try_from_engine(&eng_loose).expect("non-strict must import");
+    eng_loose.step(0).unwrap();
+    fast_loose.step(0).unwrap();
+    assert_eq!(fast_loose.score_of(), eng_loose.score_of());
+    assert_eq!(fast_loose.score_of(), 25);
+    assert!(!fast_loose.unmodeled().is_empty(), "non-strict must record unmodeled message");
+
+    // Strict: returns error on unmodeled effect
+    let mut eng_strict = Engine::empty(master, &mut data!({"noDraw": true}));
+    eng_strict.strict = true;
+    eng_strict.turn = 1;
+    eng_strict.limit_turn = 3;
+    eng_strict.play_per_turn = 1;
+    let c2 = eng_strict.add_card(data!({"id": "c_mix"}));
+    eng_strict.pools.hand.push(c2);
+    let mut fast_strict = FastEngine::try_from_engine(&eng_strict).expect("strict must import");
+    assert!(eng_strict.step(0).is_err());
+    assert_eq!(fast_strict.step(0), Err(FastErr::Unsupported));
+    assert!(!fast_strict.unmodeled().is_empty());
 }

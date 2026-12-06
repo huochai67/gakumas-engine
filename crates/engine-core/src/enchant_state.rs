@@ -13,7 +13,7 @@ use std::{
 /// A subscription binds master rows by pack-local index. A captured or composed
 /// operand that has no master row is resolved once, at registration, not per fire.
 pub(crate) struct InlineEffect {
-    row: Cell,
+    pub(crate) row: Cell,
     program: EffectProgram,
 }
 
