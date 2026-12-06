@@ -113,6 +113,8 @@ fn compile_trigger_clauses(row: &Cell, search_by_id: &HashMap<Arc<str>, usize>) 
                     | "OverPreservationUp"
                     | "ParameterBuff"
                     | "StaminaConsumptionDown"
+                    | "PlayCardLesson"
+                    | "PlayCardSkill"
             );
             let need = if v.is_null() || (presence && n(v) == 0) {
                 1

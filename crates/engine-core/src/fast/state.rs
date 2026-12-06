@@ -1,6 +1,8 @@
 //! Compact, zero-allocation, flat `FastState` & `FastEngine` (~5 KB total, ~1.5 KB active copy).
 use super::master::*;
+use super::observer::{AuditCardSnap, AuditFrame, NoopObserver, SimObserver};
 use super::overflow::{OverflowPools, OverflowState};
+use super::select::{AutoSelect, SelectDriver};
 use crate::enchant_state::{EffectBinding, EnchantEffect};
 use crate::master::ClauseKind;
 use crate::status::Kind as StatusKind;
@@ -367,21 +369,28 @@ impl FastState {
 }
 
 /// High-speed compiled exam simulator backed by `FastMaster` + `FastRound` + flat `FastState`.
-pub struct FastEngine {
+/// Parameterized by zero-cost `SimObserver` (`NoopObserver` / `AuditObserver`) and `SelectDriver`
+/// (`AutoSelect` / `HistoryReplaySelect` / `ExplicitQueueSelect` / `LiveSamplingSelect` / `EndgameCaptureSelect`).
+pub struct SimCore<O: SimObserver = NoopObserver, S: SelectDriver = AutoSelect> {
     pub(crate) master: Arc<Master>,
     pub(crate) fm: *const FastMaster,
     pub(crate) round: Arc<FastRound>,
     pub(crate) select_rec: *mut Vec<Vec<usize>>,
     pub(crate) overflow: Option<Box<OverflowState>>,
+    pub(crate) observer: O,
+    pub(crate) selector: S,
     pub(crate) st: FastState,
 }
 
+/// Zero-overhead bare-metal rollout/GNRPA engine (`NoopObserver` + `AutoSelect` — both ZST).
+pub type FastEngine = SimCore<NoopObserver, AutoSelect>;
+
 // SAFETY: `fm` points into `master`'s `OnceLock<FastMaster>` which is immutable and lives as long as `master: Arc<Master>`.
 // `select_rec` is always null except for the duration of a single `&mut self` `step_recording_selects` call.
-unsafe impl Send for FastEngine {}
-unsafe impl Sync for FastEngine {}
+unsafe impl<O: SimObserver + Send, S: SelectDriver + Send> Send for SimCore<O, S> {}
+unsafe impl<O: SimObserver + Sync, S: SelectDriver + Sync> Sync for SimCore<O, S> {}
 
-impl Clone for FastEngine {
+impl<O: SimObserver, S: SelectDriver> Clone for SimCore<O, S> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
@@ -390,12 +399,14 @@ impl Clone for FastEngine {
             round: Arc::clone(&self.round),
             select_rec: std::ptr::null_mut(),
             overflow: self.overflow.clone(),
+            observer: self.observer.clone(),
+            selector: self.selector.clone(),
             st: self.st.clone(),
         }
     }
 }
 
-impl FastEngine {
+impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     #[inline(always)]
     pub(crate) fn fm(&self) -> &FastMaster {
         unsafe { &*self.fm }
@@ -476,7 +487,7 @@ impl FastEngine {
     #[inline]
     pub(crate) fn alloc_card(&mut self, fc: FastCard) -> u16 {
         let nc = self.st.n_cards as usize;
-        if nc < MAX_CARDS && self.overflow.is_none() {
+        let idx = if nc < MAX_CARDS && self.overflow.is_none() {
             self.st.cards[nc] = fc;
             self.st.n_cards = (nc + 1) as u8;
             nc as u16
@@ -486,7 +497,11 @@ impl FastEngine {
             nc as u16
         } else {
             self.alloc_card_overflow(fc)
+        };
+        if O::ENABLED {
+            self.observer.on_card_alloc(idx);
         }
+        idx
     }
 
     #[cold]
@@ -756,7 +771,110 @@ impl FastEngine {
         if self.overflow.is_some() || src.overflow.is_some() {
             self.reset_overflow_from(src);
         }
+        if O::ENABLED {
+            self.observer = src.observer.clone();
+        }
+        if S::HAS_HOOK || S::HAS_MOVE_TARGETS {
+            self.selector = src.selector.clone();
+        }
         self.st.copy_active_from(&src.st);
+    }
+
+    #[inline(always)]
+    pub fn observer(&self) -> &O {
+        &self.observer
+    }
+
+    #[inline(always)]
+    pub fn observer_mut(&mut self) -> &mut O {
+        &mut self.observer
+    }
+
+    #[inline(always)]
+    pub fn selector(&self) -> &S {
+        &self.selector
+    }
+
+    #[inline(always)]
+    pub fn selector_mut(&mut self) -> &mut S {
+        &mut self.selector
+    }
+
+    #[inline(always)]
+    pub fn score_by_attr(&self) -> [i32; 3] {
+        self.st.score_by_attr
+    }
+
+    #[inline(always)]
+    pub fn drink_id(&self, slot: usize) -> &str {
+        self.round.drink_ids.get(slot).map_or("", |s| s.as_ref())
+    }
+
+    #[inline]
+    pub fn hand_card_handle(&self, idx: usize) -> u16 {
+        self.hand_card_at(idx)
+    }
+
+    #[inline]
+    pub fn hand_card_cust(&self, idx: usize) -> i32 {
+        let c = self.hand_card_at(idx);
+        self.card_ref(c).cust_count as i32
+    }
+
+    #[inline]
+    pub fn card_id_of(&self, c: u16) -> &str {
+        self.fm().form_id_str(self.card_ref(c).form_idx)
+    }
+
+    #[inline]
+    pub fn card_up_of(&self, c: u16) -> i32 {
+        self.card_ref(c).up as i32
+    }
+
+    #[inline]
+    pub fn card_cust_of(&self, c: u16) -> i32 {
+        self.card_ref(c).cust_count as i32
+    }
+
+    pub fn take_last_error(&mut self) -> Option<String> {
+        self.selector
+            .take_error()
+            .or_else(|| self.observer.take_error())
+    }
+
+    pub(crate) fn copy_piles_u16(&self) -> [Vec<u16>; 5] {
+        if let Some(p) = self.overflow.as_deref().and_then(|o| o.pools.as_ref()) {
+            [
+                p.hand.clone(),
+                p.deck.clone(),
+                p.grave.clone(),
+                p.lost.clone(),
+                p.hold.clone(),
+            ]
+        } else {
+            [
+                self.st.hand[..self.st.hand_len as usize]
+                    .iter()
+                    .map(|&c| c as u16)
+                    .collect(),
+                self.st.deck[..self.st.deck_len as usize]
+                    .iter()
+                    .map(|&c| c as u16)
+                    .collect(),
+                self.st.grave[..self.st.grave_len as usize]
+                    .iter()
+                    .map(|&c| c as u16)
+                    .collect(),
+                self.st.lost[..self.st.lost_len as usize]
+                    .iter()
+                    .map(|&c| c as u16)
+                    .collect(),
+                self.st.hold[..self.st.hold_len as usize]
+                    .iter()
+                    .map(|&c| c as u16)
+                    .collect(),
+            ]
+        }
     }
 
     #[inline(always)]
@@ -975,6 +1093,7 @@ impl FastEngine {
             let fd = FastDrink { uses: d.uses.clamp(0, 127) as i8 };
             let span = fm_ref.drink_effects_map.get(d.id()).copied()
                 .ok_or_else(|| format!("drink {}", d.id()))?;
+            round.drink_ids.push(Arc::from(d.id()));
             if i < MAX_DRINKS {
                 drinks[i] = fd;
                 round.drink_spans[i] = span;
@@ -1489,6 +1608,87 @@ impl FastEngine {
                         }
                     }
                 }
+                if has_rewrite
+                    || has_add_only
+                    || fc.play_trigger_override != NONE16
+                    || fc.play_move_override != MovePos::Default
+                    || custom_mods.iter().any(|m| GrowKind::parse(s(&m["growType"])) == GrowKind::CardStatusEnchantChange)
+                {
+                    if fc.grown_slot == NONE8 {
+                        let slot = round.card_search_grows_spans.len();
+                        if slot < NONE8 as usize {
+                            round.card_search_grows_spans.push((0, 0));
+                            fc.grown_slot = slot as u8;
+                        }
+                    }
+                    if fc.grown_slot != NONE8 {
+                        let gs = fc.grown_slot;
+                        let opening_ench = custom_mods
+                            .iter()
+                            .rev()
+                            .find(|m| GrowKind::parse(s(&m["growType"])) == GrowKind::CardStatusEnchantChange)
+                            .and_then(|m| {
+                                let eid = s(&m["statusEnchantId"]);
+                                (!eid.is_empty() && !arr(&e.master.enchant(eid)["produceCardGrowEffectIds"]).is_empty())
+                                    .then(|| fm_ref.enchant_by_id.get(eid).copied())
+                                    .flatten()
+                            })
+                            .unwrap_or(NONE16);
+                        round.custom_up_variants.push(CustomUpVariant {
+                            grown_slot: gs,
+                            up: card.upgrade_count() as i8,
+                            rules_start: fc.custom_plays_start,
+                            rules_len: fc.custom_plays_len,
+                            growth_enchant: opening_ench,
+                            play_trigger: fc.play_trigger_override,
+                            play_move: fc.play_move_override,
+                        });
+                        let captured_strs: Vec<&str> = card
+                            .captured_ids()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(s)
+                            .collect();
+                        for alt_up in 0..=3 {
+                            if alt_up == card.upgrade_count()
+                                || e.master.form_index_of(card.id(), alt_up).is_none()
+                            {
+                                continue;
+                            }
+                            let alt_mods: Vec<crate::Cell> = if !captured_strs.is_empty() {
+                                if let Ok(Some(ids)) = e.master.rebind_grows(
+                                    card.id(),
+                                    alt_up,
+                                    card.customize_count(),
+                                    &captured_strs,
+                                ) {
+                                    ids.into_iter().map(|gid| e.master.grow(gid).clone()).collect()
+                                } else {
+                                    custom_mods.to_vec()
+                                }
+                            } else if card.customize_count() > 0 {
+                                let cust = e.master.customization(
+                                    card.id(),
+                                    alt_up,
+                                    card.customize_count(),
+                                    card.customize_path(false),
+                                );
+                                arr(&cust["modifiers"]).to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let var = round.compile_custom_variant(
+                                &e.master,
+                                fm_ref,
+                                gs,
+                                alt_up as i8,
+                                &alt_mods,
+                                added_mods,
+                            );
+                            round.custom_up_variants.push(var);
+                        }
+                    }
+                }
             }
             if ci < MAX_CARDS {
                 st.cards[ci] = fc;
@@ -1583,9 +1783,14 @@ impl FastEngine {
                         } else {
                             e.master.search_index(&cl.search_id).map_or(NONE16, |x| x as u16)
                         };
+                        let need = if matches!(kind, ClauseKind::PlayCardLesson | ClauseKind::PlayCardSkill) && cl.need == 0 {
+                            1
+                        } else {
+                            cl.need
+                        };
                         round.opening_enchant_clauses.push(FastClause {
                             kind,
-                            need: cl.need,
+                            need,
                             negated: cl.negated,
                             less: cl.kind.ends_with("LessMultiple") || cl.kind.as_ref() == "RemainingTurn",
                             search_idx: sidx,
@@ -1594,9 +1799,27 @@ impl FastEngine {
                 } else if !r.field_status_type.is_empty() {
                     let kind = parse_clause_kind(&r.field_status_type);
                     let sidx = r.field_status_search_idx.map_or(NONE16, |x| x as u16);
+                    let need = if matches!(
+                        kind,
+                        ClauseKind::NoStance
+                            | ClauseKind::NoBlock
+                            | ClauseKind::ConcentrationUp
+                            | ClauseKind::PreservationUp
+                            | ClauseKind::FullPowerUp
+                            | ClauseKind::OverPreservationUp
+                            | ClauseKind::ParameterBuff
+                            | ClauseKind::StaminaConsumptionDown
+                            | ClauseKind::PlayCardLesson
+                            | ClauseKind::PlayCardSkill
+                    ) && r.field_status_value == 0
+                    {
+                        1
+                    } else {
+                        r.field_status_value
+                    };
                     round.opening_enchant_clauses.push(FastClause {
                         kind,
-                        need: r.field_status_value,
+                        need,
                         negated: false,
                         less: r.field_status_type.ends_with("LessMultiple") || r.field_status_type.as_ref() == "RemainingTurn",
                         search_idx: sidx,
@@ -1730,8 +1953,62 @@ impl FastEngine {
             round: Arc::new(round),
             select_rec: std::ptr::null_mut(),
             overflow,
+            observer: O::default(),
+            selector: S::default(),
             st,
         })
+    }
+}
+
+impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
+    /// Capture a lightweight typed `AuditFrame` directly from `SimCore<O, S>`.
+    #[cold]
+    #[inline(never)]
+    pub fn capture_audit_frame(&self) -> AuditFrame {
+        let snap_pile = |cards: &[u16]| -> Vec<AuditCardSnap> {
+            cards
+                .iter()
+                .map(|&c| {
+                    let fc = self.card_ref(c);
+                    let (guid, fixed_deck_order) = self.observer.card_audit_info(c);
+                    AuditCardSnap {
+                        form_idx: fc.form_idx,
+                        guid,
+                        up: fc.up,
+                        cust_count: fc.cust_count,
+                        fixed_deck_order,
+                    }
+                })
+                .collect()
+        };
+        let piles = self.copy_piles_u16();
+        let (played_turn_ordinal, played_forced) = self.observer.played_tail_info(self.st.turn);
+        AuditFrame {
+            turn: self.st.turn,
+            rng: self.st.rng,
+            block: self.st.block,
+            stamina: self.st.stamina,
+            score: self.score_of(),
+            score_by_attr: self.st.score_by_attr,
+            review: self.st.review,
+            concentration: self.st.concentration,
+            enthusiastic: self.st.aggressive,
+            full_power_point: self.st.full_power_point,
+            full_power_point_sum: self.st.full_power_point_sum,
+            playable_value_add: self.st.playable_add as i32,
+            stance_ty: self.st.stance_ty,
+            stance_step: self.st.stance_step,
+            stance_change_total: self.st.stance_counts[4],
+            played_turn_ordinal,
+            played_forced,
+            pools: [
+                snap_pile(&piles[0]),
+                snap_pile(&piles[1]),
+                snap_pile(&piles[2]),
+                snap_pile(&piles[3]),
+                snap_pile(&piles[4]),
+            ],
+        }
     }
 }
 

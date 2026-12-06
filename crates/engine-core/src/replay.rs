@@ -66,6 +66,28 @@ impl History {
     pub(crate) fn recorded(&self) -> bool {
         matches!(self, Self::Actions(_))
     }
+    pub(crate) fn get_row(&self, cursor: usize) -> Option<(Option<i64>, &[usize])> {
+        match self {
+            Self::Actions(actions) => actions.rows.get(cursor).map(|(tag, end)| {
+                let start = cursor.checked_sub(1).map_or(0, |i| actions.rows[i].1);
+                let num = match tag {
+                    Tag::Number(n) => Some(*n),
+                    Tag::Other(_) => None,
+                };
+                (num, &actions.indexes[start..*end])
+            }),
+            _ => None,
+        }
+    }
+    pub(crate) fn tag_display(&self, cursor: usize) -> String {
+        match self {
+            Self::Actions(actions) => actions
+                .rows
+                .get(cursor)
+                .map_or_else(|| "null".to_owned(), |(tag, _)| tag.to_string()),
+            _ => "null".to_owned(),
+        }
+    }
 }
 impl Engine {
     pub(crate) fn consume_history(&mut self, expected: i32) -> R<&[usize]> {

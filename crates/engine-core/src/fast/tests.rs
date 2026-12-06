@@ -977,3 +977,308 @@ fn p1_strict_vs_non_strict_unmodeled_parity() {
     assert_eq!(fast_strict.step(0), Err(FastErr::Unsupported));
     assert!(!fast_strict.unmodeled().is_empty());
 }
+
+fn select_test_master() -> Arc<Master> {
+    let mut tables = empty_tables();
+    tables["ProduceCardSearch"] = data!([
+        {"id": "s_deck", "cardPositionType": "ProduceCardPositionType_Deck"},
+        {"id": "s_hand", "cardPositionType": "ProduceCardPositionType_Hand"}
+    ]);
+    tables["ProduceExamEffect"] = data!([
+        {
+            "id": "ef_pick_2_2",
+            "effectType": "ProduceExamEffectType_ExamCardMove",
+            "produceCardSearchId": "s_deck",
+            "movePositionType": "ProduceCardMovePositionType_Lost",
+            "pickRangeType": "ProducePickRangeType_Select",
+            "pickCountMin": 2,
+            "pickCountMax": 2
+        },
+        {
+            "id": "ef_pick_0_3",
+            "effectType": "ProduceExamEffectType_ExamCardMove",
+            "produceCardSearchId": "s_deck",
+            "movePositionType": "ProduceCardMovePositionType_Lost",
+            "pickRangeType": "ProducePickRangeType_Select",
+            "pickCountMin": 0,
+            "pickCountMax": 3
+        },
+        {
+            "id": "ef_short_2",
+            "effectType": "ProduceExamEffectType_ExamCardMove",
+            "produceCardSearchId": "s_deck",
+            "movePositionType": "ProduceCardMovePositionType_Lost",
+            "pickRangeType": "ProducePickRangeType_Select",
+            "pickCountType": "ProducePickCountType_Shortage",
+            "pickCountMin": 2,
+            "pickCountMax": 2,
+            "pickCountReferenceProduceCardSearchId": "s_hand"
+        },
+        {
+            "id": "ef_short_3",
+            "effectType": "ProduceExamEffectType_ExamCardMove",
+            "produceCardSearchId": "s_deck",
+            "movePositionType": "ProduceCardMovePositionType_Lost",
+            "pickRangeType": "ProducePickRangeType_Select",
+            "pickCountType": "ProducePickCountType_Shortage",
+            "pickCountMin": 3,
+            "pickCountMax": 3,
+            "pickCountReferenceProduceCardSearchId": "s_hand"
+        },
+        {
+            "id": "ef_short_4",
+            "effectType": "ProduceExamEffectType_ExamCardMove",
+            "produceCardSearchId": "s_deck",
+            "movePositionType": "ProduceCardMovePositionType_Lost",
+            "pickRangeType": "ProducePickRangeType_Select",
+            "pickCountType": "ProducePickCountType_Shortage",
+            "pickCountMin": 4,
+            "pickCountMax": 4,
+            "pickCountReferenceProduceCardSearchId": "s_hand"
+        },
+        {
+            "id": "ef_create_one",
+            "effectType": "ProduceExamEffectType_ExamCardCreateId",
+            "targetProduceCardId": "c_tok",
+            "movePositionType": "ProduceCardMovePositionType_Hand",
+            "pickCountMin": 1,
+            "pickCountMax": 1
+        }
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id": "c_tok", "upgradeCount": 0, "category": "ProduceCardCategory_ActiveSkill", "stamina": 0, "playEffects": []},
+        {"id": "c_pick2", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_pick_2_2"}]},
+        {"id": "c_pick03", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_pick_0_3"}]},
+        {"id": "c_short2", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_short_2"}]},
+        {"id": "c_short3", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_short_3"}]},
+        {"id": "c_short4", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_short_4"}]},
+        {"id": "c_mk", "upgradeCount": 0, "category": "ProduceCardCategory_MentalSkill", "stamina": 0, "playEffects": [{"produceExamEffectId": "ef_create_one"}]}
+    ]);
+    make_master(tables, data!({"handLimit": 5, "examParameterBuffPermil": 1500}))
+}
+
+fn select_opening(play_card: &str, extra_hand: usize, history: Cell) -> Cell {
+    let mut hand = vec![data!({"id": play_card, "upgradeCount": 0})];
+    for _ in 0..extra_hand {
+        hand.push(data!({"id": "c_tok", "upgradeCount": 0}));
+    }
+    let deck = vec![
+        data!({"id": "c_tok", "upgradeCount": 0, "guid": "d0"}),
+        data!({"id": "c_tok", "upgradeCount": 0, "guid": "d1"}),
+        data!({"id": "c_tok", "upgradeCount": 0, "guid": "d2"}),
+    ];
+    data!({
+        "audit": !history.is_null(),
+        "strict": true,
+        "noDraw": true,
+        "autoEndTurn": false,
+        "limitTurn": 5,
+        "playPerTurn": 2,
+        "stamina": 20,
+        "maxStamina": 20,
+        "initialHand": Cell::array(hand),
+        "deck": Cell::array(deck),
+        "historyActions": history,
+        "historyCursor": 0
+    })
+}
+
+#[test]
+fn simcore_recorded_select_preserves_native_counts_and_order() {
+    use super::observer::AuditObserver;
+    use super::select::HistoryReplaySelect;
+    use super::state::SimCore;
+
+    let master = select_test_master();
+    for indexes in [vec![], vec![2usize], vec![2, 0], vec![2, 0, 1]] {
+        let hist = data!([
+            {"type": 1, "indexes": [0]},
+            {"type": 4, "indexes": indexes.iter().map(|&i| Cell::from(i as i64)).collect::<Vec<_>>()}
+        ]);
+        let opts = select_opening("c_pick2", 0, hist);
+        let mut sim = SimCore::<AuditObserver, HistoryReplaySelect>::from_opening_cell(
+            Arc::clone(&master),
+            opts,
+        )
+        .unwrap();
+        sim.play_audit(0, true, Some(1)).unwrap();
+        assert_eq!(sim.selector().history_cursor, 2);
+        assert_eq!(sim.deck_len(), 3 - indexes.len());
+    }
+}
+
+#[test]
+fn simcore_select_rejects_duplicate_and_out_of_range() {
+    use super::observer::{AuditObserver, NoopObserver};
+    use super::select::{ExplicitQueueSelect, HistoryReplaySelect};
+    use super::state::SimCore;
+
+    let master = select_test_master();
+    for bad in [vec![0usize, 0], vec![3], vec![0, usize::MAX]] {
+        // Recorded HistoryReplaySelect
+        let hist = data!([
+            {"type": 1, "indexes": [0]},
+            {"type": 4, "indexes": bad.iter().map(|&i| Cell::from(i as u64)).collect::<Vec<_>>()}
+        ]);
+        let mut rec = SimCore::<AuditObserver, HistoryReplaySelect>::from_opening_cell(
+            Arc::clone(&master),
+            select_opening("c_pick03", 0, hist),
+        )
+        .unwrap();
+        let err = rec.play_audit(0, true, Some(1)).unwrap_err();
+        assert!(err.contains("invalid Select"), "recorded bad={bad:?} err={err}");
+
+        // ExplicitQueueSelect
+        let mut exp = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+            Arc::clone(&master),
+            select_opening("c_pick03", 0, Cell::Null),
+        )
+        .unwrap();
+        let err = exp.step_with_selects(0, vec![bad.clone()]).unwrap_err();
+        assert!(err.contains("invalid Select"), "explicit bad={bad:?} err={err}");
+    }
+}
+
+#[test]
+fn simcore_explicit_select_enforces_bounds_required_and_unused() {
+    use super::observer::NoopObserver;
+    use super::select::ExplicitQueueSelect;
+    use super::state::SimCore;
+
+    let master = select_test_master();
+
+    // Missing select -> SELECT_REQUIRED
+    let mut req = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+        Arc::clone(&master),
+        select_opening("c_pick2", 0, Cell::Null),
+    )
+    .unwrap();
+    let err = req.step_with_selects(0, vec![]).unwrap_err();
+    assert!(err.contains("SELECT_REQUIRED"), "expected SELECT_REQUIRED, got {err}");
+
+    // Min/max violation
+    for bad in [vec![], vec![1usize], vec![2, 0, 1]] {
+        let mut sim = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+            Arc::clone(&master),
+            select_opening("c_pick2", 0, Cell::Null),
+        )
+        .unwrap();
+        let err = sim.step_with_selects(0, vec![bad.clone()]).unwrap_err();
+        assert!(err.contains("invalid Select"), "bad={bad:?} err={err}");
+    }
+
+    // Valid selection succeeds
+    let mut ok_sim = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+        Arc::clone(&master),
+        select_opening("c_pick2", 0, Cell::Null),
+    )
+    .unwrap();
+    ok_sim.step_with_selects(0, vec![vec![2, 0]]).unwrap();
+    assert_eq!(ok_sim.deck_len(), 1);
+
+    // Extra unused Select -> rejected ("used 1/2 Selects")
+    let mut extra = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+        Arc::clone(&master),
+        select_opening("c_pick2", 0, Cell::Null),
+    )
+    .unwrap();
+    let err = extra.step_with_selects(0, vec![vec![2, 0], vec![0]]).unwrap_err();
+    assert!(err.contains("used 1/2 Selects"), "expected unused selects error, got {err}");
+}
+
+#[test]
+fn simcore_shortage_select_distinguishes_recorded_vs_interactive() {
+    use super::observer::{AuditObserver, NoopObserver};
+    use super::select::{ExplicitQueueSelect, HistoryReplaySelect};
+    use super::state::SimCore;
+
+    let master = select_test_master();
+    // Play card leaves 2 cards in hand (extra_hand = 2) so Shortage against hand (len=2):
+    // wanted=2 -> needed=0, wanted=3 -> needed=1, wanted=4 -> needed=2
+    for (card_id, needed) in [("c_short2", 0usize), ("c_short3", 1), ("c_short4", 2)] {
+        let exact: Vec<usize> = (0..needed).collect();
+        // Exact shortage passes on explicit
+        let mut exp = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+            Arc::clone(&master),
+            select_opening(card_id, 2, Cell::Null),
+        )
+        .unwrap();
+        let selects = if needed == 0 { vec![vec![]] } else { vec![exact.clone()] };
+        exp.step_with_selects(0, selects).unwrap();
+        assert_eq!(exp.deck_len(), 3 - needed);
+
+        // Over-shortage (picking all 3) rejected on explicit
+        let mut exp_bad = SimCore::<NoopObserver, ExplicitQueueSelect>::from_opening_cell(
+            Arc::clone(&master),
+            select_opening(card_id, 2, Cell::Null),
+        )
+        .unwrap();
+        let err = exp_bad.step_with_selects(0, vec![vec![2, 0, 1]]).unwrap_err();
+        assert!(err.contains("invalid Select"), "card={card_id} err={err}");
+
+        // Over-shortage accepted on recorded history replay (native is authoritative)
+        let hist = data!([
+            {"type": 1, "indexes": [0]},
+            {"type": 4, "indexes": [2, 0, 1]}
+        ]);
+        let mut rec = SimCore::<AuditObserver, HistoryReplaySelect>::from_opening_cell(
+            Arc::clone(&master),
+            select_opening(card_id, 2, hist),
+        )
+        .unwrap();
+        rec.play_audit(0, true, Some(1)).unwrap();
+        assert_eq!(rec.deck_len(), 0);
+    }
+}
+
+#[test]
+fn simcore_ended_recorded_history_keeps_empty_select_without_consuming_next() {
+    use super::observer::AuditObserver;
+    use super::select::HistoryReplaySelect;
+    use super::state::SimCore;
+
+    let master = select_test_master();
+    // Next history entry after Play(1) is another Play(1), not Select(4) -> history ends for selects
+    // without advancing past the second Play(1).
+    let hist = data!([
+        {"type": 1, "indexes": [0]},
+        {"type": 1, "indexes": [0]},
+        {"type": 4, "indexes": [0, 1]}
+    ]);
+    let mut sim = SimCore::<AuditObserver, HistoryReplaySelect>::from_opening_cell(
+        Arc::clone(&master),
+        select_opening("c_pick2", 0, hist),
+    )
+    .unwrap();
+    sim.play_audit(0, true, Some(1)).unwrap();
+    assert!(sim.selector().history_ended);
+    assert_eq!(sim.selector().history_cursor, 1);
+    assert_eq!(sim.deck_len(), 3);
+}
+
+#[test]
+fn simcore_audit_native_created_identity_applied() {
+    use super::observer::AuditObserver;
+    use super::select::HistoryReplaySelect;
+    use super::state::SimCore;
+
+    let master = select_test_master();
+    let mut opts = select_opening("c_mk", 0, Cell::Null);
+    opts["audit"] = data!(true);
+    opts["nativeCreatedCards"] = data!([
+        {"id": "c_tok", "upgradeCount": 0, "guid": "created-guid-1", "fixedDeckOrder": 7}
+    ]);
+    let mut sim = SimCore::<AuditObserver, HistoryReplaySelect>::from_opening_cell(
+        Arc::clone(&master),
+        opts,
+    )
+    .unwrap();
+    sim.play_audit(0, true, None).unwrap();
+    sim.finalize_audit();
+    assert!(sim.observer().native_created_applied);
+    assert!(sim.observer().native_created_missing.is_empty());
+    assert_eq!(sim.hand_len(), 1);
+    let h = sim.hand_card_handle(0);
+    assert_eq!(sim.observer().guid_of(h), Some("created-guid-1"));
+    assert_eq!(sim.observer().fixed_deck_order_of(h), 0);
+}

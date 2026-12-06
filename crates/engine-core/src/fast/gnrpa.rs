@@ -418,7 +418,7 @@ impl<'a> WorkerCtx<'a> {
                     self.hit_unsupported = true;
                     return;
                 }
-                Err(FastErr::Illegal) => {
+                Err(FastErr::Illegal | FastErr::SelectRequired | FastErr::InvalidSelect | FastErr::HistoryMismatch | FastErr::MissingIdentity) => {
                     return;
                 }
             }
@@ -649,7 +649,7 @@ pub fn gnrpa_solve_fast_engine(
             let mut cmd_sels = Vec::new();
             match rep.step_recording_selects(act, &mut cmd_sels) {
                 Ok(()) | Err(FastErr::ScoreLimit) => best_selects.push(cmd_sels),
-                Err(FastErr::Unsupported) | Err(FastErr::Illegal) => return None,
+                Err(_) => return None,
             }
             if rep.st.unsupported {
                 return None;

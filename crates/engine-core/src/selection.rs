@@ -12,13 +12,13 @@ pub(crate) fn enum_name(value: &Cell) -> &str {
 
 #[derive(Debug, Default, Clone)]
 pub struct SelectionTables {
-    weights: HashMap<i32, HashMap<String, [i32; 3]>>,
-    triggers: HashMap<String, f32>,
-    fixed: HashMap<i32, HashMap<String, i32>>,
+    pub(crate) weights: HashMap<i32, HashMap<String, [i32; 3]>>,
+    pub(crate) triggers: HashMap<String, f32>,
+    pub(crate) fixed: HashMap<i32, HashMap<String, i32>>,
 }
 
 impl SelectionTables {
-    fn load(master: &Master) -> Self {
+    pub(crate) fn load(master: &Master) -> Self {
         let mut out = Self::default();
         for row in master.table("ProduceExamAutoCardSelectEvaluation") {
             if enum_name(&row["type"]) != "AutoPlay" {

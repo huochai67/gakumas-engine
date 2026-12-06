@@ -733,6 +733,7 @@ pub(crate) struct FastSearchMeta {
 
 pub(crate) struct FastMaster {
     pub forms: Box<[FastForm]>,
+    pub form_ids: Box<[std::sync::Arc<str>]>,
     pub play_links: Box<[FastPlayLink]>,
     pub move_links: Box<[FastPlayLink]>,
     pub effects: Box<[FastEffect]>,
@@ -759,6 +760,15 @@ pub(crate) struct FastMaster {
     pub full_power_grow_search_hosted: u16,
     pub full_power_grow_search_native: u16,
     pub full_power_grow_id: u16,
+}
+
+impl FastMaster {
+    #[inline(always)]
+    pub(crate) fn form_id_str(&self, fi: u16) -> &str {
+        self.form_ids
+            .get(fi as usize)
+            .map_or("", |s| s.as_ref())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -815,6 +825,21 @@ pub(crate) struct FastCustomRule {
 }
 
 /// Immutable compiled opening/round rules, shared across all forks via `Arc<FastRound>`.
+/// Rebound customizer rules for a customized card at a specific upgrade level
+/// (`EffectChange`, `PlayEffectTriggerChange`, `EffectAdd`, `CardStatusEnchantChange`,
+/// `PlayTriggerChange`, `PlayMovePositionChange`). Keyed by `(grown_slot, up)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CustomUpVariant {
+    pub grown_slot: u8,
+    pub up: i8,
+    pub rules_start: u16,
+    pub rules_len: u8,
+    pub growth_enchant: u16,
+    pub play_trigger: u16,
+    pub play_move: MovePos,
+}
+
+#[derive(Clone)]
 pub(crate) struct FastRound {
     pub settings: Settings,
     pub strict: bool,
@@ -842,6 +867,8 @@ pub(crate) struct FastRound {
     pub gimmick_actions: Vec<FastGimmickAction>,
     /// Per-card customizer rules (`EffectChange`, `PlayEffectTriggerChange`, `EffectAdd`) applied live to `form.play_links`
     pub custom_play_rules: Vec<FastCustomRule>,
+    /// Per-upgrade-level rebound rules for customized cards (supporting temporary/permanent upgrades & reverts)
+    pub custom_up_variants: Vec<CustomUpVariant>,
     /// Pre-bound drinks for this opening (`(start, len)` into `FastMaster::drink_effect_ids`)
     pub drink_spans: [(u32, u16); 8],
     pub drink_hashes: [u64; 8],
@@ -865,9 +892,142 @@ pub(crate) struct FastRound {
     /// Native integer grow IDs for cards with static/imported growth affecting search filters
     pub card_search_grows_spans: Vec<(u32, u16)>,
     pub card_search_grows: Vec<u16>,
+    /// Drink ID strings parallel to drink slots (for audit `op: "drink", id: ...` lookup)
+    pub drink_ids: Vec<std::sync::Arc<str>>,
+    /// Native auto-select evaluation context (for moveTargets tie-breaking)
+    pub auto_select: bool,
+    pub select_plan_three: bool,
+    pub select_effect_type: Box<str>,
+    /// Per-card customizer raw modifiers for `evaluate_card_select` tie-breaking (indexed by card handle)
+    pub card_custom_raw: Vec<Cell>,
 }
 
 impl FastRound {
+    #[inline(always)]
+    pub(crate) fn custom_up_variant(&self, grown_slot: u8, up: i8) -> Option<&CustomUpVariant> {
+        if self.custom_up_variants.is_empty() || grown_slot == NONE8 {
+            return None;
+        }
+        self.custom_up_variants
+            .iter()
+            .find(|v| v.grown_slot == grown_slot && v.up == up)
+    }
+
+    pub(crate) fn compile_custom_variant(
+        &mut self,
+        master: &Master,
+        fm: &FastMaster,
+        grown_slot: u8,
+        up: i8,
+        cmods: &[Cell],
+        added_mods: &[Cell],
+    ) -> CustomUpVariant {
+        let start_idx = self.custom_play_rules.len();
+        let mut growth_enchant = NONE16;
+        let mut play_trigger = NONE16;
+        let mut play_move = MovePos::Default;
+        for mods in [cmods, added_mods] {
+            for m in mods {
+                let gk = GrowKind::parse(s(&m["growType"]));
+                match gk {
+                    GrowKind::PlayTriggerChange => {
+                        let tid = s(&m["triggerId"]);
+                        if let Some(ti) = master.trigger_index(tid) {
+                            play_trigger = ti as u16;
+                        }
+                    }
+                    GrowKind::PlayMovePositionChange => {
+                        let mp = MovePos::parse(s(&m["movePositionType"]));
+                        if mp != MovePos::Default {
+                            play_move = mp;
+                        }
+                    }
+                    GrowKind::CardStatusEnchantChange => {
+                        let eid = s(&m["statusEnchantId"]);
+                        if !eid.is_empty()
+                            && !arr(&master.enchant(eid)["produceCardGrowEffectIds"]).is_empty()
+                        {
+                            if let Some(&eidx) = fm.enchant_by_id.get(eid) {
+                                growth_enchant = eidx;
+                            }
+                        }
+                    }
+                    GrowKind::EffectChange => {
+                        let new_eid = s(&m["effectId"]);
+                        if let Some(new_ei) = master.effect_index(new_eid) {
+                            for t in arr(&m["targetEffectIds"]) {
+                                if let Some(old_ei) = master.effect_index(s(t)) {
+                                    self.custom_play_rules.push(FastCustomRule {
+                                        kind: 1,
+                                        target_idx: old_ei as u16,
+                                        effect_idx: new_ei as u16,
+                                        trigger_idx: NONE16,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    GrowKind::PlayEffectTriggerChange => {
+                        let new_tid = s(&m["triggerId"]);
+                        let new_ti = master.trigger_index(new_tid).map_or(NONE16, |x| x as u16);
+                        let targets = arr(&m["targetTriggerIds"]);
+                        if targets.is_empty() {
+                            self.custom_play_rules.push(FastCustomRule {
+                                kind: 2,
+                                target_idx: NONE16,
+                                effect_idx: NONE16,
+                                trigger_idx: new_ti,
+                            });
+                        } else {
+                            for t in targets {
+                                if let Some(old_ti) = master.trigger_index(s(t)) {
+                                    self.custom_play_rules.push(FastCustomRule {
+                                        kind: 2,
+                                        target_idx: old_ti as u16,
+                                        effect_idx: NONE16,
+                                        trigger_idx: new_ti,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    GrowKind::EffectAdd => {
+                        let add_eid = s(&m["effectId"]);
+                        if let Some(add_ei) = master.effect_index(add_eid) {
+                            let tidx = if !s(&m["triggerId"]).is_empty() {
+                                master.trigger_index(s(&m["triggerId"])).map_or(NONE16, |x| x as u16)
+                            } else {
+                                NONE16
+                            };
+                            self.custom_play_rules.push(FastCustomRule {
+                                kind: 0,
+                                target_idx: NONE16,
+                                effect_idx: add_ei as u16,
+                                trigger_idx: tidx,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rlen = self.custom_play_rules.len() - start_idx;
+        let (rules_start, rules_len) = if rlen > 0 && start_idx <= u16::MAX as usize && rlen <= u8::MAX as usize {
+            (start_idx as u16, rlen as u8)
+        } else {
+            (0, 0)
+        };
+        CustomUpVariant {
+            grown_slot,
+            up,
+            rules_start,
+            rules_len,
+            growth_enchant,
+            play_trigger,
+            play_move,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn is_blacklisted(&self, fi: u16) -> bool {
         !self.card_blacklist_forms.is_empty() && self.card_blacklist_forms.binary_search(&fi).is_ok()
@@ -1439,10 +1599,12 @@ impl FastMaster {
 
         // 5. Compile Forms
         let mut forms = Vec::with_capacity(card_rows.len());
+        let mut form_ids: Vec<std::sync::Arc<str>> = Vec::with_capacity(card_rows.len());
         let mut play_links = Vec::new();
         let mut move_links = Vec::new();
         for (fi, row) in card_rows.iter().enumerate() {
             let id = s(&row["id"]);
+            form_ids.push(std::sync::Arc::from(id));
             let up = n(&row["upgradeCount"]);
             let forced = n(&row["forceStamina"]);
             let cty = s(&row["costType"]);
@@ -1532,9 +1694,15 @@ impl FastMaster {
             if b(&row["isEndTurnLost"]) { flags |= FORM_END_TURN_LOST; }
             if upgrade_form != NONE16 { flags |= FORM_CAN_UPGRADE; }
             let cat = s(&row["category"]);
-            if cat.ends_with("ActiveSkill") || id.contains("-act-") { flags |= FORM_IS_ACT; }
-            if cat.ends_with("MentalSkill") || id.contains("-men-") { flags |= FORM_IS_MEN; }
-            if cat.ends_with("Trouble") || id.contains("-trb-") || id.contains("-acc-") { flags |= FORM_IS_TRB; }
+            if !cat.is_empty() {
+                if cat.contains("ActiveSkill") { flags |= FORM_IS_ACT; }
+                if cat.contains("MentalSkill") { flags |= FORM_IS_MEN; }
+                if cat.contains("Trouble") { flags |= FORM_IS_TRB; }
+            } else {
+                if id.contains("-act-") { flags |= FORM_IS_ACT; }
+                if id.contains("-men-") { flags |= FORM_IS_MEN; }
+                if id.contains("-trb-") || id.contains("-acc-") { flags |= FORM_IS_TRB; }
+            }
             if has_unresolved { flags |= FORM_HAS_UNRESOLVED; }
             if play_links[plays_start as usize..(plays_start as usize + plays_len as usize)]
                 .iter()
@@ -1719,6 +1887,7 @@ impl FastMaster {
 
         Self {
             forms: forms.into_boxed_slice(),
+            form_ids: form_ids.into_boxed_slice(),
             play_links: play_links.into_boxed_slice(),
             move_links: move_links.into_boxed_slice(),
             effects: effects.into_boxed_slice(),
@@ -2046,6 +2215,7 @@ impl FastRound {
             gimmicks: gimmicks.into_boxed_slice(),
             gimmick_actions,
             custom_play_rules: Vec::new(),
+            custom_up_variants: Vec::new(),
             drink_spans: [(0, 0); 8],
             drink_hashes: [0; 8],
             drink_timing: [0; 8],
@@ -2064,6 +2234,11 @@ impl FastRound {
             plan_whitelist_forms,
             card_search_grows_spans: Vec::new(),
             card_search_grows: Vec::new(),
+            drink_ids: Vec::new(),
+            auto_select: cfg.auto_select,
+            select_plan_three: cfg.select_plan_three,
+            select_effect_type: cfg.select_effect_type.clone(),
+            card_custom_raw: Vec::new(),
         }
     }
 }

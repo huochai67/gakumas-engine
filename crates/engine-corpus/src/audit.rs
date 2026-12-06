@@ -1,6 +1,6 @@
-//! Pure-Rust strict native audit engine.
+﻿//! Pure-Rust strict native audit engine.
 //!
-//! Replays every battle session directly in-process on `engine_core::Engine`,
+//! Replays every battle session directly in-process on `SimCore<AuditObserver, HistoryReplaySelect>`,
 //! verifying after EVERY play:
 //!   - exact 5 card pools (`hand`, `deck`, `grave`, `lost`, `hold`) with GUID/id/upgrade/customize/fixedDeckOrder
 //!   - exact 32-bit PRNG state (`randomState`)
@@ -14,7 +14,10 @@ use crate::capture::*;
 use crate::history::HistoryAction;
 use crate::pack::{list_capture_dirs, read_capture_dir, CaptureBundle, GkcArchive};
 use crossbeam_channel::bounded;
-use engine_core::{arr, data, n, s, Cell, Engine, Master, R};
+use engine_core::fast::{
+    AuditCardSnap, AuditFrame, AuditObserver, AuditProbe, HistoryReplaySelect, SimCore,
+};
+use engine_core::{arr, data, n, s, Cell, Master, R};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -65,42 +68,44 @@ fn u32_v(v: &Value, key: &str) -> u32 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0) as u32
 }
 
-fn post_pop_card_key_native(c: &Value) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
+type CardKey<'a> = (&'a str, &'a str, i32, i32, i32);
+
+#[inline]
+fn post_pop_card_key_native<'a>(c: &'a Value) -> CardKey<'a> {
+    (
         str_v(c, "id"),
         c.get("guid").and_then(Value::as_str).unwrap_or(""),
         i32_v(c, "upgradeCount"),
         i32_v(c, "customizeCount"),
-        i32_v(c, "fixedDeckOrder")
+        i32_v(c, "fixedDeckOrder"),
     )
 }
 
-fn post_pop_card_key_cell(c: &Cell) -> String {
-    let up = if !c["upgradeCount"].is_null() {
-        n(&c["upgradeCount"])
-    } else {
-        n(&c["upgrade"])
-    };
-    format!(
-        "{}|{}|{}|{}|{}",
-        s(&c["id"]),
-        s(&c["guid"]),
-        up,
-        n(&c["customizeCount"]),
-        n(&c["fixedDeckOrder"])
+#[inline]
+fn post_pop_card_key_snap<'a>(master: &'a Master, c: &'a AuditCardSnap) -> CardKey<'a> {
+    (
+        c.id(master),
+        c.guid.as_deref().unwrap_or(""),
+        c.up as i32,
+        c.cust_count as i32,
+        c.fixed_deck_order,
     )
+}
+
+fn fmt_card_key(k: CardKey<'_>) -> String {
+    format!("{}|{}|{}|{}|{}", k.0, k.1, k.2, k.3, k.4)
 }
 
 fn compare_post_pop(
-    after_state: &Cell,
-    effect_states: &[Cell],
+    master: &Master,
+    after_state: &AuditFrame,
+    effect_states: &[Option<AuditFrame>],
     checkpoint: &Value,
 ) -> Vec<String> {
-    let state: &Cell = if str_v(checkpoint, "commandType") == "PlayEffect" {
+    let state: &AuditFrame = if str_v(checkpoint, "commandType") == "PlayEffect" {
         if let Some(pe_idx) = checkpoint.get("playEffectIndex").and_then(Value::as_u64) {
             match effect_states.get(pe_idx as usize) {
-                Some(st) if !st.is_null() => st,
+                Some(Some(st)) => st,
                 _ => return vec![format!("missing playEffect:{pe_idx} state")],
             }
         } else {
@@ -120,27 +125,27 @@ fn compare_post_pop(
             diffs.push(format!("{field}: native={native} != engine={engine}"));
         }
     };
-    check_i(&mut diffs, "turn", i32_v(checkpoint, "currentTurn"), n(&state["turn"]));
+    check_i(&mut diffs, "turn", i32_v(checkpoint, "currentTurn"), state.turn);
     let n_rng = u32_v(checkpoint, "randomState");
-    let e_rng = state["rng"]["state"].as_u64().unwrap_or(0) as u32;
+    let e_rng = state.rng;
     if n_rng != e_rng {
         diffs.push(format!("randomState: native={n_rng} != engine={e_rng}"));
     }
-    check_i(&mut diffs, "block", i32_v(checkpoint, "block"), n(&state["block"]));
-    check_i(&mut diffs, "stamina", i32_v(checkpoint, "stamina"), n(&state["stamina"]));
-    check_i(&mut diffs, "score", i32_v(checkpoint, "judgeParameter"), n(&state["score"]));
-    check_i(&mut diffs, "vocal", i32_v(checkpoint, "judgeParameterVocal"), n(&state["scoreByAttr"]["vocal"]));
-    check_i(&mut diffs, "dance", i32_v(checkpoint, "judgeParameterDance"), n(&state["scoreByAttr"]["dance"]));
-    check_i(&mut diffs, "visual", i32_v(checkpoint, "judgeParameterVisual"), n(&state["scoreByAttr"]["visual"]));
-    check_i(&mut diffs, "review", i32_v(checkpoint, "review"), n(&state["status"]["review"]));
-    check_i(&mut diffs, "concentration", i32_v(checkpoint, "concentration"), n(&state["status"]["concentration"]));
-    check_i(&mut diffs, "enthusiastic", i32_v(checkpoint, "enthusiastic"), n(&state["status"]["enthusiastic"]));
-    check_i(&mut diffs, "fullPowerPoint", i32_v(checkpoint, "fullPowerPoint"), n(&state["fullPowerPoint"]));
-    check_i(&mut diffs, "fullPowerPointSum", i32_v(checkpoint, "fullPowerPointSum"), n(&state["fullPowerPointSum"]));
-    check_i(&mut diffs, "playableValueAdd", i32_v(checkpoint, "playableValueAdd"), n(&state["status"]["playableValueAdd"]));
+    check_i(&mut diffs, "block", i32_v(checkpoint, "block"), state.block);
+    check_i(&mut diffs, "stamina", i32_v(checkpoint, "stamina"), state.stamina);
+    check_i(&mut diffs, "score", i32_v(checkpoint, "judgeParameter"), state.score);
+    check_i(&mut diffs, "vocal", i32_v(checkpoint, "judgeParameterVocal"), state.score_by_attr[0]);
+    check_i(&mut diffs, "dance", i32_v(checkpoint, "judgeParameterDance"), state.score_by_attr[1]);
+    check_i(&mut diffs, "visual", i32_v(checkpoint, "judgeParameterVisual"), state.score_by_attr[2]);
+    check_i(&mut diffs, "review", i32_v(checkpoint, "review"), state.review);
+    check_i(&mut diffs, "concentration", i32_v(checkpoint, "concentration"), state.concentration);
+    check_i(&mut diffs, "enthusiastic", i32_v(checkpoint, "enthusiastic"), state.enthusiastic);
+    check_i(&mut diffs, "fullPowerPoint", i32_v(checkpoint, "fullPowerPoint"), state.full_power_point);
+    check_i(&mut diffs, "fullPowerPointSum", i32_v(checkpoint, "fullPowerPointSum"), state.full_power_point_sum);
+    check_i(&mut diffs, "playableValueAdd", i32_v(checkpoint, "playableValueAdd"), state.playable_value_add);
     if let Some((st_ty, st_step)) = stance {
-        check_i(&mut diffs, "stance.type", st_ty, n(&state["stance"]["type"]));
-        check_i(&mut diffs, "stance.step", st_step, n(&state["stance"]["step"]));
+        check_i(&mut diffs, "stance.type", st_ty, state.stance_ty as i32);
+        check_i(&mut diffs, "stance.step", st_step, state.stance_step as i32);
     } else {
         diffs.push("missing native idolStatusType".into());
     }
@@ -148,26 +153,35 @@ fn compare_post_pop(
         &mut diffs,
         "stanceChangeCount",
         i32_v(checkpoint, "stanceChangeCount"),
-        n(&state["stanceChangeCount"]["total"]),
+        state.stance_change_total as i32,
     );
 
-    for pool_name in ["hand", "deck", "grave", "lost", "hold"] {
-        let mut n_keys: Vec<String> = checkpoint
-            .get(pool_name)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().map(post_pop_card_key_native).collect())
-            .unwrap_or_default();
-        let mut e_keys: Vec<String> = arr(&state["pools"][pool_name])
-            .iter()
-            .map(post_pop_card_key_cell)
-            .collect();
-        if pool_name != "deck" {
-            n_keys.sort();
-            e_keys.sort();
+    let mut n_keys: Vec<CardKey<'_>> = Vec::with_capacity(32);
+    let mut e_keys: Vec<CardKey<'_>> = Vec::with_capacity(32);
+    for (pi, pool_name) in ["hand", "deck", "grave", "lost", "hold"].iter().enumerate() {
+        n_keys.clear();
+        if let Some(a) = checkpoint.get(*pool_name).and_then(Value::as_array) {
+            n_keys.extend(a.iter().map(post_pop_card_key_native));
+        }
+        e_keys.clear();
+        e_keys.extend(
+            state.pools[pi]
+                .iter()
+                .map(|c| post_pop_card_key_snap(master, c)),
+        );
+        if *pool_name != "deck" {
+            n_keys.sort_unstable();
+            e_keys.sort_unstable();
         }
         if n_keys != e_keys {
+            let sample = n_keys
+                .iter()
+                .zip(e_keys.iter())
+                .find(|(a, b)| a != b)
+                .map(|(&a, &b)| format!(" first diff native={} vs engine={}", fmt_card_key(a), fmt_card_key(b)))
+                .unwrap_or_default();
             diffs.push(format!(
-                "pool.{pool_name} mismatch (native len={}, engine len={})",
+                "pool.{pool_name} mismatch (native len={}, engine len={}){sample}",
                 n_keys.len(),
                 e_keys.len()
             ));
@@ -233,9 +247,27 @@ fn str_field_eq(v: &Value, key: &str, expected: &str) -> bool {
     v.get(key).and_then(Value::as_str) == Some(expected)
 }
 
+fn value_to_cell(v: &Value) -> Cell {
+    match v {
+        Value::Null => Cell::Null,
+        Value::Bool(b) => Cell::Bool(*b),
+        Value::Number(num) => Cell::Number(num.clone()),
+        Value::String(s) => Cell::from(s.as_str()),
+        Value::Array(arr) => Cell::array(arr.iter().map(value_to_cell).collect()),
+        Value::Object(map) => {
+            let mut obj = data!({});
+            if let Some(fields) = obj.as_object_mut() {
+                for (k, val) in map {
+                    fields.insert(k.clone(), value_to_cell(val));
+                }
+            }
+            obj
+        }
+    }
+}
+
 fn to_cell(v: &Value) -> R<Cell> {
-    let bytes = serde_json::to_vec(v).map_err(|e| format!("encode cell: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("decode cell: {e}"))
+    Ok(value_to_cell(v))
 }
 
 fn move_targets_to_cell(targets: &[MoveTarget]) -> Cell {
@@ -247,18 +279,21 @@ fn move_targets_to_cell(targets: &[MoveTarget]) -> Cell {
     )
 }
 
-fn card_matches_hint(engine: &Engine, handle: usize, hint: &PlayHint) -> bool {
-    let c = engine.card_at(handle);
-    if c.id() != hint.id
-        || c.upgrade_count() != hint.upgrade_count
-        || c.customize_count() != hint.customize_count
+fn card_matches_hint(
+    sim: &SimCore<AuditObserver, HistoryReplaySelect>,
+    handle: u16,
+    hint: &PlayHint,
+) -> bool {
+    if sim.card_id_of(handle) != hint.id
+        || sim.card_up_of(handle) != hint.upgrade_count
+        || sim.card_cust_of(handle) != hint.customize_count
     {
         return false;
     }
-    if !hint.guid.is_empty() && c.guid_str().unwrap_or("") != hint.guid {
+    if !hint.guid.is_empty() && sim.observer().guid_of(handle).unwrap_or("") != hint.guid {
         return false;
     }
-    if c.fixed_deck_order() != hint.fixed_deck_order {
+    if sim.observer().fixed_deck_order_of(handle) != hint.fixed_deck_order {
         return false;
     }
     true
@@ -496,10 +531,16 @@ fn audit_one_log(
     }
 
     let opts_cell = to_cell(&opts).map_err(|e| vec![e])?;
-    let mut engine = Engine::new(Arc::clone(master), opts_cell)
-        .map_err(|e| vec![format!("Engine::new failed: {e}")])?;
-    if !engine.unsupported.is_empty() {
-        return Err(vec![format!("unsupported rules: {:?}", engine.unsupported)]);
+    let mut engine = SimCore::<AuditObserver, HistoryReplaySelect>::from_opening_cell(
+        Arc::clone(master),
+        opts_cell,
+    )
+    .map_err(|e| vec![format!("SimCore::from_opening_cell failed: {e}")])?;
+    if !engine.observer().unsupported.is_empty() {
+        return Err(vec![format!(
+            "unsupported rules: {:?}",
+            engine.observer().unsupported
+        )]);
     }
 
     let has_history = history_actions.is_some();
@@ -518,19 +559,15 @@ fn audit_one_log(
         .map(|t| (t.turn, t.turn_start_move_targets.as_slice()))
         .collect();
 
-    let mut play_probes: HashMap<String, Cell> = HashMap::new();
-    fn collect_probes(engine: &mut Engine, play_probes: &mut HashMap<String, Cell>) -> R<()> {
-        for p in engine.take_probes() {
-            let played = arr(&p["after"]["played"]);
-            let turn = n(&p["after"]["turn"]);
-            let ordinal = played
-                .iter()
-                .filter(|x| n(&x["turn"]) == turn)
-                .count()
-                .saturating_sub(1);
-            let key = format!("{turn}:{ordinal}");
+    let mut play_probes: HashMap<(i32, usize), AuditProbe> = HashMap::new();
+    fn collect_probes(
+        engine: &mut SimCore<AuditObserver, HistoryReplaySelect>,
+        play_probes: &mut HashMap<(i32, usize), AuditProbe>,
+    ) -> R<()> {
+        for p in engine.observer_mut().take_probes() {
+            let key = (p.after.turn, p.after.played_turn_ordinal);
             if play_probes.contains_key(&key) {
-                return Err(format!("duplicate native play probe {key}"));
+                return Err(format!("duplicate native play probe {}:{}", key.0, key.1));
             }
             play_probes.insert(key, p);
         }
@@ -539,26 +576,21 @@ fn audit_one_log(
 
     let mut post_pop_compared = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let empty_mt = Cell::array(Vec::new());
 
     for t in &turns {
         let mut next_drink = 0usize;
         let run_drinks = |until_card: usize,
                           next_drink: &mut usize,
-                          engine: &mut Engine,
-                          play_probes: &mut HashMap<String, Cell>|
+                          engine: &mut SimCore<AuditObserver, HistoryReplaySelect>,
+                          play_probes: &mut HashMap<(i32, usize), AuditProbe>|
          -> R<()> {
             while *next_drink < t.drinks.len() && t.drinks[*next_drink].before_card_index <= until_card
             {
                 let d = &t.drinks[*next_drink];
                 *next_drink += 1;
-                let mut cmd = data!({ "op": "drink", "id": d.drink_id.as_str() });
-                if !d.move_targets.is_empty() {
-                    cmd["moveTargets"] = move_targets_to_cell(&d.move_targets);
-                }
-                if has_history {
-                    cmd["historyType"] = data!(2);
-                }
-                engine.apply_command(&cmd)?;
+                let mt = (!d.move_targets.is_empty()).then(|| move_targets_to_cell(&d.move_targets));
+                engine.drink_audit(&d.drink_id, mt.as_ref(), has_history.then_some(2))?;
                 collect_probes(engine, play_probes)?;
             }
             Ok(())
@@ -569,16 +601,17 @@ fn audit_one_log(
             {
                 return Err(vec![format!("T{} drink: {e}", t.turn)]);
             }
-            let play_key = format!("{}:{play_ord}", t.turn);
-            let hint = play_hints.get(&play_key);
+            let play_key_str = format!("{}:{play_ord}", t.turn);
+            let play_key = (t.turn, play_ord);
+            let hint = play_hints.get(&play_key_str);
             let want_up = hint.map(|h| h.upgrade_count).or(p.upgrade);
-            let Some(cp) = post_pop.get(&play_key) else {
+            let Some(cp) = post_pop.get(&play_key_str) else {
                 return Err(vec![format!("T{} play {} missing post-pop checkpoint", t.turn, play_ord + 1)]);
             };
 
             if !play_probes.contains_key(&play_key)
                 && str_v(cp, "statePhase") == "TurnEnd"
-                && engine.turn == t.turn
+                && engine.turn() == t.turn
                 && !engine.is_finished()
             {
                 let automatic = !explicit_turn_ends.contains(&t.turn);
@@ -586,17 +619,14 @@ fn audit_one_log(
                     .get(&(t.turn + 1))
                     .copied()
                     .unwrap_or_default();
-                let mut cmd = data!({
-                    "op": "end",
-                    "automatic": automatic,
-                    "moveTargets": [],
-                    "holdReleaseTargets": move_targets_to_cell(hold_rel),
-                });
-                if has_history && !automatic {
-                    cmd["historyType"] = data!(3);
-                }
+                let hold_cell = move_targets_to_cell(hold_rel);
                 engine
-                    .apply_command(&cmd)
+                    .end_turn_audit(
+                        automatic,
+                        Some(&empty_mt),
+                        Some(&hold_cell),
+                        (has_history && !automatic).then_some(3),
+                    )
                     .map_err(|e| vec![format!("T{} turn boundary: {e}", t.turn)])?;
                 collect_probes(&mut engine, &mut play_probes).map_err(|e| vec![e])?;
             }
@@ -608,21 +638,20 @@ fn audit_one_log(
                         t.turn, p.id
                     )]);
                 }
-                let idx = engine
-                    .pools
-                    .hand
-                    .iter()
-                    .position(|&h| {
-                        let c = engine.card_at(h);
-                        c.id() == p.id
-                            && want_up.is_none_or(|u| c.upgrade_count() == u)
+                let hn = engine.hand_len();
+                let idx = (0..hn)
+                    .find(|&i| {
+                        let h = engine.hand_card_handle(i);
+                        engine.card_id_of(h) == p.id
+                            && want_up.is_none_or(|u| engine.card_up_of(h) == u)
                             && hint.is_none_or(|hi| card_matches_hint(&engine, h, hi))
                     })
                     .or_else(|| {
                         if hint.is_none() {
-                            engine.pools.hand.iter().position(|&h| {
-                                let c = engine.card_at(h);
-                                c.id() == p.id && want_up.is_none_or(|u| c.upgrade_count() == u)
+                            (0..hn).find(|&i| {
+                                let h = engine.hand_card_handle(i);
+                                engine.card_id_of(h) == p.id
+                                    && want_up.is_none_or(|u| engine.card_up_of(h) == u)
                             })
                         } else {
                             None
@@ -630,11 +659,11 @@ fn audit_one_log(
                     })
                     .or_else(|| {
                         hint.filter(|h| !h.guid.is_empty()).and_then(|hi| {
-                            engine.pools.hand.iter().position(|&h| {
-                                let c = engine.card_at(h);
-                                c.id() == p.id
-                                    && c.guid_str() == Some(hi.guid.as_str())
-                                    && want_up.is_none_or(|u| c.upgrade_count() == u)
+                            (0..hn).find(|&i| {
+                                let h = engine.hand_card_handle(i);
+                                engine.card_id_of(h) == p.id
+                                    && engine.observer().guid_of(h) == Some(hi.guid.as_str())
+                                    && want_up.is_none_or(|u| engine.card_up_of(h) == u)
                             })
                         })
                     });
@@ -644,12 +673,8 @@ fn audit_one_log(
                         t.turn, p.id, want_up
                     )]);
                 };
-                let mut cmd = data!({ "op": "play", "index": idx, "recorded": true });
-                if has_history {
-                    cmd["historyType"] = data!(1);
-                }
                 engine
-                    .apply_command(&cmd)
+                    .play_audit(idx, true, has_history.then_some(1))
                     .map_err(|e| vec![format!("T{} {}: {e}", t.turn, p.id)])?;
                 collect_probes(&mut engine, &mut play_probes).map_err(|e| vec![e])?;
             }
@@ -660,28 +685,22 @@ fn audit_one_log(
                     t.turn, p.id
                 )]);
             };
-            let after = &probe["after"];
-            let played_list = arr(&after["played"]);
-            let played_card = played_list.last().ok_or_else(|| vec!["empty played list".into()])?;
             if let Some(hi) = hint {
-                let forced = played_card["forced"].as_bool().unwrap_or(false);
-                if forced != (hi.play_command_type == "UsePool") {
+                if probe.played_forced != (hi.play_command_type == "UsePool") {
                     return Err(vec![format!(
-                        "T{} {}: play origin mismatch (forced={forced}, expected {})",
-                        t.turn, p.id, hi.play_command_type
+                        "T{} {}: play origin mismatch (forced={}, expected {})",
+                        t.turn, p.id, probe.played_forced, hi.play_command_type
                     )]);
                 }
-                if !hi.guid.is_empty() && s(&probe["playedGuid"]) != hi.guid {
+                let pguid = probe.played_guid.as_deref().unwrap_or("");
+                if !hi.guid.is_empty() && pguid != hi.guid {
                     return Err(vec![format!(
                         "T{} {}: played GUID {} != {}",
-                        t.turn,
-                        p.id,
-                        s(&probe["playedGuid"]),
-                        hi.guid
+                        t.turn, p.id, pguid, hi.guid
                     )]);
                 }
             }
-            let diffs = compare_post_pop(after, arr(&probe["effectStates"]), cp);
+            let diffs = compare_post_pop(master, &probe.after, &probe.effect_states, cp);
             post_pop_compared += 1;
             if !diffs.is_empty() {
                 failures.push(format!("T{} play {}: {}", t.turn, play_ord + 1, diffs.join(", ")));
@@ -692,36 +711,36 @@ fn audit_one_log(
         {
             return Err(vec![format!("T{} tail drink: {e}", t.turn)]);
         }
-        if !engine.is_finished() && engine.turn == t.turn {
+        if !engine.is_finished() && engine.turn() == t.turn {
             let automatic = !explicit_turn_ends.contains(&t.turn);
             let hold_rel = turn_start_targets
                 .get(&(t.turn + 1))
                 .copied()
                 .unwrap_or_default();
-            let mut cmd = data!({
-                "op": "end",
-                "automatic": automatic,
-                "moveTargets": [],
-                "holdReleaseTargets": move_targets_to_cell(hold_rel),
-            });
-            if has_history && !automatic {
-                cmd["historyType"] = data!(3);
-            }
+            let hold_cell = move_targets_to_cell(hold_rel);
             engine
-                .apply_command(&cmd)
+                .end_turn_audit(
+                    automatic,
+                    Some(&empty_mt),
+                    Some(&hold_cell),
+                    (has_history && !automatic).then_some(3),
+                )
                 .map_err(|e| vec![format!("T{} endTurn: {e}", t.turn)])?;
             collect_probes(&mut engine, &mut play_probes).map_err(|e| vec![e])?;
         }
     }
 
-    engine
-        .apply_command(&data!({ "op": "finalize" }))
-        .map_err(|e| vec![format!("finalize: {e}")])?;
+    engine.finalize_audit();
 
-    if !engine.unsupported.is_empty() {
-        failures.push(format!("unsupported rules: {:?}", engine.unsupported));
+    if !engine.observer().unsupported.is_empty() {
+        failures.push(format!(
+            "unsupported rules: {:?}",
+            engine.observer().unsupported
+        ));
     }
-    if !engine.native_created_applied() || !engine.native_created_missing().is_empty() {
+    if !engine.observer().native_created_applied
+        || !engine.observer().native_created_missing.is_empty()
+    {
         failures.push("native-created identity missing or unapplied".into());
     }
     if post_pop_compared != post_pop.len() {
@@ -731,7 +750,7 @@ fn audit_one_log(
         ));
     }
     if let Some(actions) = &history_actions {
-        let cursor = engine.native_history_cursor().max(0) as usize;
+        let cursor = engine.selector().history_cursor.max(0) as usize;
         if !unissued_history_tail_ok(exam_rec, seq_id, actions, cursor, engine.is_finished()) {
             failures.push(format!(
                 "history action tail mismatch (cursor={cursor}/{})",
@@ -751,13 +770,11 @@ fn audit_one_log(
             engine.score_of()
         ));
     }
-    if engine.score_by_attr.vocal != game_v
-        || engine.score_by_attr.dance != game_d
-        || engine.score_by_attr.visual != game_vi
-    {
+    let sba = engine.score_by_attr();
+    if sba[0] != game_v || sba[1] != game_d || sba[2] != game_vi {
         failures.push(format!(
             "per-attr score: model=v{}/d{}/vi{} != game=v{game_v}/d{game_d}/vi{game_vi}",
-            engine.score_by_attr.vocal, engine.score_by_attr.dance, engine.score_by_attr.visual
+            sba[0], sba[1], sba[2]
         ));
     }
 

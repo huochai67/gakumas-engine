@@ -1,0 +1,637 @@
+//! Zero-cost `SelectDriver` trait and 5 concrete selection strategies:
+//! - `AutoSelect` (ZST): deterministic heuristic for bare-metal rollouts / GNRPA.
+//! - `HistoryReplaySelect`: native audit replay (`History` action type 4 + `ChoicesByPlay` / `MoveTargets` / `holdReleaseTargets`).
+//! - `ExplicitQueueSelect`: strict caller-supplied Select queue (`SELECT_REQUIRED`, bounds/duplicate validation, unused-select check).
+//! - `LiveSamplingSelect`: live rollout sampling hook (`select_fired`, policy-guided Select sampling).
+//! - `EndgameCaptureSelect`: captures pending Select menus directly on the worker board for exact DFS branching.
+use super::exec::FastErr;
+use crate::context::MoveTargets;
+use crate::replay::{ChoicesByPlay, History};
+use crate::{data, Cell};
+use std::sync::Arc;
+
+/// Lightweight candidate metadata passed to `SelectDriver::select_indexes` (avoids `Cell` construction
+/// on hot paths; `ExplicitQueueSelect` formats `SELECT_REQUIRED` candidates only on error).
+#[derive(Clone, Copy, Debug)]
+pub struct SelectCand {
+    pub handle: u16, // NONE16 for fresh-pool candidates
+    pub form_idx: u16,
+    pub up: i8,
+    pub cust_count: i8,
+    pub is_trouble: bool,
+}
+
+/// Captured pending Select prompt for `EndgameCaptureSelect`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturedSelect {
+    Menu { len: usize, min: usize, max: usize },
+    Fixed(Vec<usize>),
+}
+
+/// Outcome of `SelectDriver::select_indexes`.
+pub enum SelectOutcome {
+    /// Driver did not intercept; fall through to default / `move_targets` selection.
+    Fallthrough,
+    /// Driver selected exact candidate indices (already validated & sorted).
+    Picked(Vec<usize>),
+}
+
+/// Zero-cost Select strategy trait.
+/// For `AutoSelect` (ZST), `HAS_HOOK == false`, `HAS_MOVE_TARGETS == false`, and `SavedTargets = ()`
+/// (no `Drop`, zero stack bytes, zero runtime overhead).
+pub trait SelectDriver: Clone + Default {
+    const HAS_HOOK: bool = false;
+    const HAS_MOVE_TARGETS: bool = false;
+    type SavedTargets;
+
+    #[inline(always)]
+    fn init_opening(&mut self, _opts: &Cell) {}
+
+    /// Whether the select hook is currently active on this instance.
+    #[inline(always)]
+    fn has_active_hook(&self) -> bool {
+        false
+    }
+
+    /// True ONLY for native `HistoryReplaySelect` when `history_actions.recorded()` is true.
+    /// Native history carries authoritative indexes and does NOT apply Shortage bounds at Select time.
+    #[inline(always)]
+    fn is_recorded_history(&self) -> bool {
+        false
+    }
+
+    /// Called at the start of `play_card` to arm per-play `choicesByPlay` move targets (audit mode).
+    #[inline(always)]
+    fn on_play_input(&mut self, _turn: i32, _ordinal: usize) {}
+
+    /// Swap `hold_release_targets` into `move_targets` before draining turn-start pending hand arrivals.
+    #[inline(always)]
+    fn swap_in_hold_release_targets(&mut self) -> Self::SavedTargets {
+        unreachable!("only called when S::HAS_MOVE_TARGETS")
+    }
+
+    #[inline(always)]
+    fn restore_move_targets(&mut self, _saved: Self::SavedTargets) {}
+
+    /// True if `move_targets` is `Some(...)` (even if empty).
+    #[inline(always)]
+    fn move_targets_present(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn move_targets_len(&self) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn move_target_at(&self, _index: usize) -> (&str, i32) {
+        ("", 0)
+    }
+
+    #[inline(always)]
+    fn consume_move_targets(&mut self, _n: usize) {}
+
+    /// Select candidate indices from `cands` for a `pickRangeType = Select` effect.
+    #[inline(always)]
+    fn select_indexes(
+        &mut self,
+        _cands: &[SelectCand],
+        _min: i32,
+        _max: i32,
+        _is_deck_hold: bool,
+        _form_ids: &[Arc<str>],
+    ) -> Result<SelectOutcome, FastErr> {
+        Ok(SelectOutcome::Fallthrough)
+    }
+
+    /// Consume a non-Select history action (`1=UseHand, 2=UseDrink, 3=TurnEnd`).
+    #[inline(always)]
+    fn consume_command_history(&mut self, _expected: i32) -> Result<(), FastErr> {
+        Ok(())
+    }
+
+    /// Verify all caller-supplied choices were consumed after a command completes.
+    #[inline(always)]
+    fn verify_choices(&mut self) -> Result<(), FastErr> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn take_error(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// Deterministic `gakumas.wiki` auto-selection rule for unprompted `Deck`/`DeckGrave -> Hold`
+/// effects (used by `ExplicitQueueSelect` & `EndgameCaptureSelect` when hosted auto-hold is armed).
+pub fn pick_auto_deck_hold(
+    cands: &[SelectCand],
+    min_u: usize,
+    max_u: usize,
+    init_len: usize,
+) -> Vec<usize> {
+    let target = max_u.min(cands.len()).max(min_u.min(cands.len()));
+    if target == 0 {
+        return Vec::new();
+    }
+    if cands.len() <= target {
+        return (0..cands.len()).collect();
+    }
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by_key(|&i| {
+        let c = cands[i];
+        let is_init = (c.handle as usize) < init_len;
+        (c.is_trouble, std::cmp::Reverse(c.up), is_init, c.handle)
+    });
+    order.truncate(target);
+    order.sort_unstable();
+    order
+}
+
+fn validate_choice(
+    choice: &[usize],
+    pool_len: usize,
+    min_count: usize,
+    max_count: usize,
+    ordinal: usize,
+) -> Result<(), String> {
+    if choice.len() < min_count
+        || choice.len() > max_count
+        || choice
+            .iter()
+            .enumerate()
+            .any(|(i, k)| *k >= pool_len || choice[..i].contains(k))
+    {
+        return Err(format!(
+            "invalid Select {ordinal}: {choice:?}, {min_count}..={max_count} of {pool_len}"
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 1. AutoSelect (ZST, zero-cost default for FastEngine / GNRPA)
+// ============================================================================
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct AutoSelect;
+
+impl SelectDriver for AutoSelect {
+    const HAS_HOOK: bool = false;
+    const HAS_MOVE_TARGETS: bool = false;
+    type SavedTargets = ();
+
+    #[inline(always)]
+    fn swap_in_hold_release_targets(&mut self) -> () {}
+}
+
+// ============================================================================
+// 2. HistoryReplaySelect (native audit replay)
+// ============================================================================
+
+/// Opaque saved move-targets token for `HistoryReplaySelect`.
+#[derive(Clone, Default)]
+pub struct SavedMoveTargets(pub(crate) Option<MoveTargets>);
+
+#[derive(Clone, Default)]
+pub struct HistoryReplaySelect {
+    pub(crate) history_actions: History,
+    pub history_cursor: i32,
+    pub history_ended: bool,
+    pub(crate) choices_by_play: ChoicesByPlay,
+    pub(crate) move_targets: Option<MoveTargets>,
+    pub(crate) hold_release_targets: Option<MoveTargets>,
+    pub last_error: Option<String>,
+}
+
+impl HistoryReplaySelect {
+    pub fn set_history_actions_cell(&mut self, v: &Cell) {
+        self.history_actions = History::capture(v);
+    }
+
+    pub fn set_choices_by_play_cell(&mut self, v: &Cell) {
+        self.choices_by_play = ChoicesByPlay::capture(v);
+    }
+
+    pub fn set_move_targets_cell(&mut self, v: &Cell) {
+        self.move_targets = MoveTargets::capture(v);
+    }
+
+    pub fn set_hold_release_targets_cell(&mut self, v: &Cell) {
+        self.hold_release_targets = MoveTargets::capture(v);
+    }
+
+    pub fn recorded(&self) -> bool {
+        self.history_actions.recorded()
+    }
+
+    pub fn consume_history(&mut self, expected: i32) -> Result<&[usize], String> {
+        let cursor = self.history_cursor as usize;
+        let row = self.history_actions.get_row(cursor);
+        if !self.history_ended {
+            if let Some((Some(n), indexes)) = row {
+                if n == i64::from(expected) {
+                    self.history_cursor = self.history_cursor.wrapping_add(1);
+                    return Ok(indexes);
+                }
+            }
+        }
+        self.history_ended = true;
+        if expected == 4 {
+            return Ok(&[]);
+        }
+        let actual = self.history_actions.tag_display(cursor);
+        Err(format!(
+            "native replay action {cursor}: expected {expected}, got {actual}"
+        ))
+    }
+}
+
+impl SelectDriver for HistoryReplaySelect {
+    const HAS_HOOK: bool = true;
+    const HAS_MOVE_TARGETS: bool = true;
+    type SavedTargets = SavedMoveTargets;
+
+    fn init_opening(&mut self, opts: &Cell) {
+        self.history_actions = History::capture(&opts["historyActions"]);
+        self.history_cursor = crate::n(&opts["historyCursor"]);
+        self.choices_by_play = ChoicesByPlay::capture(&opts["choicesByPlay"]);
+        self.move_targets = MoveTargets::capture(&opts["moveTargets"]);
+        self.hold_release_targets = MoveTargets::capture(&opts["holdReleaseTargets"]);
+    }
+
+    #[inline(always)]
+    fn has_active_hook(&self) -> bool {
+        self.history_actions.recorded()
+    }
+
+    #[inline(always)]
+    fn is_recorded_history(&self) -> bool {
+        self.history_actions.recorded()
+    }
+
+    #[inline]
+    fn on_play_input(&mut self, turn: i32, ordinal: usize) {
+        if self.choices_by_play.enabled() {
+            self.move_targets = self.choices_by_play.targets(turn, ordinal);
+        }
+    }
+
+    #[inline]
+    fn swap_in_hold_release_targets(&mut self) -> SavedMoveTargets {
+        let saved = self.move_targets.take();
+        self.move_targets = self.hold_release_targets.clone();
+        SavedMoveTargets(saved)
+    }
+
+    #[inline]
+    fn restore_move_targets(&mut self, saved: SavedMoveTargets) {
+        self.move_targets = saved.0;
+    }
+
+    #[inline(always)]
+    fn move_targets_present(&self) -> bool {
+        self.move_targets.is_some()
+    }
+
+    #[inline(always)]
+    fn move_targets_len(&self) -> usize {
+        self.move_targets
+            .as_ref()
+            .map_or(0, |m| m.as_slice().len())
+    }
+
+    #[inline(always)]
+    fn move_target_at(&self, index: usize) -> (&str, i32) {
+        let mt = &self.move_targets.as_ref().unwrap().as_slice()[index];
+        (mt.id.as_ref(), mt.subscription)
+    }
+
+    #[inline(always)]
+    fn consume_move_targets(&mut self, n: usize) {
+        if let Some(mt) = self.move_targets.as_mut() {
+            mt.consume(n);
+        }
+    }
+
+    fn select_indexes(
+        &mut self,
+        cands: &[SelectCand],
+        _min: i32,
+        _max: i32,
+        _is_deck_hold: bool,
+        _form_ids: &[Arc<str>],
+    ) -> Result<SelectOutcome, FastErr> {
+        if !self.history_actions.recorded() {
+            return Ok(SelectOutcome::Fallthrough);
+        }
+        let ordinal = self.history_cursor as usize;
+        let choice = match self.consume_history(4) {
+            Ok(c) => c.to_vec(),
+            Err(e) => {
+                self.last_error = Some(e);
+                return Err(FastErr::HistoryMismatch);
+            }
+        };
+        if let Err(e) = validate_choice(&choice, cands.len(), 0, cands.len(), ordinal) {
+            self.last_error = Some(e);
+            return Err(FastErr::InvalidSelect);
+        }
+        let mut sorted = choice;
+        sorted.sort_unstable();
+        Ok(SelectOutcome::Picked(sorted))
+    }
+
+    fn consume_command_history(&mut self, expected: i32) -> Result<(), FastErr> {
+        if !self.history_actions.recorded() {
+            return Ok(());
+        }
+        match self.consume_history(expected) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.last_error = Some(e);
+                Err(FastErr::HistoryMismatch)
+            }
+        }
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+}
+
+// ============================================================================
+// 3. ExplicitQueueSelect (strict caller-supplied Select validation & tests)
+// ============================================================================
+
+#[derive(Clone, Default, Debug)]
+pub struct ExplicitQueueSelect {
+    pub choices: Option<Vec<Vec<usize>>>,
+    pub cursor: usize,
+    pub auto_deck_hold_init_len: Option<usize>,
+    pub last_error: Option<String>,
+}
+
+impl ExplicitQueueSelect {
+    pub fn new(choices: Vec<Vec<usize>>) -> Self {
+        Self {
+            choices: Some(choices),
+            cursor: 0,
+            auto_deck_hold_init_len: None,
+            last_error: None,
+        }
+    }
+
+    pub fn set_choices(&mut self, choices: Vec<Vec<usize>>) {
+        self.choices = Some(choices);
+        self.cursor = 0;
+        self.last_error = None;
+    }
+}
+
+impl SelectDriver for ExplicitQueueSelect {
+    const HAS_HOOK: bool = true;
+    const HAS_MOVE_TARGETS: bool = false;
+    type SavedTargets = ();
+
+    #[inline(always)]
+    fn has_active_hook(&self) -> bool {
+        self.choices.is_some()
+    }
+
+    #[inline(always)]
+    fn swap_in_hold_release_targets(&mut self) -> () {}
+
+    fn select_indexes(
+        &mut self,
+        cands: &[SelectCand],
+        min: i32,
+        max: i32,
+        is_deck_hold: bool,
+        form_ids: &[Arc<str>],
+    ) -> Result<SelectOutcome, FastErr> {
+        let Some(choices) = self.choices.as_ref() else {
+            return Ok(SelectOutcome::Fallthrough);
+        };
+        let max_count = (max.max(0) as usize).min(cands.len());
+        let min_count = (min.max(0) as usize).min(max_count);
+        let ordinal = self.cursor;
+        let Some(choice) = choices.get(self.cursor) else {
+            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| is_deck_hold) {
+                let pick = pick_auto_deck_hold(cands, min_count, max_count, init_len);
+                if let Err(e) = validate_choice(&pick, cands.len(), min_count, max_count, ordinal) {
+                    self.last_error = Some(e);
+                    return Err(FastErr::InvalidSelect);
+                }
+                return Ok(SelectOutcome::Picked(pick));
+            }
+            let options: Vec<Cell> = cands
+                .iter()
+                .map(|c| {
+                    let id = form_ids
+                        .get(c.form_idx as usize)
+                        .map_or("", |s| s.as_ref());
+                    data!({
+                        "id": id,
+                        "upgradeCount": c.up as i32,
+                        "customizeCount": c.cust_count as i32,
+                    })
+                })
+                .collect();
+            self.last_error = Some(format!(
+                "SELECT_REQUIRED {}",
+                data!({"ordinal": ordinal, "candidates": options, "min": min, "max": max})
+            ));
+            return Err(FastErr::SelectRequired);
+        };
+        if let Err(e) = validate_choice(choice, cands.len(), min_count, max_count, ordinal) {
+            self.last_error = Some(e);
+            return Err(FastErr::InvalidSelect);
+        }
+        let mut sorted = choice.clone();
+        sorted.sort_unstable();
+        self.cursor += 1;
+        Ok(SelectOutcome::Picked(sorted))
+    }
+
+    fn verify_choices(&mut self) -> Result<(), FastErr> {
+        if let Some(choices) = self.choices.take() {
+            if self.cursor != choices.len() {
+                self.last_error = Some(format!("used {}/{} Selects", self.cursor, choices.len()));
+                return Err(FastErr::InvalidSelect);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+}
+
+// ============================================================================
+// 4. LiveSamplingSelect (policy-guided rollout sampling; wired in Phase 3)
+// ============================================================================
+
+/// Function pointer signature for custom live Select sampling.
+pub type LiveSelectFn = fn(
+    ctx: *mut (),
+    cands: &[SelectCand],
+    min: usize,
+    max: usize,
+    is_deck_hold: bool,
+    form_ids: &[Arc<str>],
+) -> Vec<usize>;
+
+#[derive(Clone, Copy)]
+pub struct LiveSamplingSelect {
+    pub active: bool,
+    pub select_fired: bool,
+    pub auto_deck_hold_init_len: Option<usize>,
+    pub sampler: Option<LiveSelectFn>,
+    pub ctx: *mut (),
+}
+
+unsafe impl Send for LiveSamplingSelect {}
+unsafe impl Sync for LiveSamplingSelect {}
+
+impl Default for LiveSamplingSelect {
+    fn default() -> Self {
+        Self {
+            active: false,
+            select_fired: false,
+            auto_deck_hold_init_len: None,
+            sampler: None,
+            ctx: std::ptr::null_mut(),
+        }
+    }
+}
+
+impl SelectDriver for LiveSamplingSelect {
+    const HAS_HOOK: bool = true;
+    const HAS_MOVE_TARGETS: bool = false;
+    type SavedTargets = ();
+
+    #[inline(always)]
+    fn has_active_hook(&self) -> bool {
+        self.active
+    }
+
+    #[inline(always)]
+    fn swap_in_hold_release_targets(&mut self) -> () {}
+
+    fn select_indexes(
+        &mut self,
+        cands: &[SelectCand],
+        min: i32,
+        max: i32,
+        is_deck_hold: bool,
+        form_ids: &[Arc<str>],
+    ) -> Result<SelectOutcome, FastErr> {
+        if !self.active {
+            return Ok(SelectOutcome::Fallthrough);
+        }
+        self.select_fired = true;
+        let max_count = (max.max(0) as usize).min(cands.len());
+        let min_count = (min.max(0) as usize).min(max_count);
+        if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| is_deck_hold) {
+            return Ok(SelectOutcome::Picked(pick_auto_deck_hold(
+                cands, min_count, max_count, init_len,
+            )));
+        }
+        let mut choice = if let Some(f) = self.sampler {
+            f(self.ctx, cands, min_count, max_count, is_deck_hold, form_ids)
+        } else {
+            (0..max_count).collect()
+        };
+        if validate_choice(&choice, cands.len(), min_count, max_count, 0).is_err() {
+            return Err(FastErr::InvalidSelect);
+        }
+        choice.sort_unstable();
+        Ok(SelectOutcome::Picked(choice))
+    }
+}
+
+// ============================================================================
+// 5. EndgameCaptureSelect (exact DFS branching; wired in Phase 3)
+// ============================================================================
+
+#[derive(Clone, Default, Debug)]
+pub struct EndgameCaptureSelect {
+    pub choices: Vec<Vec<usize>>,
+    pub cursor: usize,
+    pub armed: bool,
+    pub captured: Option<CapturedSelect>,
+    pub auto_deck_hold_init_len: Option<usize>,
+}
+
+impl EndgameCaptureSelect {
+    pub fn arm(&mut self, choices: Vec<Vec<usize>>) {
+        self.choices = choices;
+        self.cursor = 0;
+        self.armed = true;
+        self.captured = None;
+    }
+
+    pub fn take_captured(&mut self) -> Option<CapturedSelect> {
+        self.captured.take()
+    }
+}
+
+impl SelectDriver for EndgameCaptureSelect {
+    const HAS_HOOK: bool = true;
+    const HAS_MOVE_TARGETS: bool = false;
+    type SavedTargets = ();
+
+    #[inline(always)]
+    fn has_active_hook(&self) -> bool {
+        self.armed
+    }
+
+    #[inline(always)]
+    fn swap_in_hold_release_targets(&mut self) -> () {}
+
+    fn select_indexes(
+        &mut self,
+        cands: &[SelectCand],
+        min: i32,
+        max: i32,
+        is_deck_hold: bool,
+        _form_ids: &[Arc<str>],
+    ) -> Result<SelectOutcome, FastErr> {
+        if !self.armed {
+            return Ok(SelectOutcome::Fallthrough);
+        }
+        let max_count = (max.max(0) as usize).min(cands.len());
+        let min_count = (min.max(0) as usize).min(max_count);
+        if let Some(choice) = self.choices.get(self.cursor) {
+            if validate_choice(choice, cands.len(), min_count, max_count, self.cursor).is_err() {
+                return Err(FastErr::InvalidSelect);
+            }
+            let mut sorted = choice.clone();
+            sorted.sort_unstable();
+            self.cursor += 1;
+            return Ok(SelectOutcome::Picked(sorted));
+        }
+        self.captured = Some(
+            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| is_deck_hold) {
+                CapturedSelect::Fixed(pick_auto_deck_hold(cands, min_count, max_count, init_len))
+            } else {
+                CapturedSelect::Menu {
+                    len: cands.len(),
+                    min: min_count,
+                    max: max_count,
+                }
+            },
+        );
+        Err(FastErr::SelectRequired)
+    }
+
+    fn verify_choices(&mut self) -> Result<(), FastErr> {
+        if self.armed && self.cursor != self.choices.len() {
+            return Err(FastErr::InvalidSelect);
+        }
+        Ok(())
+    }
+}
