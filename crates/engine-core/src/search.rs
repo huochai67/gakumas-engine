@@ -2278,7 +2278,7 @@ pub fn gnrpa_solve_board_filtered(
             let rem_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
-            if let Some((f_rank, f_acts, f_rollouts, f_steps)) =
+            if let Some((f_rank, f_acts, f_selects, f_rollouts, f_steps)) =
                 crate::fast::gnrpa_solve_fast_engine(
                     &fast_root,
                     rem_ms.max(10),
@@ -2305,10 +2305,8 @@ pub fn gnrpa_solve_board_filtered(
                             first_action,
                             commands: f_acts
                                 .into_iter()
-                                .map(|action| RecordedCommand {
-                                    action,
-                                    selects: Vec::new(),
-                                })
+                                .zip(f_selects)
+                                .map(|(action, selects)| RecordedCommand { action, selects })
                                 .collect(),
                             seq: PolicySequence::default(),
                         };
@@ -2371,7 +2369,16 @@ pub fn gnrpa_solve_board_filtered(
             )
         })
         .collect();
-    let drinks_used = (initial_drinks - best.rank.drinks_remaining).max(0);
+    let drinks_used = if best.rank == LineRank::MIN {
+        0
+    } else {
+        (initial_drinks - best.rank.drinks_remaining).max(0)
+    };
+    let best_turn = if best.rank == LineRank::MIN {
+        base.turn
+    } else {
+        -best.rank.neg_turn
+    };
     let capped = base.limit_border > 0 && best.rank.score >= base.limit_border;
     data!({
         "score": best.rank.score,
@@ -2379,7 +2386,7 @@ pub fn gnrpa_solve_board_filtered(
         "drinksUsed": drinks_used,
         "drinksRemaining": best.rank.drinks_remaining,
         "stamina": best.rank.stamina,
-        "turn": -best.rank.neg_turn,
+        "turn": best_turn,
         "capped": capped,
         "actions": Cell::array(actions),
         "selects": Cell::array(selects),

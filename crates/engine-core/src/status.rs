@@ -234,15 +234,6 @@ impl Status {
     pub(crate) fn is_k(&self, k: Kind) -> bool {
         matches!(self.kind, Name::Known(x) if x == k)
     }
-    #[inline(always)]
-    pub(crate) fn is_canonical_simple(&self) -> bool {
-        self.extra.is_none() && self.irregular == 0 && matches!(self.search_id, SearchId::Null)
-    }
-    #[inline]
-    pub(crate) fn set_granted_turn(&mut self, turn: i64) {
-        self.canonical(Slot::GrantedTurn);
-        self.granted_turn = turn;
-    }
     #[inline]
     pub(crate) fn mark_item_grant(&mut self) {
         self.canonical(Slot::ItemGrant);

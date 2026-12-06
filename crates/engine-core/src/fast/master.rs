@@ -455,9 +455,13 @@ pub(crate) enum GrowKind {
     CostPenetrateReduce,
     CostPenetrateAdd,
     CostReviewReduce,
+    CostReviewAdd,
     CostLessonBuffReduce,
+    CostLessonBuffAdd,
     CostAggressiveReduce,
+    CostAggressiveAdd,
     CostParameterBuffReduce,
+    CostParameterBuffAdd,
     CostParameterBuffPerTurnReduce,
     CostFullPowerPointReduce,
     CostFullPowerPointAdd,
@@ -497,9 +501,13 @@ impl GrowKind {
             "CostPenetrateReduce" => Self::CostPenetrateReduce,
             "CostPenetrateAdd" => Self::CostPenetrateAdd,
             "CostReviewReduce" => Self::CostReviewReduce,
+            "CostReviewAdd" => Self::CostReviewAdd,
             "CostLessonBuffReduce" => Self::CostLessonBuffReduce,
+            "CostLessonBuffAdd" => Self::CostLessonBuffAdd,
             "CostAggressiveReduce" | "CostCardPlayAggressiveReduce" => Self::CostAggressiveReduce,
+            "CostAggressiveAdd" | "CostCardPlayAggressiveAdd" => Self::CostAggressiveAdd,
             "CostParameterBuffReduce" => Self::CostParameterBuffReduce,
+            "CostParameterBuffAdd" => Self::CostParameterBuffAdd,
             "CostParameterBuffMultiplePerTurnReduce" => Self::CostParameterBuffPerTurnReduce,
             "CostFullPowerPointReduce" => Self::CostFullPowerPointReduce,
             "CostFullPowerPointAdd" => Self::CostFullPowerPointAdd,
@@ -588,6 +596,7 @@ pub(crate) struct FastEffect {
     pub move_pos: MovePos,
     pub pick_is_select: bool,
     pub pick_is_random: bool,
+    pub pick_is_all: bool,
     pub pick_shortage: bool,
     pub pick_min: i8,
     pub pick_max: i8,
@@ -664,6 +673,7 @@ pub(crate) struct FastSearch {
     pub limit: i16,
     pub is_direct_pos: bool,
     pub is_fresh_pool: bool,
+    pub is_self: bool,
     pub filter_bits: u16,
     pub pool_start: u32,
     pub pool_len: u16,
@@ -783,6 +793,22 @@ pub(crate) struct FastRound {
     pub opening_enchant_effects: Vec<u16>,
     pub opening_enchant_grows: Vec<u16>,
     pub opening_enchant_clauses: Vec<FastClause>,
+    /// Sorted form indices for `produceCardBlackList` and `planIgnoreProduceCardWhiteList`
+    pub card_blacklist_forms: Vec<u16>,
+    pub plan_whitelist_forms: Vec<u16>,
+    /// Physical `Card` snapshots for cards with dynamic/customize growth affecting search filters
+    pub grown_cards: Vec<std::sync::Arc<crate::Card>>,
+}
+
+impl FastRound {
+    #[inline(always)]
+    pub(crate) fn is_blacklisted(&self, fi: u16) -> bool {
+        !self.card_blacklist_forms.is_empty() && self.card_blacklist_forms.binary_search(&fi).is_ok()
+    }
+    #[inline(always)]
+    pub(crate) fn is_whitelisted(&self, fi: u16) -> bool {
+        !self.plan_whitelist_forms.is_empty() && self.plan_whitelist_forms.binary_search(&fi).is_ok()
+    }
 }
 
 #[inline]
@@ -1049,6 +1075,7 @@ impl FastMaster {
             let pr = s(&row["pickRangeType"]);
             let pick_is_select = pr.to_ascii_lowercase().contains("select");
             let pick_is_random = pr.to_ascii_lowercase().contains("random");
+            let pick_is_all = pr.ends_with("PickRangeType_All");
             let pick_shortage = s(&row["pickCountType"]).to_ascii_lowercase().ends_with("shortage");
             let pick_min = n(&row["pickCountMin"]) as i8;
             let pick_max = n(&row["pickCountMax"]) as i8;
@@ -1124,6 +1151,7 @@ impl FastMaster {
                 move_pos: MovePos::parse(mp),
                 pick_is_select,
                 pick_is_random,
+                pick_is_all,
                 pick_shortage,
                 pick_min,
                 pick_max,
@@ -1292,6 +1320,7 @@ impl FastMaster {
             let limit = n(&row["limitCount"]) as i16;
             let is_direct_pos = pos == SearchPos::Target;
             let is_fresh_pool = pos == SearchPos::RandomPool;
+            let is_self = b(&row["isSelf"]);
             let filter_bits = master.search_filter_bits(si);
             let pool_start = pool_entries.len() as u32;
             if is_fresh_pool && !pool_id.is_empty() {
@@ -1321,6 +1350,7 @@ impl FastMaster {
                 limit,
                 is_direct_pos,
                 is_fresh_pool,
+                is_self,
                 filter_bits,
                 pool_start,
                 pool_len,
@@ -1544,7 +1574,21 @@ impl FastRound {
             "bonus" => 2,
             _ => 3,
         };
-        let _ = fm;
+        let mut card_blacklist_forms = Vec::new();
+        let mut plan_whitelist_forms = Vec::new();
+        if !cfg.card_blacklist.is_empty() || !cfg.plan_whitelist.is_empty() {
+            for fi in 0..fm.forms.len() {
+                let cid = s(&master.form_row(fi)["id"]);
+                if cfg.card_blacklist.contains(cid) {
+                    card_blacklist_forms.push(fi as u16);
+                }
+                if cfg.plan_whitelist.contains(cid) {
+                    plan_whitelist_forms.push(fi as u16);
+                }
+            }
+            card_blacklist_forms.sort_unstable();
+            plan_whitelist_forms.sort_unstable();
+        }
         Some(Self {
             settings: cfg.settings.clone(),
             turn_end_recovery: cfg.turn_end_recovery,
@@ -1581,6 +1625,9 @@ impl FastRound {
             opening_enchant_effects: Vec::new(),
             opening_enchant_grows: Vec::new(),
             opening_enchant_clauses: Vec::new(),
+            card_blacklist_forms,
+            plan_whitelist_forms,
+            grown_cards: Vec::new(),
         })
     }
 }

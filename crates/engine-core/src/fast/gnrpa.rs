@@ -346,8 +346,12 @@ impl<'a> WorkerCtx<'a> {
         while !self.work.is_finished() && depth < 120 {
             let filter = if depth == 0 { self.root_filter } else { None };
             let (n_act, has_card) = self.work.legal_actions(&mut actions, filter);
+            if self.work.st.unsupported {
+                self.hit_unsupported = true;
+                return;
+            }
             if n_act == 0 {
-                break;
+                return;
             }
             let act = if n_act == 1 {
                 actions[0]
@@ -550,17 +554,31 @@ pub fn gnrpa_solve_fast_engine(
     inner_iter: usize,
     seed: u32,
     root_filter: Option<&[i32]>,
-) -> Option<(FastRank, Vec<i32>, u64, u64)> {
+) -> Option<(FastRank, Vec<i32>, Vec<Vec<Vec<usize>>>, u64, u64)> {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(budget_ms.max(10));
     let t_count = threads.clamp(1, 32);
-    let rem_turns = root.st.limit_turn - root.st.turn;
+    let mut search_root = root.clone();
+    search_root.st.strict_select_replay = true;
+    let rem_turns = search_root.st.limit_turn - search_root.st.turn;
     let rf_opt = root_filter.filter(|rf| !rf.is_empty());
+    if !search_root.is_finished() {
+        let mut probe = search_root.clone();
+        let mut acts = [0i32; 28];
+        let (n_act, _) = probe.legal_actions(&mut acts, rf_opt);
+        if probe.st.unsupported {
+            return None;
+        }
+        if n_act == 0 {
+            return Some((FastRank::MIN, Vec::new(), Vec::new(), 0, 0));
+        }
+    }
     let alphas = [1.0f32, 0.70, 1.30, 0.85];
+    let root_ref = &search_root;
 
     let results: Vec<(FastLine, u64, u64, bool)> = if t_count == 1 {
         let lvl = (level as usize).min(3);
-        let mut ctx = WorkerCtx::new(root, seed, deadline, lvl, 1.0, rf_opt);
+        let mut ctx = WorkerCtx::new(root_ref, seed, deadline, lvl, 1.0, rf_opt);
         let best = ctx.run_until_deadline(lvl, inner_iter);
         vec![(best, ctx.rollouts, ctx.steps, ctx.hit_unsupported)]
     } else {
@@ -581,7 +599,7 @@ pub fn gnrpa_solve_fast_engine(
                         ((level as usize).min(3), it)
                     };
                 handles.push(scope.spawn(move || {
-                    let mut ctx = WorkerCtx::new(root, s, deadline, t_lvl, alpha, rf_opt);
+                    let mut ctx = WorkerCtx::new(root_ref, s, deadline, t_lvl, alpha, rf_opt);
                     let best = ctx.run_until_deadline(t_lvl, t_iter);
                     (best, ctx.rollouts, ctx.steps, ctx.hit_unsupported)
                 }));
@@ -608,7 +626,21 @@ pub fn gnrpa_solve_fast_engine(
             }
         }
     }
-    Some((best_rank, best_actions, total_rollouts, total_steps))
+    let mut best_selects = Vec::with_capacity(best_actions.len());
+    if best_rank != FastRank::MIN && !best_actions.is_empty() {
+        let mut rep = search_root.clone();
+        for &act in &best_actions {
+            let mut cmd_sels = Vec::new();
+            match rep.step_recording_selects(act, &mut cmd_sels) {
+                Ok(()) | Err(FastErr::ScoreLimit) => best_selects.push(cmd_sels),
+                Err(FastErr::Unsupported) | Err(FastErr::Illegal) => return None,
+            }
+            if rep.st.unsupported {
+                return None;
+            }
+        }
+    }
+    Some((best_rank, best_actions, best_selects, total_rollouts, total_steps))
 }
 
 /// Drop-in fast solver for `search::gnrpa_solve_board_filtered`.
@@ -625,13 +657,23 @@ pub fn gnrpa_solve_board_fast(
     let t0 = Instant::now();
     let root = FastEngine::try_from_engine(base)?;
     let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
-    let (rank, acts, rollouts, steps) =
+    let (rank, acts, sels, rollouts, steps) =
         gnrpa_solve_fast_engine(&root, budget_ms, threads, level, inner_iter, seed, root_filter)?;
     if rank == FastRank::MIN {
         return None;
     }
     let actions: Vec<Cell> = acts.iter().map(|&a| data!(a)).collect();
-    let selects: Vec<Cell> = (0..acts.len()).map(|_| Cell::array(Vec::new())).collect();
+    let selects: Vec<Cell> = sels
+        .into_iter()
+        .map(|cmd_sels| {
+            Cell::array(
+                cmd_sels
+                    .into_iter()
+                    .map(|sel| Cell::array(sel.into_iter().map(|idx| data!(idx as i32)).collect()))
+                    .collect(),
+            )
+        })
+        .collect();
     let drinks_used = (initial_drinks - rank.drinks_remaining).max(0);
     let capped = base.limit_border > 0 && rank.score >= base.limit_border;
     Some(data!({

@@ -261,34 +261,18 @@ impl Engine {
         let turn = self.turn;
         let dur = turns.unwrap_or(999);
         if self.has_k(k) {
-            let audit = self.audit;
             self.statuses.update_k(k, |rows| {
                 let mut old = 0;
                 let mut grant = None;
-                let mut last_idx = None;
-                for (idx, x) in rows.iter_mut().enumerate() {
+                for x in rows.iter_mut() {
                     if x.is_k(k) {
                         old = x.value();
                         x.set_value(0);
                         grant = x.granted_turn_i64();
-                        last_idx = Some(idx);
                     }
                 }
                 if value > 0 && old <= 0 {
                     grant = Some((turn - i32::from(early)) as i64);
-                }
-                if !audit {
-                    if let Some(li) = last_idx {
-                        let x = &mut rows[li];
-                        if x.is_canonical_simple() {
-                            x.set_value(value);
-                            x.set_turns(dur);
-                            if let Some(g) = grant {
-                                x.set_granted_turn(g);
-                            }
-                            return;
-                        }
-                    }
                 }
                 rows.push(Status::new_k(k, value, dur, grant));
             });

@@ -19,6 +19,7 @@ pub(crate) const CARD_HAS_SUPPORT: u8 = 1 << 3;
 pub(crate) const CARD_HAS_CUSTOM_PLAYS: u8 = 1 << 4;
 pub(crate) const CARD_HAS_CUST_MOD: u8 = 1 << 5;
 pub(crate) const CARD_INITIAL_GROW: u8 = 1 << 6;
+pub(crate) const CARD_HAS_SEARCH_GROW: u8 = 1 << 7;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FastCard {
@@ -31,6 +32,8 @@ pub(crate) struct FastCard {
     pub flags: u8,
     pub lesson_val_add: i16,
     pub lesson_hit_add: i8,
+    pub cost_custom_delta: i16,
+    pub cost_pen_custom_reduce: i16,
     pub cost_stam_delta: i8, // negative = reduce, positive = add
     pub cost_pen_reduce: i8,
     pub cost_review_reduce: i8,
@@ -58,6 +61,7 @@ pub(crate) struct FastCard {
     pub support_len: u8,
     pub support_ids: [u8; 4],
     pub growth_enchant: u16, // NONE16 if none
+    pub grown_slot: u8,      // index into FastRound::grown_cards, NONE8 if none
 }
 
 impl Default for FastCard {
@@ -72,6 +76,8 @@ impl Default for FastCard {
             flags: 0,
             lesson_val_add: 0,
             lesson_hit_add: 0,
+            cost_custom_delta: 0,
+            cost_pen_custom_reduce: 0,
             cost_stam_delta: 0,
             cost_pen_reduce: 0,
             cost_review_reduce: 0,
@@ -99,6 +105,7 @@ impl Default for FastCard {
             support_len: 0,
             support_ids: [0; 4],
             growth_enchant: NONE16,
+            grown_slot: NONE8,
         }
     }
 }
@@ -224,6 +231,7 @@ pub(crate) struct FastState {
     pub stance_step: i8,
     pub auto_end_turn: bool,
     pub unsupported: bool,
+    pub strict_select_replay: bool,
     pub stance_counts: [i16; 6], // conc, pres, fp, overPres, total, cardDriven
     pub param: [i32; 3],
     pub score_by_attr: [i32; 3],
@@ -237,7 +245,6 @@ pub(crate) struct FastState {
     pub review: i32,
     pub review_grant_turn: i16,
     pub aggressive: i32, // enthusiastic
-    pub zeal: i32,
     pub playable_add: i16,
     pub playable_add_tick: bool,
     pub playable_add_grant: i16,
@@ -304,13 +311,13 @@ pub(crate) struct FastState {
     pub pending_arrivals_len: u8,
     pub pending_arrivals: [u8; 16],
     pub phase_queue_len: u8,
-    pub phase_queue: [u8; 32],
+    pub phase_queue: [u8; MAX_ENCHANTS],
     pub deferred_after_len: u8,
-    pub deferred_after: [(u8, u16); 8],
+    pub deferred_after: [(u8, u16); 16],
     pub force_play_len: u8,
-    pub force_plays: [(u8, u8); 8], // (card, flags: bit0=free, bit1=cmd_owned)
+    pub force_plays: [(u8, u8); 16], // (card, flags: bit0=free, bit1=cmd_owned)
     pub pending_grows_len: u8,
-    pub pending_grows: [(u8, u16); 8],
+    pub pending_grows: [(u8, u16); 16],
 
     // --- Enchant phase bitmasks & active counts ---
     pub phase_masks: [u64; PHASE_COUNT],
@@ -363,26 +370,24 @@ pub struct FastEngine {
     pub(crate) master: Arc<Master>,
     pub(crate) fm: *const FastMaster,
     pub(crate) round: Arc<FastRound>,
+    pub(crate) select_rec: *mut Vec<Vec<usize>>,
     pub(crate) st: FastState,
 }
 
 // SAFETY: `fm` points into `master`'s `OnceLock<FastMaster>` which is immutable and lives as long as `master: Arc<Master>`.
+// `select_rec` is always null except for the duration of a single `&mut self` `step_recording_selects` call.
 unsafe impl Send for FastEngine {}
 unsafe impl Sync for FastEngine {}
 
 impl Clone for FastEngine {
     #[inline]
     fn clone(&self) -> Self {
-        let mut st = std::mem::MaybeUninit::<FastState>::uninit();
-        unsafe {
-            let dst = &mut *st.as_mut_ptr();
-            dst.copy_active_from(&self.st);
-            Self {
-                master: Arc::clone(&self.master),
-                fm: self.fm,
-                round: Arc::clone(&self.round),
-                st: st.assume_init(),
-            }
+        Self {
+            master: Arc::clone(&self.master),
+            fm: self.fm,
+            round: Arc::clone(&self.round),
+            select_rec: std::ptr::null_mut(),
+            st: self.st.clone(),
         }
     }
 }
@@ -526,6 +531,8 @@ impl FastEngine {
         if e.cards.len() > MAX_CARDS { return Err(format!("cards={}", e.cards.len())); }
         if e.pools.hand.len() > 16 { return Err(format!("hand={}", e.pools.hand.len())); }
         if e.pools.hold.len() > 16 { return Err(format!("hold={}", e.pools.hold.len())); }
+        if e.config.settings.hand_limit > 16 { return Err(format!("hand_limit={}", e.config.settings.hand_limit)); }
+        if e.config.settings.hold_limit > 16 { return Err(format!("hold_limit={}", e.config.settings.hold_limit)); }
         if e.pools.deck.len() > MAX_CARDS { return Err("deck".into()); }
         if e.pools.grave.len() > MAX_CARDS { return Err("grave".into()); }
         if e.pools.lost.len() > MAX_CARDS { return Err("lost".into()); }
@@ -603,6 +610,7 @@ impl FastEngine {
             stance_step: e.stance.step as i8,
             auto_end_turn: e.auto_end_turn,
             unsupported: false,
+            strict_select_replay: false,
             stance_counts: [
                 e.stance_change_count.get("concentration") as i16,
                 e.stance_change_count.get("preservation") as i16,
@@ -621,7 +629,6 @@ impl FastEngine {
             review: 0,
             review_grant_turn: -1,
             aggressive: 0,
-            zeal: 0,
             playable_add: 0,
             playable_add_tick: false,
             playable_add_grant: -1,
@@ -680,13 +687,13 @@ impl FastEngine {
             pending_arrivals_len: 0,
             pending_arrivals: [0; 16],
             phase_queue_len: 0,
-            phase_queue: [0; 32],
+            phase_queue: [0; MAX_ENCHANTS],
             deferred_after_len: 0,
-            deferred_after: [(0, NONE16); 8],
+            deferred_after: [(0, NONE16); 16],
             force_play_len: 0,
-            force_plays: [(0, 0); 8],
+            force_plays: [(0, 0); 16],
             pending_grows_len: 0,
-            pending_grows: [(0, 0); 8],
+            pending_grows: [(0, 0); 16],
             phase_masks: [0; PHASE_COUNT],
             watch_present: 0,
             n_enchants: 0,
@@ -749,13 +756,14 @@ impl FastEngine {
             let custom_mods = arr(&custom["modifiers"]);
             let added_mods = card.added_grows();
             let custom_lesson_already = card.custom_lesson_key().is_some();
-            if !custom_mods.is_empty() || !added_mods.is_empty() {
+            if !custom_mods.is_empty() || !added_mods.is_empty() || !card.dynamic_ids().is_empty() {
                 fc.flags |= CARD_HAS_CUST_MOD;
                 let mut has_rewrite = false;
                 let mut has_add_only = false;
                 for (mods, is_custom) in [(custom_mods, true), (added_mods, false)] {
                     for m in mods {
-                        let gk = GrowKind::parse(s(&m["growType"]));
+                        let raw_gt = s(&m["growType"]);
+                        let gk = GrowKind::parse(raw_gt);
                         let val = n(&m["value"]);
                         match gk {
                             GrowKind::LessonAdd => {
@@ -768,17 +776,45 @@ impl FastEngine {
                                     fc.lesson_hit_add = fc.lesson_hit_add.saturating_add(val as i8);
                                 }
                             }
-                            GrowKind::CostReduce => fc.cost_stam_delta -= val as i8,
-                            GrowKind::CostAdd => fc.cost_stam_delta += val as i8,
-                            GrowKind::CostPenetrateReduce => fc.cost_pen_reduce += val as i8,
-                            GrowKind::CostPenetrateAdd => fc.cost_pen_reduce -= val as i8,
-                            GrowKind::CostReviewReduce => fc.cost_review_reduce += val as i8,
-                            GrowKind::CostLessonBuffReduce => fc.cost_conc_reduce += val as i8,
-                            GrowKind::CostAggressiveReduce => fc.cost_aggr_reduce += val as i8,
-                            GrowKind::CostParameterBuffReduce => fc.cost_good_reduce += val as i8,
-                            GrowKind::CostParameterBuffPerTurnReduce => fc.cost_excl_reduce += val as i8,
-                            GrowKind::CostFullPowerPointReduce => fc.cost_fpp_delta -= val as i8,
-                            GrowKind::CostFullPowerPointAdd => fc.cost_fpp_delta += val as i8,
+                            GrowKind::CostReduce => {
+                                if is_custom {
+                                    fc.cost_custom_delta = fc.cost_custom_delta.saturating_sub(val as i16);
+                                } else {
+                                    fc.cost_stam_delta = fc.cost_stam_delta.saturating_sub(val as i8);
+                                }
+                            }
+                            GrowKind::CostAdd => {
+                                if is_custom {
+                                    fc.cost_custom_delta = fc.cost_custom_delta.saturating_add(val as i16);
+                                } else {
+                                    fc.cost_stam_delta = fc.cost_stam_delta.saturating_add(val as i8);
+                                }
+                            }
+                            GrowKind::CostPenetrateReduce => {
+                                if is_custom {
+                                    fc.cost_pen_custom_reduce = fc.cost_pen_custom_reduce.saturating_add(val as i16);
+                                } else {
+                                    fc.cost_pen_reduce = fc.cost_pen_reduce.saturating_add(val as i8);
+                                }
+                            }
+                            GrowKind::CostPenetrateAdd => {
+                                if is_custom {
+                                    fc.cost_pen_custom_reduce = fc.cost_pen_custom_reduce.saturating_sub(val as i16);
+                                } else {
+                                    fc.cost_pen_reduce = fc.cost_pen_reduce.saturating_sub(val as i8);
+                                }
+                            }
+                            GrowKind::CostReviewReduce => fc.cost_review_reduce = fc.cost_review_reduce.saturating_add(val as i8),
+                            GrowKind::CostReviewAdd => fc.cost_review_reduce = fc.cost_review_reduce.saturating_sub(val as i8),
+                            GrowKind::CostLessonBuffReduce => fc.cost_conc_reduce = fc.cost_conc_reduce.saturating_add(val as i8),
+                            GrowKind::CostLessonBuffAdd => fc.cost_conc_reduce = fc.cost_conc_reduce.saturating_sub(val as i8),
+                            GrowKind::CostAggressiveReduce => fc.cost_aggr_reduce = fc.cost_aggr_reduce.saturating_add(val as i8),
+                            GrowKind::CostAggressiveAdd => fc.cost_aggr_reduce = fc.cost_aggr_reduce.saturating_sub(val as i8),
+                            GrowKind::CostParameterBuffReduce => fc.cost_good_reduce = fc.cost_good_reduce.saturating_add(val as i8),
+                            GrowKind::CostParameterBuffAdd => fc.cost_good_reduce = fc.cost_good_reduce.saturating_sub(val as i8),
+                            GrowKind::CostParameterBuffPerTurnReduce => fc.cost_excl_reduce = fc.cost_excl_reduce.saturating_add(val as i8),
+                            GrowKind::CostFullPowerPointReduce => fc.cost_fpp_delta = fc.cost_fpp_delta.saturating_sub(val as i8),
+                            GrowKind::CostFullPowerPointAdd => fc.cost_fpp_delta = fc.cost_fpp_delta.saturating_add(val as i8),
                             GrowKind::BlockAdd => fc.block_add += val as i16,
                             GrowKind::ReviewAdd => fc.review_add += val as i16,
                             GrowKind::AggressiveAdd => fc.aggr_add += val as i16,
@@ -816,14 +852,19 @@ impl FastEngine {
                                 has_rewrite = true;
                             }
                             GrowKind::StatusEnchantAdd => {}
-                            GrowKind::Other => {}
+                            GrowKind::Other => {
+                                let ty = raw_gt.strip_prefix("ProduceCardGrowEffectType_").unwrap_or(raw_gt);
+                                if ty.starts_with("Cost") {
+                                    return Err(format!("unsupported cost grow {raw_gt}"));
+                                }
+                            }
                         }
                     }
                 }
                 if has_rewrite || has_add_only {
                     // Store compact customizer rules applied live to the card's current form (stays 100% exact across +0/+1/+2 support upgrades!)
                     let start = round.custom_play_rules.len();
-                    for m in custom_mods {
+                    for m in custom_mods.iter().chain(added_mods.iter()) {
                         let gk = GrowKind::parse(s(&m["growType"]));
                         match gk {
                             GrowKind::EffectChange if !s(&m["effectId"]).is_empty() => {
@@ -885,6 +926,20 @@ impl FastEngine {
                         fc.flags |= CARD_HAS_CUSTOM_PLAYS;
                     }
                 }
+                if !card.dynamic_ids().is_empty()
+                    || has_rewrite
+                    || has_add_only
+                    || (fc.flags & CARD_INITIAL_GROW) != 0
+                    || card.customize_count() > 0
+                {
+                    let slot = round.grown_cards.len();
+                    if slot >= NONE8 as usize {
+                        return Err("too many grown cards".into());
+                    }
+                    round.grown_cards.push(Arc::clone(card_arc));
+                    fc.grown_slot = slot as u8;
+                    fc.flags |= CARD_HAS_SEARCH_GROW;
+                }
             }
             st.cards[ci] = fc;
         }
@@ -906,9 +961,6 @@ impl FastEngine {
                 }
                 StatusKind::enthusiastic => {
                     st.aggressive += row.value();
-                }
-                StatusKind::zeal => {
-                    st.zeal += row.value();
                 }
                 StatusKind::playableValueAdd => {
                     st.playable_add += row.value() as i16;
@@ -1092,6 +1144,7 @@ impl FastEngine {
             master: Arc::clone(&e.master),
             fm: fm_ptr,
             round: Arc::new(round),
+            select_rec: std::ptr::null_mut(),
             st,
         })
     }
