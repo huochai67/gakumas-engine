@@ -49,11 +49,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub(super) fn check_clauses(&mut self, clauses: &[FastClause], gate: Option<&FastGate>, use_effect_gate: bool) -> FR<bool> {
-        if clauses.is_empty() {
-            return Ok(true);
-        }
-        let mut met = true;
-        for &cl in clauses {
+        self.check_clause_span(0..clauses.len(), |_, k| clauses[k], gate, use_effect_gate)
+    }
+
+    pub(super) fn check_clause_span(&mut self, span: std::ops::Range<usize>,
+        read_clause: impl Fn(&Self, usize) -> FastClause, gate: Option<&FastGate>, use_effect_gate: bool,
+    ) -> FR<bool> {
+        for k in span {
+            let cl = read_clause(self, k);
             let need = cl.need as f64;
             let have = match cl.kind {
                 ClauseKind::CardSearchCountUp => {
@@ -161,7 +164,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 ClauseKind::PlayCardLesson => self.last_play_has_flag(FORM_IS_ACT) as i32 as f64,
                 ClauseKind::PlayCardSkill => self.last_play_has_flag(FORM_IS_MEN) as i32 as f64,
             };
-            met &= if cl.negated {
+            let met = if cl.negated {
                 if need > 0.0 { have < need } else { have <= 0.0 }
             } else if cl.less {
                 have <= need
@@ -190,14 +193,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return Ok(true);
         }
         let s = tr.clauses_start as usize;
-        if tr.clauses_len == 1 {
-            let cl = fm.clauses[s];
-            return self.check_clauses(&[cl], gate, true);
-        }
-        let mut buf = [FastClause { kind: ClauseKind::Unknown, need: 0, negated: false, less: false, search_idx: NONE16 }; 8];
-        let len = (tr.clauses_len as usize).min(8);
-        buf[..len].copy_from_slice(&fm.clauses[s..s + len]);
-        self.check_clauses(&buf[..len], gate, true)
+        self.check_clause_span(s..s + tr.clauses_len as usize, |core, k| core.fm().clauses[k], gate, true)
     }
 
     // ------------------------------------------------------------------
@@ -365,79 +361,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         res
     }
 
-    pub(super) fn collect_search_inline(&self, sidx: u16, upgrade_only: bool, out: &mut [u16; MAX_CARDS]) -> usize {
-        let sr = self.fm().searches[sidx as usize];
-        let mut n = 0usize;
-        let mut push_pile = |pile: &[u8]| {
-            for &c8 in pile {
-                let c = c8 as u16;
-                if self.card_matches_search_form(c, sidx) {
-                    if upgrade_only && !self.can_temp_upgrade(c) {
-                        continue;
-                    }
-                    out[n] = c;
-                    n += 1;
-                }
-            }
-        };
-        let playing = self.playing_card();
-        match sr.pos {
-            SearchPos::Hand => push_pile(&self.st.hand[..self.st.hand_len as usize]),
-            SearchPos::Deck => push_pile(&self.st.deck[..self.st.deck_len as usize]),
-            SearchPos::Grave => push_pile(&self.st.grave[..self.st.grave_len as usize]),
-            SearchPos::Hold => push_pile(&self.st.hold[..self.st.hold_len as usize]),
-            SearchPos::Lost => push_pile(&self.st.lost[..self.st.lost_len as usize]),
-            SearchPos::DeckAll => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize]);
-                push_pile(&self.st.deck[..self.st.deck_len as usize]);
-                push_pile(&self.st.grave[..self.st.grave_len as usize]);
-                push_pile(&self.st.lost[..self.st.lost_len as usize]);
-                push_pile(&self.st.hold[..self.st.hold_len as usize]);
-                if playing != NONE16
-                    && !out[..n].contains(&playing)
-                    && self.card_matches_search_form(playing, sidx)
-                    && (!upgrade_only || self.can_temp_upgrade(playing))
-                {
-                    out[n] = playing;
-                    n += 1;
-                }
-            }
-            SearchPos::NotLost => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize]);
-                push_pile(&self.st.deck[..self.st.deck_len as usize]);
-                push_pile(&self.st.grave[..self.st.grave_len as usize]);
-                push_pile(&self.st.hold[..self.st.hold_len as usize]);
-                if playing != NONE16
-                    && self.card_matches_search_form(playing, sidx)
-                    && (!upgrade_only || self.can_temp_upgrade(playing))
-                {
-                    out[n] = playing;
-                    n += 1;
-                }
-            }
-            SearchPos::DeckGrave => {
-                push_pile(&self.st.deck[..self.st.deck_len as usize]);
-                push_pile(&self.st.grave[..self.st.grave_len as usize]);
-            }
-            SearchPos::HandGrave => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize]);
-                push_pile(&self.st.grave[..self.st.grave_len as usize]);
-            }
-            SearchPos::DeckHand => {
-                push_pile(&self.st.deck[..self.st.deck_len as usize]);
-                push_pile(&self.st.hand[..self.st.hand_len as usize]);
-            }
-            SearchPos::Target => {
-                if playing != NONE16 && self.card_matches_search_form(playing, sidx) {
-                    out[n] = playing;
-                    n += 1;
-                }
-            }
-            SearchPos::RandomPool => unreachable!(),
-        }
-        n
-    }
-
     pub(super) fn card_in_search(&mut self, c: u16, sidx: u16) -> FR<bool> {
         let fm = self.fm();
         let sr = fm.searches[sidx as usize];
@@ -450,13 +373,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let _ = self.search_count_idx(sidx)?;
             return Ok(false);
         }
-        if self.overflow.is_some() && self.has_pool_overflow() {
-            return self.card_in_search_ov(c, sidx);
-        }
-        let mut cands = [0u16; MAX_CARDS];
-        let nc = self.collect_search_inline(sidx, false, &mut cands);
         if sr.limit <= 0 {
-            let found = cands[..nc].contains(&c);
+            let mut found = false;
+            let nc = self.visit_search_cards(sidx, false, |candidate| found |= candidate == c);
             if sr.order == SearchOrder::Random {
                 for _ in 0..nc {
                     self.next_key();
@@ -464,29 +383,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             return Ok(found);
         }
-        self.order_cards(&mut cands[..nc], sr.order);
-        let n = nc.min(sr.limit as usize);
-        Ok(cands[..n].contains(&c))
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn card_in_search_ov(&mut self, c: u16, sidx: u16) -> FR<bool> {
-        let sr = self.fm().searches[sidx as usize];
         let mut cands = SmallU16::new();
-        self.collect_search_candidates(sidx, false, &mut cands)?;
-        let nc = cands.len();
-        if sr.limit <= 0 {
-            let found = cands.as_slice().contains(&c);
-            if sr.order == SearchOrder::Random {
-                for _ in 0..nc {
-                    self.next_key();
-                }
-            }
-            return Ok(found);
-        }
+        self.visit_search_cards(sidx, false, |c| cands.push(c));
         self.order_cards(cands.as_mut_slice(), sr.order);
-        let n = nc.min(sr.limit as usize);
+        let n = cands.len().min(sr.limit as usize);
         Ok(cands.as_slice()[..n].contains(&c))
     }
 
@@ -496,6 +396,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if sr.is_fresh_pool {
             return self.collect_fresh_pool_candidates(sidx, upgrade_only, out);
         }
+        Ok(self.visit_search_cards(sidx, upgrade_only, |c| out.push(c)))
+    }
+
+    // Count and membership queries stream across any combination of piles. Only callers
+    // that need an ordered menu store handles, in a stack-first spillable buffer.
+    fn visit_search_cards(&mut self, sidx: u16, upgrade_only: bool, visit: impl FnMut(u16)) -> usize {
+        let sr = self.fm().searches[sidx as usize];
         if O::ENABLED
             && matches!(
                 sr.pos,
@@ -513,143 +420,54 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         {
             self.observer.on_deck_audit(crate::DECK_AUDIT_HAND_AFTER_DRAW);
         }
-        if self.has_pool_overflow() {
-            return self.collect_search_candidates_overflow(sidx, upgrade_only, out);
+        if let Some(p) = self.overflow.as_deref().and_then(|ov| ov.pools.as_ref()) {
+            self.visit_search_piles(sidx, sr.pos, upgrade_only, [&p.hand[..], &p.deck, &p.grave, &p.lost, &p.hold], visit)
+        } else {
+            let st = &self.st;
+            self.visit_search_piles(sidx, sr.pos, upgrade_only, [
+                &st.hand[..st.hand_len as usize], &st.deck[..st.deck_len as usize],
+                &st.grave[..st.grave_len as usize], &st.lost[..st.lost_len as usize],
+                &st.hold[..st.hold_len as usize],
+            ], visit)
         }
-        let push_pile = |pile: &[u8], out: &mut SmallU16| {
-            for &c8 in pile {
-                let c = c8 as u16;
-                if self.card_matches_search_form(c, sidx) {
-                    if upgrade_only && !self.can_temp_upgrade(c) {
-                        continue;
-                    }
-                    out.push(c);
-                }
-            }
-        };
-        let playing = self.playing_card();
-        match sr.pos {
-            SearchPos::Hand => push_pile(&self.st.hand[..self.st.hand_len as usize], out),
-            SearchPos::Deck => push_pile(&self.st.deck[..self.st.deck_len as usize], out),
-            SearchPos::Grave => push_pile(&self.st.grave[..self.st.grave_len as usize], out),
-            SearchPos::Hold => push_pile(&self.st.hold[..self.st.hold_len as usize], out),
-            SearchPos::Lost => push_pile(&self.st.lost[..self.st.lost_len as usize], out),
-            SearchPos::DeckAll => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
-                push_pile(&self.st.lost[..self.st.lost_len as usize], out);
-                push_pile(&self.st.hold[..self.st.hold_len as usize], out);
-                if playing != NONE16
-                    && !out.as_slice().contains(&playing)
-                    && self.card_matches_search_form(playing, sidx)
-                    && (!upgrade_only || self.can_temp_upgrade(playing))
-                {
-                    out.push(playing);
-                }
-            }
-            SearchPos::NotLost => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
-                push_pile(&self.st.hold[..self.st.hold_len as usize], out);
-                if playing != NONE16
-                    && self.card_matches_search_form(playing, sidx)
-                    && (!upgrade_only || self.can_temp_upgrade(playing))
-                {
-                    out.push(playing);
-                }
-            }
-            SearchPos::DeckGrave => {
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
-            }
-            SearchPos::HandGrave => {
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
-                push_pile(&self.st.grave[..self.st.grave_len as usize], out);
-            }
-            SearchPos::DeckHand => {
-                push_pile(&self.st.deck[..self.st.deck_len as usize], out);
-                push_pile(&self.st.hand[..self.st.hand_len as usize], out);
-            }
-            SearchPos::Target => {
-                if playing != NONE16 && self.card_matches_search_form(playing, sidx) {
-                    out.push(playing);
-                }
-            }
-            SearchPos::RandomPool => unreachable!(),
-        }
-        Ok(out.len())
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn collect_search_candidates_overflow(&self, sidx: u16, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
-        let sr = self.fm().searches[sidx as usize];
-        let p = self.overflow.as_deref().unwrap().pools.as_ref().unwrap();
-        let push_pile = |pile: &[u16], out: &mut SmallU16| {
-            for &c in pile {
-                if self.card_matches_search_form(c, sidx) {
-                    if upgrade_only && !self.can_temp_upgrade(c) {
-                        continue;
-                    }
-                    out.push(c);
-                }
+    fn visit_search_piles<T: Copy + Into<u16>>(&self, sidx: u16, pos: SearchPos, upgrade_only: bool,
+        [hand, deck, grave, lost, hold]: [&[T]; 5], mut visit: impl FnMut(u16),
+    ) -> usize {
+        let mut n = 0;
+        let mut consider = |c| {
+            if self.card_matches_search_form(c, sidx) && (!upgrade_only || self.can_temp_upgrade(c)) {
+                visit(c);
+                n += 1;
             }
         };
-        let playing = self.playing_card();
-        match sr.pos {
-            SearchPos::Hand => push_pile(&p.hand, out),
-            SearchPos::Deck => push_pile(&p.deck, out),
-            SearchPos::Grave => push_pile(&p.grave, out),
-            SearchPos::Hold => push_pile(&p.hold, out),
-            SearchPos::Lost => push_pile(&p.lost, out),
-            SearchPos::DeckAll => {
-                push_pile(&p.hand, out);
-                push_pile(&p.deck, out);
-                push_pile(&p.grave, out);
-                push_pile(&p.lost, out);
-                push_pile(&p.hold, out);
-                if playing != NONE16
-                    && !out.as_slice().contains(&playing)
-                    && self.card_matches_search_form(playing, sidx)
-                    && (!upgrade_only || self.can_temp_upgrade(playing))
-                {
-                    out.push(playing);
-                }
+        let mut pile = |cards: &[T]| {
+            for &c in cards {
+                consider(c.into());
             }
-            SearchPos::NotLost => {
-                push_pile(&p.hand, out);
-                push_pile(&p.deck, out);
-                push_pile(&p.grave, out);
-                push_pile(&p.hold, out);
-                if playing != NONE16
-                    && self.card_matches_search_form(playing, sidx)
-                    && (!upgrade_only || self.can_temp_upgrade(playing))
-                {
-                    out.push(playing);
-                }
-            }
-            SearchPos::DeckGrave => {
-                push_pile(&p.deck, out);
-                push_pile(&p.grave, out);
-            }
-            SearchPos::HandGrave => {
-                push_pile(&p.hand, out);
-                push_pile(&p.grave, out);
-            }
-            SearchPos::DeckHand => {
-                push_pile(&p.deck, out);
-                push_pile(&p.hand, out);
-            }
-            SearchPos::Target => {
-                if playing != NONE16 && self.card_matches_search_form(playing, sidx) {
-                    out.push(playing);
-                }
-            }
+        };
+        match pos {
+            SearchPos::Hand => pile(hand),
+            SearchPos::Deck => pile(deck),
+            SearchPos::Grave => pile(grave),
+            SearchPos::Hold => pile(hold),
+            SearchPos::Lost => pile(lost),
+            SearchPos::DeckAll => { pile(hand); pile(deck); pile(grave); pile(lost); pile(hold); }
+            SearchPos::NotLost => { pile(hand); pile(deck); pile(grave); pile(hold); }
+            SearchPos::DeckGrave => { pile(deck); pile(grave); }
+            SearchPos::HandGrave => { pile(hand); pile(grave); }
+            SearchPos::DeckHand => { pile(deck); pile(hand); }
+            SearchPos::Target => {}
             SearchPos::RandomPool => unreachable!(),
         }
-        Ok(out.len())
+        if matches!(pos, SearchPos::DeckAll | SearchPos::NotLost | SearchPos::Target) {
+            let c = self.playing_card();
+            if c != NONE16 && (pos == SearchPos::Target || !self.fm().form_id_str(self.card_ref(c).form_idx).is_empty()) {
+                consider(c);
+            }
+        }
+        n
     }
 
     #[cold]
@@ -701,11 +519,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 total += ent.copies as usize;
             }
             total
-        } else if self.overflow.is_some() && self.has_pool_overflow() {
-            self.search_count_ov(sidx)?
         } else {
-            let mut cands = [0u16; MAX_CARDS];
-            self.collect_search_inline(sidx, false, &mut cands)
+            self.visit_search_cards(sidx, false, |_| {})
         };
         if sr.order == SearchOrder::Random {
             for _ in 0..size {
@@ -717,13 +532,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         } else {
             size as i32
         })
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn search_count_ov(&mut self, sidx: u16) -> FR<usize> {
-        let mut cands = SmallU16::new();
-        self.collect_search_candidates(sidx, false, &mut cands)
     }
 
     pub(super) fn order_cards(&mut self, hits: &mut [u16], order: SearchOrder) {

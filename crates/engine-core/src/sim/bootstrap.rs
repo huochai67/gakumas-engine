@@ -504,28 +504,20 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let mut drinks_inline = [FastDrink::default(); MAX_DRINKS];
         let mut n_drinks_total = 0usize;
         for row in drink_rows {
-            let id = item_id(&row);
+            let drink = crate::Drink::new(row)?;
+            let id = drink.id();
             if let Some(pos) = round.drink_ids.iter().position(|d| d.as_ref() == id) {
                 if pos < MAX_DRINKS {
-                    drinks_inline[pos].uses = drinks_inline[pos].uses.saturating_add(1);
+                    drinks_inline[pos].uses += 1;
                 } else {
                     let ov = overflow.get_or_insert_with(|| Box::new(OverflowState::default()));
                     let d = &mut ov.extra_drinks[pos - MAX_DRINKS];
-                    d.uses = d.uses.saturating_add(1);
+                    d.uses += 1;
                 }
             } else {
-                let uses = if row["uses"].is_null() {
-                    1
-                } else {
-                    n(&row["uses"])
-                }
-                .clamp(0, 127) as i8;
+                let uses = drink.uses;
                 let span = fm_ref.drink_effects_map.get(id).copied().unwrap_or((0, 0));
-                let mut h: u64 = 0xcbf29ce484222325;
-                for &byte in id.as_bytes() {
-                    h ^= byte as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
+                let h = drink.id_hash();
                 let timing = master.drink_timing_class(id);
                 round.drink_ids.push(Arc::from(id));
                 if n_drinks_total < MAX_DRINKS {
@@ -652,7 +644,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             gimmick_turn_fired: 0,
             gimmick_uses: [-1; 16],
             turn_used_supports,
-            active_enchant: NONE8,
+            active_enchant: NONE16,
             playing: NONE8,
             effect_source_card: NONE8,
             deferred_aggressive: 0,
@@ -697,7 +689,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             force_play_len: 0,
             force_plays: [(0, 0); 16],
             pending_grows_len: 0,
-            pending_grows: [(0, 0); 16],
+            pending_grows: [(0, 0, false); 16],
             phase_masks: [0; PHASE_COUNT],
             watch_present: 0,
             n_enchants: 0,
@@ -1008,7 +1000,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         )?;
         let added_mods = arr(&row["addedGrows"]);
         let captured_ids = arr(&row["customizeGrowEffectIds"]);
-        let custom_lesson_already = b(&row["_customLessonModifierKey"]);
 
         let card_idx = (self.st.n_cards as usize)
             + self
@@ -1028,7 +1019,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
 
         let mut growth_enchant_override: Option<u16> = None;
-        fc.added_grow_count = added_mods.len().min(255) as u8;
+        fc.added_grow_count = added_mods.len().min(GROW_COUNT_MASK as usize) as u8;
+        if !ambiguous {
+            round.bind_intrinsic_lesson(&mut fc, &custom_mods, s(&row["_customLessonModifierKey"]),
+                n(&row["_customLessonValueAdd"]), n(&row["_customLessonHitAdd"]));
+        }
         if (!ambiguous && !custom_mods.is_empty())
             || !added_mods.is_empty()
             || !dynamic_ids.is_empty()
@@ -1044,10 +1039,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     let gk = GrowKind::parse(s(&m["growType"]));
                     let val = n(&m["value"]);
                     match gk {
-                        GrowKind::LessonAdd => {
-                            if !is_custom || !custom_lesson_already {
-                                fc.lesson_val_add = fc.lesson_val_add.saturating_add(val as i16);
-                            }
+                        GrowKind::LessonAdd if !is_custom => {
+                            fc.granted_lesson_value = fc.granted_lesson_value.saturating_add(val as i16);
                         }
                         GrowKind::LessonReduce
                         | GrowKind::LessonCountReduce
@@ -1063,10 +1056,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                                     .push((card_idx as u16, gidx));
                             }
                         }
-                        GrowKind::LessonCountAdd => {
-                            if !is_custom || !custom_lesson_already {
-                                fc.lesson_hit_add = fc.lesson_hit_add.saturating_add(val as i8);
-                            }
+                        GrowKind::LessonCountAdd if !is_custom => {
+                            fc.granted_lesson_hits = fc.granted_lesson_hits.saturating_add(val as i8);
                         }
                         GrowKind::CostReduce => {
                             if is_custom {
@@ -1157,31 +1148,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                         GrowKind::LessonDependAggressiveAdd => {
                             fc.dep_aggr_add = fc.dep_aggr_add.saturating_add(val as i16)
                         }
-                        GrowKind::ParamBuffTurnAdd => {
-                            fc.dur_param_delta = fc.dur_param_delta.saturating_add(val as i8)
-                        }
-                        GrowKind::ParamBuffTurnReduce => {
-                            fc.dur_param_delta = fc.dur_param_delta.saturating_sub(val as i8)
-                        }
-                        GrowKind::ParamBuffPtTurnAdd => {
-                            fc.dur_pt_delta = fc.dur_pt_delta.saturating_add(val as i8)
-                        }
-                        GrowKind::ParamBuffPtTurnReduce => {
-                            fc.dur_pt_delta = fc.dur_pt_delta.saturating_sub(val as i8)
-                        }
-                        GrowKind::StamDownTurnAdd => {
-                            fc.dur_stam_down_delta =
-                                fc.dur_stam_down_delta.saturating_add(val as i8)
-                        }
-                        GrowKind::StamDownTurnReduce => {
-                            fc.dur_stam_down_delta =
-                                fc.dur_stam_down_delta.saturating_sub(val as i8)
-                        }
-                        GrowKind::StamAddTurnAdd => {
-                            fc.dur_stam_add_delta = fc.dur_stam_add_delta.saturating_add(val as i8)
-                        }
-                        GrowKind::StamAddTurnReduce => {
-                            fc.dur_stam_add_delta = fc.dur_stam_add_delta.saturating_sub(val as i8)
+                        GrowKind::Duration(target, sign) => {
+                            fc.duration_profile = round.extend_duration(fc.duration_profile, target.modifier(sign, val));
                         }
                         GrowKind::PlayTriggerChange => {
                             let tid = s(&m["triggerId"]);
@@ -1215,7 +1183,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                                 }
                             }
                         }
-                        GrowKind::StatusEnchantAdd | GrowKind::BlockReduce | GrowKind::Other => {}
+                        GrowKind::LessonAdd | GrowKind::LessonCountAdd | GrowKind::StatusEnchantAdd
+                        | GrowKind::BlockReduce | GrowKind::Other => {}
                     }
                 }
             }
@@ -1580,7 +1549,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 let eidx = round.compile_inline_effect(&resolved_row, bctx.master, bctx.fm);
                 round.opening_enchant_effects.push(eidx);
             } else {
-                let eidx = round.push_unmodeled_inline_effect();
+                let eidx = round.push_unmodeled_inline_effect(format!("enchant {id} references unknown effect {eid}"));
                 round.opening_enchant_effects.push(eidx);
             }
         };
@@ -1950,7 +1919,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                         0
                     };
                     let phase_code = if phase == "turnEnd" { 1 } else { 0 };
-                    let at_turn = (self.st.turn + remaining) as i16;
+                    let at_turn = self.st.turn + remaining;
                     for id in ids {
                         let index = bctx.master.effect_index(id).ok_or_else(|| {
                             format!("native timer effect missing from master: {id}")
@@ -2389,19 +2358,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if start.is_null() {
             self.st.block = bctx.cfg.block;
             for item in arr(items) {
-                for effect in bctx.master.consumable_effect_views(item_id(item), false) {
-                    if !s(&effect.as_row()["effectType"]).contains("ExamStatusEnchant") {
-                        let eidx = if let Some(idx) = bctx.master.effect_index(effect.id()) {
-                            idx as u16
-                        } else {
-                            Arc::make_mut(&mut self.round)
-                                .compile_inline_effect(effect.as_row(), bctx.master, bctx.fm)
-                        };
-                        if let Err(e) = self.apply_effect_idx(eidx, NONE16) {
-                            return Err(self.fast_err_to_string(e));
-                        }
-                    }
-                }
+                self.apply_item(item_id(item), item, true).map_err(|e| self.fast_err_to_string(e))?;
             }
             for ph in [
                 PhaseKind::StartExamPlay,
@@ -2459,10 +2416,7 @@ impl SimCore<AuditObserver, HistoryReplaySelect> {
                 return Err(self.fast_err_to_string(e));
             }
         }
-        let slot = (0..self.drinks_len())
-            .find(|&i| self.drink_id(i) == id && self.drink_uses(i) > 0)
-            .ok_or_else(|| format!("drink unavailable: {id}"))?;
-        match self.use_drink(slot) {
+        match self.use_drink_id(id) {
             Ok(()) | Err(FastErr::ScoreLimit) => Ok(()),
             Err(e) => Err(self.fast_err_to_string(e)),
         }
@@ -2540,21 +2494,13 @@ impl SimCore<AuditObserver, HistoryReplaySelect> {
             }
             "end" => {
                 let automatic = b(&command["automatic"]);
-                match self.end_turn(automatic, !automatic) {
+                match self.end_turn(automatic, command["automatic"].as_bool() == Some(false)) {
                     Ok(()) | Err(FastErr::ScoreLimit) => Ok(()),
                     Err(e) => Err(self.fast_err_to_string(e)),
                 }
             }
-            "drink" => {
-                let id = s(&command["id"]);
-                let slot = (0..self.drinks_len())
-                    .find(|&i| self.drink_id(i) == id && self.drink_uses(i) > 0)
-                    .ok_or_else(|| format!("drink unavailable: {id}"))?;
-                match self.use_drink(slot) {
-                    Ok(()) | Err(FastErr::ScoreLimit) => Ok(()),
-                    Err(e) => Err(self.fast_err_to_string(e)),
-                }
-            }
+            "drink" => self.use_drink_id(s(&command["id"])).map_err(|e| self.fast_err_to_string(e)),
+            "item" => self.use_item_wire(s(&command["id"]), command).map_err(|e| self.fast_err_to_string(e)),
             "finalize" => {
                 self.observer.finalize_native_created_identity();
                 Ok(())

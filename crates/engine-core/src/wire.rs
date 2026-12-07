@@ -10,15 +10,16 @@ use crate::enchant_state::{
     phase_name, EffectBinding, EnchantEffect, EnchantRule, Scheduled, ScheduledPhase, TriggerClause,
 };
 use crate::sim::exec::FastErr;
-use crate::sim::master::{PhaseKind, NONE16, NONE8};
-use crate::sim::observer::{AuditCardMeta, AuditObserver, AuditProbe, NativeCreatedEntry};
+use crate::sim::master::{PhaseKind, NONE16};
+use crate::sim::observer::{AuditCardMeta, AuditObserver, NativeCreatedEntry};
+use crate::model::WireOverlay;
 use crate::sim::select::{
     ExplicitQueueSelect, HistoryReplaySelect, SelectDriver, SilentHostedSelect, WireSelectMode,
 };
 use crate::sim::state::{
-    FastEnchant, SimCore, CARD_ENCORE_REG, CARD_HOLD_RELEASE, ENC_CARD_PROVIDED, ENC_DEAD,
+    SimCore, CARD_ENCORE_REG, CARD_HOLD_RELEASE, ENC_CARD_PROVIDED, ENC_DEAD,
     ENC_ENCORE, ENC_FROM_DRINK, ENC_FROM_ITEM, ENC_IS_OPENING, ENC_PENDING, LAYER_TICK_ON_GRANT,
-    LAYER_USES_TRUTHY, MAX_ENCHANTS, MAX_LAYERS, MAX_SCHED,
+    LAYER_USES_TRUTHY, MAX_SCHED,
 };
 use crate::master_views::{
     clauses, grow_type, has_text, initial_card_check, resolve_enchant_effect, EnchantOptions,
@@ -27,21 +28,12 @@ use crate::master_views::{
 use crate::replay::{ChoicesByPlay, History};
 use crate::status::Kind as StatusKind;
 use crate::{
-    arr, b, data, n, refs, s, tail, Attr, Card, CardCosts, Cell, Enchant, Engine, Stance, Status,
-    StatusList, C, R,
+    Attr, C, Card, CardCosts, Cell, Enchant, Engine, Master, R, Stance, Status, StatusList, arr, b, data, n, refs, s, tail,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) type WireSim = SimCore<AuditObserver, WireSelectMode>;
-
-/// Cold wire-only metadata overlay owned strictly outside `FastState` / `SimCore`.
-/// Preserves lossless wire diagnostics and non-rule residual attachments across `SimCore` steps.
-#[derive(Clone, Default)]
-#[allow(dead_code)]
-pub(crate) struct WireOverlay {
-    pub(crate) unknown_statuses: Vec<Status>,
-}
 
 fn build_audit_observer(e: &Engine) -> AuditObserver {
     let mut obs = AuditObserver::default();
@@ -53,7 +45,7 @@ fn build_audit_observer(e: &Engine) -> AuditObserver {
             .map(|row| NativeCreatedEntry {
                 id: Arc::from(s(&row["id"])),
                 upgrade_count: n(&row["upgradeCount"]),
-                guid: b(&row["guid"]).then(|| Arc::from(s(&row["guid"]))),
+                guid: row["guid"].clone(),
                 first_seq: row["firstSeq"].clone(),
             })
             .collect(),
@@ -83,11 +75,6 @@ fn build_audit_observer(e: &Engine) -> AuditObserver {
     obs.deck_audit = e.x.deck_audit;
     obs.in_support_upgrade_roll = e.x.in_support_upgrade_roll;
     for card in &e.cards {
-        let guid = card
-            .guid_cell()
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(Arc::from);
         let dynamic_grow_ids = card
             .dynamic_ids()
             .iter()
@@ -99,7 +86,9 @@ fn build_audit_observer(e: &Engine) -> AuditObserver {
             .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(Arc::from))
             .collect();
         obs.card_meta.push(AuditCardMeta {
-            guid,
+            guid: card.guid_cell(),
+            generated: None,
+            support_reverted: false,
             fixed_deck_order: card.fixed_deck_order(),
             uid: card.has_uid().then(|| card.uid_val() as u32).unwrap_or(0),
             entry_grows,
@@ -109,9 +98,11 @@ fn build_audit_observer(e: &Engine) -> AuditObserver {
     obs
 }
 
-fn build_wire_selector(e: &mut Engine, force_history: bool) -> WireSelectMode {
-    if e.x.history_actions.recorded()
-        || force_history
+fn build_wire_selector(e: &mut Engine) -> R<WireSelectMode> {
+    // Do not consume caller choices when the board itself cannot execute yet.
+    e.prepare_wire_sim().as_ref().map_err(|err| err.to_string())?;
+    let choices = e.take_selectors();
+    Ok(if e.x.history_actions.recorded()
         || e.x.move_targets.is_some()
         || e.x.hold_release_targets.is_some()
         || e.x.choices_by_play.enabled()
@@ -123,48 +114,25 @@ fn build_wire_selector(e: &mut Engine, force_history: bool) -> WireSelectMode {
             choices_by_play: e.x.choices_by_play.clone(),
             move_targets: e.x.move_targets.clone(),
             hold_release_targets: e.x.hold_release_targets.clone(),
+            explicit: choices.map(ExplicitQueueSelect::new).unwrap_or_default(),
             last_error: None,
         })
-    } else if let Some(choices) = e.take_selectors() {
-        let mut sel = ExplicitQueueSelect::default();
-        sel.set_choices(choices);
-        WireSelectMode::Explicit(sel)
+    } else if let Some(choices) = choices {
+        WireSelectMode::Explicit(ExplicitQueueSelect::new(choices))
     } else {
         WireSelectMode::Auto
-    }
-}
-
-pub(crate) fn build_wire_sim(e: &Engine, sel: WireSelectMode) -> R<WireSim> {
-    let obs = build_audit_observer(e);
-    let mut sim = WireSim::try_from_engine_with(e, obs, sel)?;
-    if e.strict {
-        Arc::make_mut(&mut sim.round).strict = true;
-    }
-    Ok(sim)
-}
-
-fn audit_probe_to_cell(probe: &AuditProbe, master: &crate::Master) -> Cell {
-    let played_guid = probe
-        .played_guid
-        .as_ref()
-        .map_or(Cell::Null, |g| Cell::String(Arc::clone(g)));
-    let effect_states = Cell::array(
-        probe
-            .effect_states
-            .iter()
-            .map(|opt| opt.as_ref().map_or(Cell::Null, |f| f.to_cell(master)))
-            .collect(),
-    );
-    data!({
-        "turn": probe.turn,
-        "ordinal": probe.ordinal,
-        "playedGuid": played_guid,
-        "after": probe.after.to_cell(master),
-        "effectStates": effect_states,
     })
 }
 
-fn sim_cards_len(sim: &WireSim) -> usize {
+fn import_wire_sim(e: &Engine) -> R<WireSim> {
+    let mut observer = build_audit_observer(e);
+    // Typed probes are enabled by default for direct corpus replay, not for
+    // ordinary wire sessions. Detailed probes are scoped to audited transitions.
+    observer.disable_probes();
+    WireSim::try_from_engine_with(e, observer, WireSelectMode::Auto)
+}
+
+fn sim_cards_len<S: SelectDriver>(sim: &SimCore<AuditObserver, S>) -> usize {
     sim.st.n_cards as usize
         + sim
             .overflow
@@ -172,53 +140,7 @@ fn sim_cards_len(sim: &WireSim) -> usize {
             .map_or(0, |ov| ov.extra_cards.len())
 }
 
-fn sim_layer_count(sim: &WireSim) -> usize {
-    sim.st.n_layers as usize
-        + sim
-            .overflow
-            .as_deref()
-            .map_or(0, |ov| ov.extra_layers.len())
-}
-
-fn sim_layer_at(sim: &WireSim, idx: usize) -> &crate::sim::state::FastLayer {
-    if idx < MAX_LAYERS {
-        &sim.st.layers[idx]
-    } else {
-        &sim.overflow.as_deref().unwrap().extra_layers[idx - MAX_LAYERS]
-    }
-}
-
-fn sim_enchant_count(sim: &WireSim) -> usize {
-    sim.st.n_enchants as usize
-        + sim
-            .overflow
-            .as_deref()
-            .map_or(0, |ov| ov.extra_enchants.len())
-}
-
-fn sim_enchant_at(sim: &WireSim, idx: usize) -> &FastEnchant {
-    if idx < MAX_ENCHANTS {
-        &sim.st.enchants[idx]
-    } else {
-        &sim.overflow.as_deref().unwrap().extra_enchants[idx - MAX_ENCHANTS]
-    }
-}
-
-fn sim_enchant_owner(sim: &WireSim, ei: usize, fe: &FastEnchant) -> Option<C> {
-    if fe.owner_card != NONE8 {
-        Some(fe.owner_card as usize)
-    } else {
-        sim.overflow.as_deref().and_then(|ov| {
-            ov.enchant_owners_ov
-                .iter()
-                .rev()
-                .find(|&&(idx, _)| idx == ei)
-                .map(|&(_, c)| c as usize)
-        })
-    }
-}
-
-fn sim_sched_count(sim: &WireSim) -> usize {
+fn sim_sched_count<S: SelectDriver>(sim: &SimCore<AuditObserver, S>) -> usize {
     sim.st.n_sched as usize
         + sim
             .overflow
@@ -226,7 +148,7 @@ fn sim_sched_count(sim: &WireSim) -> usize {
             .map_or(0, |ov| ov.extra_sched.len())
 }
 
-fn sim_sched_at(sim: &WireSim, idx: usize) -> &crate::sim::state::FastSched {
+fn sim_sched_at<S: SelectDriver>(sim: &SimCore<AuditObserver, S>, idx: usize) -> &crate::sim::state::FastSched {
     if idx < MAX_SCHED {
         &sim.st.sched[idx]
     } else {
@@ -234,45 +156,131 @@ fn sim_sched_at(sim: &WireSim, idx: usize) -> &crate::sim::state::FastSched {
     }
 }
 
-fn sync_scalar_status(
-    rows: &mut Vec<Status>,
-    prior: &[Status],
-    kind: StatusKind,
-    val: i32,
-    default_turns: i32,
-    grant_turn: i16,
-    tick_on_grant: bool,
-) {
-    if val == 0 {
-        return;
+fn write_counter(rows: &mut StatusList, kind: &str, value: i32, turns: i32, grant: i32) {
+    let mut old = 0;
+    let mut date = None;
+    rows.update_kind(kind, |rows| {
+        for row in rows.iter_mut().filter(|row| row.is_kind(kind)) {
+            old = row.value();
+            date = row.granted_turn_i64();
+            row.set_value(0);
+        }
+        if value > 0 && old <= 0 {
+            date = Some(i64::from(grant));
+        }
+        rows.push(Status::new(kind, kind, value, turns, date));
+    });
+}
+
+impl crate::sim::observer::WireStatuses {
+    fn capture(rows: &StatusList) -> Self {
+        let layers = rows.iter().enumerate().filter_map(|(i, r)| {
+            let k = StatusKind::parse(r.kind())?;
+            (!matches!(k, StatusKind::review | StatusKind::concentration | StatusKind::enthusiastic
+                | StatusKind::playableValueAdd)).then_some(i)
+        }).collect();
+        Self { rows: rows.clone(), layers }
     }
-    if let Some(prev) = prior.iter().find(|r| r.is_k(kind)) {
-        let mut s = prev.clone();
-        if s.value() != val {
-            s.set_value(val);
+
+    pub(crate) fn counter(&mut self, kind: StatusKind, value: i32, grant: i32) {
+        write_counter(&mut self.rows, kind.name(), value, 999, grant);
+    }
+
+    pub(crate) fn add_layer(&mut self, l: crate::sim::state::FastLayer, master: &Master, item: bool, early: bool) {
+        let kind = StatusKind::from_u8(l.kind).unwrap();
+        let search = (l.search_idx != NONE16).then(|| master.search_id_arc(l.search_idx as usize)).flatten();
+        let mut row = Status::from_fast_layer(kind, l.value, i32::from(l.turns), i32::from(l.grant_turn),
+            l.flags & LAYER_TICK_ON_GRANT != 0 && (!item || early), i32::from(l.uses), i32::from(l.used),
+            l.flags & LAYER_USES_TRUTHY != 0, search);
+        row.set_granted_turn_i64(i64::from(l.grant_turn));
+        if item { row.mark_item_grant(); }
+        self.layers.push(self.rows.len());
+        self.rows.push(row);
+    }
+
+    pub(crate) fn remove_layer(&mut self, layer: usize) {
+        self.rows.remove(self.layers.remove(layer));
+        for index in &mut self.layers[layer..] { *index -= 1; }
+    }
+
+    fn retain_cold(&mut self, mut keep: impl FnMut(&mut Status) -> bool) {
+        let mut layer = self.layers.iter_mut().peekable();
+        let (mut index, mut removed) = (0, 0);
+        self.rows.retain_mut(|row| {
+            let retain = if layer.peek().is_some_and(|n| **n == index) {
+                *layer.next().unwrap() -= removed;
+                true
+            } else {
+                keep(row)
+            };
+            index += 1;
+            removed += usize::from(!retain);
+            retain
+        });
+    }
+
+    pub(crate) fn tick(&mut self, turn: i32) {
+        self.retain_cold(|row| {
+            if row.ticks_on_grant() || row.granted_turn() != turn { row.set_turns(row.turns() - 1); }
+            row.turns() > 0
+        });
+    }
+
+    pub(crate) fn reset_aggressive(&mut self) {
+        self.rows.update_k(StatusKind::enthusiastic, |rows| {
+            for row in rows.iter_mut().filter(|r| r.is_k(StatusKind::enthusiastic)) { row.set_value(0); }
+        });
+    }
+
+    pub(crate) fn add_playable(&mut self, add: i32, turn: i32, early: bool) {
+        let k = StatusKind::playableValueAdd;
+        if let Some(i) = self.rows.iter().position(|r| r.is_k(k) && r.value() > 0) {
+            let row = &mut self.rows[i];
+            row.set_value(row.value() + add);
+        } else if add > 0 {
+            let mut row = Status::new_k(k, add, 1, Some(i64::from(turn)));
+            if early { row.mark_turn_start(); }
+            if let Some(i) = self.rows.iter().position(|r| r.is_k(k)) { self.rows[i] = row; }
+            else { self.rows.push(row); }
         }
-        if grant_turn > 0 && s.granted_turn_i64() != Some(i64::from(grant_turn)) {
-            s.set_granted_turn_i64(i64::from(grant_turn));
+    }
+
+    pub(crate) fn spend_playable(&mut self) {
+        let k = StatusKind::playableValueAdd;
+        if let Some(i) = self.rows.iter().rposition(|r| r.is_k(k) && r.value() > 0) {
+            let row = &mut self.rows[i];
+            row.set_value(row.value() - 1);
+            self.retain_cold(|r| !r.is_k(k) || r.value() > 0);
         }
-        if tick_on_grant && !s.ticks_on_grant() {
-            s.mark_turn_start();
+    }
+
+    fn project<S: SelectDriver>(&self, sim: &SimCore<AuditObserver, S>) -> StatusList {
+        let mut rows = self.rows.clone();
+        for (li, &i) in self.layers.iter().enumerate() {
+            let fl = sim.layer_ref(li);
+            let row = &rows[i];
+            if row.value() != fl.value { rows[i].set_value(fl.value); }
+            if rows[i].turns() != i32::from(fl.turns) { rows[i].set_turns(i32::from(fl.turns)); }
+            if rows[i].used() != i32::from(fl.used) { rows[i].set_used(i32::from(fl.used)); }
+            if rows[i].uses() != i32::from(fl.uses) { rows[i].set_uses(i64::from(fl.uses)); }
+            let kind = StatusKind::from_u8(fl.kind).unwrap();
+            if !rows[i].is_k(kind) { rows[i].set_projected_kind(kind); }
         }
-        rows.push(s);
-    } else {
-        let mut s = Status::new_k(
-            kind,
-            val,
-            default_turns,
-            (grant_turn > 0).then_some(i64::from(grant_turn)),
-        );
-        if tick_on_grant {
-            s.mark_turn_start();
-        }
-        rows.push(s);
+        rows
     }
 }
 
-pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
+fn granted_operand(master: &Master, id: &Arc<str>, self_grant: bool) -> Cell {
+    if self_grant {
+        let g = master.row("ProduceCardGrowEffect", id);
+        data!({"growType": g["effectType"], "value": n(&g["value"]), "effectId": ""})
+    } else {
+        let g = master.grow(id);
+        data!({"growEffectId": Cell::String(Arc::clone(id)), "growType": g["growType"], "value": n(&g["value"]), "effectId": ""})
+    }
+}
+
+fn project_state<S: SelectDriver>(sim: &SimCore<AuditObserver, S>, e: &mut WireOverlay) {
     let fm = sim.fm();
 
     // 1. Scalars
@@ -361,34 +369,37 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
     let new_cards_len = sim_cards_len(sim);
     for ci in old_cards_len..new_cards_len {
         let fc = *sim.card_ref(ci as u16);
-        let mut card = if let Some(&(src, _)) = sim
-            .observer
-            .dup_sources
-            .iter()
+        let meta = sim.observer.meta(ci as u16);
+        let generated = meta.and_then(|m| m.generated);
+        let source = sim.observer.dup_sources.iter()
             .find(|&&(_, dst)| dst as usize == ci)
-        {
-            if (src as usize) < e.cards.len() {
-                e.cards[src as usize].duplicate()
-            } else {
-                Card::fresh(
-                    Arc::clone(&fm.form_ids[fc.form_idx as usize]),
-                    fc.up as i32,
-                )
-            }
+            .map(|&(src, _)| src as usize);
+        let mut card = if let Some(src) = source {
+            e.cards[src].duplicate()
+        } else if let Some((fi, true)) = generated {
+            let fi = fi as usize;
+            Card::created(Arc::clone(&fm.form_ids[fi]), e.master.form_upgrade_at(fi), e.master.form_row(fi))
         } else {
             Card::fresh(
                 Arc::clone(&fm.form_ids[fc.form_idx as usize]),
                 fc.up as i32,
             )
         };
+        if let Some((fi, false)) = generated {
+            let fi = fi as usize;
+            if card.has_support_upgrades() {
+                card.clear_support_upgrades(e.master.form_upgrade_at(fi));
+            }
+            card.fill_copy_defaults(e.master.form_row(fi));
+        }
         if fc.cust_count != 0 && card.customize_count() != fc.cust_count as i32 {
             card.set_customize_count(fc.cust_count as i32);
         }
-        if let Some(meta) = sim.observer.meta(ci as u16) {
-            if let Some(ref g) = meta.guid {
-                card.set_guid_arc(Arc::clone(g));
+        if let Some(meta) = meta {
+            if b(&meta.guid) {
+                card.set_guid(meta.guid.clone());
             }
-            if meta.fixed_deck_order != 0 {
+            if source.is_none() && meta.fixed_deck_order != 0 {
                 card.set_fixed_deck_order(meta.fixed_deck_order);
             }
             if meta.uid != 0 {
@@ -420,6 +431,13 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
             cur.base_upgrade_count().is_some()
         };
         let eff_lvl_diff = cur.effect_levels() != fc.effect_levels as i32;
+        let normalize = fc.base_up < 0 && fc.effect_levels == 0 && !cur.support_normalized()
+            && sim.observer.meta(ci as u16).is_some_and(|m| m.support_reverted);
+        let intrinsic = (fc.added_grow_count & crate::sim::state::GROW_CUSTOM_LESSON_UNAPPLIED == 0)
+            .then(|| sim.round.intrinsic_lessons.get(fc.intrinsic_lesson as usize)).flatten()
+            .filter(|p| cur.custom_lesson_key() != Some(p.key.as_ref()));
+        let lesson_diff = intrinsic.is_some() || cur.lesson_value_add() != i32::from(fc.lesson_val_add)
+            || cur.lesson_hit_add() != i32::from(fc.lesson_hit_add);
         let move_diff = fc.move_used_turn >= 0
             && cur.move_effect_used_turn() != Some(i64::from(fc.move_used_turn));
         let hr = (fc.flags & CARD_HOLD_RELEASE) != 0;
@@ -459,9 +477,18 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
         } else {
             None
         };
-        if up_diff || base_up_diff || eff_lvl_diff || move_diff || hr_diff || enc_diff || ge_diff || sup_diff {
+        if normalize || up_diff || base_up_diff || eff_lvl_diff || move_diff || hr_diff || enc_diff || ge_diff || sup_diff || lesson_diff {
             let cm = e.card_mut(ci);
-            if fc.base_up < 0 && cm.base_upgrade_count().is_some() {
+            if let Some(p) = intrinsic {
+                cm.set_custom_lesson(Arc::clone(&p.key), p.value, p.hits);
+            }
+            if cm.lesson_value_add() != i32::from(fc.lesson_val_add) {
+                cm.add_lesson_value(i32::from(fc.lesson_val_add) - cm.lesson_value_add());
+            }
+            if cm.lesson_hit_add() != i32::from(fc.lesson_hit_add) {
+                cm.add_lesson_hits(i32::from(fc.lesson_hit_add) - cm.lesson_hit_add());
+            }
+            if normalize || (fc.base_up < 0 && cm.base_upgrade_count().is_some()) {
                 cm.clear_support_upgrades(fc.up as i32);
             } else {
                 if up_diff {
@@ -511,148 +538,25 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
             }
         }
     }
-    for &(c, gid) in &sim.observer.applied_grows {
+    for &(c, gid, self_grant) in &sim.observer.applied_grows {
         let ci = c as usize;
         if ci < e.cards.len() {
             if let Some(id_arc) = fm.grow_id_strs.get(gid as usize) {
-                let g = e.master.grow(id_arc);
-                let operand = if !g.is_null() && !g["growType"].is_null() {
-                    let mut op = g.clone();
-                    if let Some(obj) = op.as_object_mut() {
-                        if obj.get("growEffectId").is_none_or(|v| v.is_null()) {
-                            obj.insert("growEffectId".to_owned(), Cell::String(Arc::clone(id_arc)));
-                        }
-                    }
-                    op
-                } else {
-                    data!({
-                        "growEffectId": Cell::String(Arc::clone(id_arc)),
-                        "growType": g["growType"].clone(),
-                        "value": n(&g["value"]),
-                        "effectId": "",
-                    })
-                };
+                let operand = granted_operand(&e.master, id_arc, self_grant);
                 e.card_mut(ci).push_added_grow(operand);
             }
         }
     }
 
-    // 5. Statuses (preserve unknown kinds + match existing rows to retain wire_extras / grant flags)
-    let prior_rows: Vec<Status> = e.statuses.iter().cloned().collect();
-    let mut next_rows: Vec<Status> = Vec::with_capacity(prior_rows.len() + 8);
-    // Preserve unknown-kind rows verbatim
-    for row in &prior_rows {
-        if StatusKind::parse(row.kind()).is_none() {
-            next_rows.push(row.clone());
-        }
-    }
-    sync_scalar_status(
-        &mut next_rows,
-        &prior_rows,
-        StatusKind::concentration,
-        sim.st.concentration,
-        999,
-        0,
-        false,
-    );
-    sync_scalar_status(
-        &mut next_rows,
-        &prior_rows,
-        StatusKind::review,
-        sim.st.review,
-        999,
-        sim.st.review_grant_turn,
-        false,
-    );
-    sync_scalar_status(
-        &mut next_rows,
-        &prior_rows,
-        StatusKind::enthusiastic,
-        sim.st.aggressive,
-        999,
-        0,
-        false,
-    );
-    sync_scalar_status(
-        &mut next_rows,
-        &prior_rows,
-        StatusKind::playableValueAdd,
-        sim.st.playable_add as i32,
-        1,
-        sim.st.playable_add_grant,
-        sim.st.playable_add_tick,
-    );
-
-    let mut used_prior = vec![false; prior_rows.len()];
-    let nl = sim_layer_count(sim);
-    for li in 0..nl {
-        let fl = sim_layer_at(sim, li);
-        let Some(kind) = StatusKind::from_u8(fl.kind) else {
-            continue;
-        };
-        let search_arc = (fl.search_idx != NONE16)
-            .then(|| e.master.search_id_arc(fl.search_idx as usize))
-            .flatten();
-        let search_str = search_arc.as_deref().unwrap_or("");
-        let tick = (fl.flags & LAYER_TICK_ON_GRANT) != 0;
-        let uses_truthy = (fl.flags & LAYER_USES_TRUTHY) != 0;
-
-        // Try to match an unused prior row of the same (kind, search_id, grant_turn, ticks_on_grant)
-        // to preserve wire_extras / itemGrant / snapshot flags without leaking tick flags.
-        let matched_idx = prior_rows.iter().enumerate().position(|(pi, r)| {
-            !used_prior[pi]
-                && r.is_k(kind)
-                && r.search_id() == search_str
-                && r.ticks_on_grant() == tick
-                && (fl.grant_turn <= 0 || r.granted_turn() == fl.grant_turn as i32)
-        });
-        if let Some(pi) = matched_idx {
-            used_prior[pi] = true;
-            let mut row = prior_rows[pi].clone();
-            if row.value() != fl.value {
-                row.set_value(fl.value);
-            }
-            if row.turns() != fl.turns as i32 {
-                row.set_turns(fl.turns as i32);
-            }
-            if fl.grant_turn > 0 && row.granted_turn_i64() != Some(i64::from(fl.grant_turn)) {
-                row.set_granted_turn_i64(i64::from(fl.grant_turn));
-            }
-            if tick && !row.ticks_on_grant() {
-                row.mark_turn_start();
-            }
-            if row.uses() != fl.uses as i32 || (uses_truthy && !row.uses_truthy()) {
-                row.set_uses(i64::from(fl.uses));
-            }
-            if row.used() != fl.used as i32 {
-                row.set_used(fl.used as i32);
-            }
-            next_rows.push(row);
-        } else {
-            next_rows.push(Status::from_fast_layer(
-                kind,
-                fl.value,
-                fl.turns as i32,
-                fl.grant_turn as i32,
-                tick,
-                fl.uses as i32,
-                fl.used as i32,
-                uses_truthy,
-                search_arc,
-            ));
-        }
-    }
-    let mut new_statuses = StatusList::default();
-    for row in next_rows {
-        new_statuses.push(row);
-    }
-    e.statuses = new_statuses;
+    // Scalar rows are historical writes, not a unique row per counter. Their
+    // position among timed layers and individual grant clocks are observable.
+    e.statuses = sim.observer.statuses.as_ref().unwrap().project(sim);
 
     // 6. Enchantments (update existing slots in-place; register newly appended runtime enchants)
     let old_ench_len = e.enchantments.len();
-    let new_ench_len = sim_enchant_count(sim);
+    let new_ench_len = sim.enchant_count();
     for ei in 0..old_ench_len.min(new_ench_len) {
-        let fe = sim_enchant_at(sim, ei);
+        let fe = sim.enchant_ref(ei);
         if (fe.flags & ENC_DEAD) != 0 {
             if !e.enchantments[ei].is_null() {
                 e.enchantments[ei].take();
@@ -687,7 +591,7 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
         }
     }
     for ei in old_ench_len..new_ench_len {
-        let fe = sim_enchant_at(sim, ei);
+        let fe = sim.enchant_ref(ei);
         if (fe.flags & ENC_DEAD) != 0 {
             e.enchantments.push(crate::Enchant::default());
             continue;
@@ -704,13 +608,13 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
                 .map(|s| s.as_ref())
                 .unwrap_or("")
         };
-        let owner = sim_enchant_owner(sim, ei, fe);
+        let owner = sim.enchant_owner(ei);
         let has_expiry = fe.expires_turn != i16::MAX;
         let opts = EnchantOptions {
             from_item: (fe.flags & ENC_FROM_ITEM) != 0,
             from_drink: (fe.flags & ENC_FROM_DRINK) != 0,
             charges: (fe.charges >= 0).then_some(fe.charges as i32),
-            card: owner,
+            card: (owner != NONE16).then_some(owner as usize),
             card_provided: (fe.flags & ENC_CARD_PROVIDED) != 0,
             encore: (fe.flags & ENC_ENCORE) != 0,
             effect_turn: if has_expiry { 1 } else { 0 },
@@ -751,13 +655,24 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
         let fs = sim_sched_at(sim, si);
         let phase_is_end = fs.phase == 1;
         let eff_idx = fs.effect_idx as usize;
-        let is_inline = (eff_idx as u16 & crate::sim::master::EFF_INLINE_BIT) != 0;
+        let source = match fs.src {
+            1 => Some("item"),
+            2 => Some("gimmick"),
+            3 => Some("drink"),
+            4 => Some("card"),
+            5 => Some("enchant"),
+            _ => None,
+        };
+        let inline_row = (fs.effect_idx & crate::sim::master::EFF_INLINE_BIT != 0)
+            .then(|| sim.round.inline_effect_rows[(fs.effect_idx & !crate::sim::master::EFF_INLINE_BIT) as usize].as_ref().ok())
+            .flatten();
         let matched = prev_sched.iter().enumerate().position(|(pi, sc)| {
             !used_sched[pi]
                 && sc.at == fs.at_turn as i32
+                && sc.source.as_deref() == source
                 && matches!(sc.phase, ScheduledPhase::End) == phase_is_end
-                && if is_inline {
-                    matches!(sc.effect, EffectBinding::Inline(_))
+                && if let Some(row) = inline_row {
+                    matches!(&sc.effect, EffectBinding::Inline(e) if &e.row == row)
                 } else {
                     matches!(sc.effect, EffectBinding::Master(m) if m == eff_idx)
                 }
@@ -771,14 +686,9 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
             } else {
                 ScheduledPhase::Start
             };
-            let source = match fs.src {
-                1 => Some(Arc::from("item")),
-                2 => Some(Arc::from("gimmick")),
-                3 => Some(Arc::from("drink")),
-                4 => Some(Arc::from("card")),
-                _ => None,
-            };
-            let binding = if eff_idx < e.master.effects_len() {
+            let binding = if let Some(row) = inline_row {
+                EffectBinding::inline(row.clone())
+            } else if eff_idx < e.master.effects_len() {
                 EffectBinding::Master(eff_idx)
             } else {
                 continue;
@@ -787,21 +697,18 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
                 at: fs.at_turn as i32,
                 phase,
                 effect: binding,
-                source,
+                source: source.map(Arc::from),
             });
         }
     }
 
     // 8. Played, probes, unsupported, context & selector state
     e.played.extend(sim.observer.played_detail.iter().cloned());
-    if e.audit && !sim.observer.probes.is_empty() {
-        for probe in &sim.observer.probes {
-            e.probes.push(audit_probe_to_cell(probe, &e.master));
-        }
-    }
     if !sim.observer.unsupported.is_empty() {
         e.unsupported.extend(sim.observer.unsupported.iter().cloned());
     }
+    e.x.unsupported_items.extend(sim.observer.unsupported_items.iter().cloned());
+    e.x.unsupported_drinks.extend(sim.observer.unsupported_drinks.iter().cloned());
     e.x.deck_audit = sim.observer.deck_audit;
     e.x.auto_ended = sim.st.auto_ended;
     e.x.deferred_aggressive = sim.st.deferred_aggressive;
@@ -885,89 +792,163 @@ pub(crate) fn sync_engine_from_sim(sim: &WireSim, e: &mut Engine) {
     }
     e.x.pending_grows.clear();
     for i in 0..sim.st.pending_grows_len as usize {
-        let (c, gidx) = sim.st.pending_grows[i];
+        let (c, gidx, self_grant) = sim.st.pending_grows[i];
         if let Some(id_arc) = fm.grow_id_strs.get(gidx as usize) {
             e.x.pending_grows
-                .push((c as usize, e.master.grow(id_arc).clone()));
+                .push((c as usize, granted_operand(&e.master, id_arc, self_grant)));
         }
     }
     if let Some(ov) = sim.overflow.as_deref() {
-        for &(c, gidx) in &ov.extra_pending_grows {
+        for &(c, gidx, self_grant) in &ov.extra_pending_grows {
             if let Some(id_arc) = fm.grow_id_strs.get(gidx as usize) {
                 e.x.pending_grows
-                    .push((c as usize, e.master.grow(id_arc).clone()));
+                    .push((c as usize, granted_operand(&e.master, id_arc, self_grant)));
             }
         }
     }
 
-    // Sync HistoryReplaySelect state back to e.x
-    if let WireSelectMode::History(ref h) = sim.selector {
-        e.x.history_actions = h.history_actions.clone();
-        e.x.native_history_cursor = h.history_cursor;
-        e.x.native_history_ended = h.history_ended;
-        e.x.choices_by_play = h.choices_by_play.clone();
-        e.x.move_targets = h.move_targets.clone();
-        e.x.hold_release_targets = h.hold_release_targets.clone();
+    if let Some(cursor) = sim.selector.native_history_cursor() {
+        e.x.native_history_cursor = cursor;
     }
 }
 
-fn finish_wire_result(sim: &mut WireSim, e: &mut Engine, res: Result<(), FastErr>) -> R {
-    match res {
-        Ok(()) | Err(FastErr::ScoreLimit) => {
-            if let Err(err) = sim.selector.verify_choices() {
-                let msg = sim.fast_err_to_string(err);
-                sync_engine_from_sim(sim, e);
-                return Err(msg);
+/// Project a transient, nested audit frame from the start-of-command baseline.
+/// Its event buffers remain private to the in-flight simulation.
+pub(crate) fn project_audit_snapshot<S: SelectDriver>(
+    sim: &SimCore<AuditObserver, S>,
+    baseline: &Engine,
+    full: bool,
+) -> Cell {
+    let mut frame = baseline.clone();
+    project_state(sim, Arc::make_mut(&mut frame.projection));
+    frame.snapshot(full)
+}
+
+impl Engine {
+    pub(crate) fn prepare_wire_sim(&mut self) -> &mut Result<Arc<WireSim>, Arc<str>> {
+        if self.sim.is_none() {
+            self.sim = Some(import_wire_sim(self).map(Arc::new).map_err(Arc::from));
+        }
+        self.sim.as_mut().unwrap()
+    }
+
+    fn wire_parts(&mut self) -> R<(&mut WireSim, &mut Arc<WireOverlay>)> {
+        self.prepare_wire_sim();
+        let core = self.sim.as_mut().unwrap().as_mut().map_err(|err| err.to_string())?;
+        Ok((Arc::make_mut(core), &mut self.projection))
+    }
+
+    /// Read helpers may temporarily draw RNG for a random search predicate.
+    /// Neither the draw nor its deck-audit bit belongs to the live command.
+    fn query_wire<T>(&mut self, f: impl FnOnce(&mut WireSim) -> Result<T, FastErr>) -> R<T> {
+        let (sim, _) = self.wire_parts()?;
+        let rng = sim.st.rng;
+        let audit = sim.observer.deck_audit;
+        let result = f(sim).map_err(|err| sim.fast_err_to_string(err));
+        sim.st.rng = rng;
+        sim.observer.deck_audit = audit;
+        result
+    }
+
+    fn transition<T>(
+        &mut self,
+        selector: WireSelectMode,
+        f: impl FnOnce(&mut WireSim) -> Result<T, FastErr>,
+    ) -> R<T> {
+        let (sim, projection) = self.wire_parts()?;
+        sim.selector = selector;
+        if let Some(statuses) = sim.observer.statuses.as_mut() {
+            statuses.rows = projection.statuses.clone();
+        } else {
+            sim.observer.statuses = Some(crate::sim::observer::WireStatuses::capture(&projection.statuses));
+        }
+        if projection.audit {
+            sim.observer.enable_wire_audit(projection);
+        }
+        let result = f(sim).and_then(|value| sim.selector.verify_choices().map(|()| value));
+        if projection.audit {
+            sim.observer.disable_probes();
+        }
+
+        let wire = Arc::make_mut(projection);
+        if wire.audit {
+            wire.x.current_effect_id.clone_from(&sim.observer.current_effect_id);
+        }
+        project_state(sim, wire);
+        let result = result.map_err(|err| {
+            if let Some(prompt) = sim.selector.take_pending_prompt() {
+                prompt.format_with(|candidate, id| {
+                    if candidate.handle == NONE16 {
+                        Card::fresh(id, i32::from(candidate.up)).to_cell()
+                    } else {
+                        wire.cards[candidate.handle as usize].to_cell()
+                    }
+                })
+            } else {
+                sim.fast_err_to_string(err)
             }
-            sync_engine_from_sim(sim, e);
-            e.verify_strict_warnings()
+        });
+        if let Some(h) = sim.selector.as_history() {
+            wire.x.native_history_ended = h.history_ended;
+            wire.x.move_targets = h.move_targets.clone();
+            wire.x.hold_release_targets = h.hold_release_targets.clone();
         }
-        Err(err) => {
-            let msg = sim.fast_err_to_string(err);
-            sync_engine_from_sim(sim, e);
-            Err(msg)
-        }
+        sim.selector = WireSelectMode::Auto;
+        let obs = &mut sim.observer;
+        wire.probes.extend(obs.probes.drain(..).map(|probe| probe.to_wire_cell()));
+        wire.audit_log.append(&mut obs.audit_log);
+        obs.played_detail.clear();
+        obs.applied_grows.clear();
+        obs.granted_grows.clear();
+        obs.dup_sources.clear();
+        obs.unsupported.clear();
+        obs.unsupported_items.clear();
+        obs.unsupported_drinks.clear();
+        result.and_then(|value| self.verify_strict_warnings().map(|()| value))
+    }
+
+    fn execute_wire(
+        &mut self,
+        selector: WireSelectMode,
+        f: impl FnOnce(&mut WireSim) -> Result<(), FastErr>,
+    ) -> R {
+        self.transition(selector, |sim| match f(sim) {
+            Err(FastErr::ScoreLimit) => Ok(()),
+            other => other,
+        })
+    }
+}
+
+fn step_action(sim: &mut WireSim, action: i32) -> Result<(), FastErr> {
+    match action {
+        -1 => sim.end_turn_wire(false, true),
+        i if i >= 0 => sim.play_card_wire(i as usize, false),
+        i => sim.use_drink_wire((-2_i64 - i as i64) as usize),
     }
 }
 
 pub(crate) fn exec_step_via_sim(e: &mut Engine, action: i32) -> R {
-    let sel = build_wire_selector(e, false);
-    let mut sim = build_wire_sim(e, sel)?;
-    let res = match action {
-        -1 => sim.end_turn_wire(false, true),
-        i if i >= 0 => sim.play_card_wire(i as usize, false),
-        i => {
-            let slot = (-2_i64 - i as i64) as usize;
-            if slot >= e.drinks.len() {
-                return Err("invalid drink slot".into());
-            }
-            sim.use_drink_wire(slot)
-        }
-    };
-    finish_wire_result(&mut sim, e, res)
+    if action < -1 && (-2_i64 - action as i64) as usize >= e.drinks.len() {
+        return Err("invalid drink slot".into());
+    }
+    let selector = build_wire_selector(e)?;
+    e.execute_wire(selector, |sim| step_action(sim, action))
 }
 
 pub(crate) fn exec_can_play_card_via_sim(e: &mut Engine, index: usize) -> R<bool> {
     if index >= e.pools.hand.len() {
         return Ok(false);
     }
-    let mut sim = build_wire_sim(e, WireSelectMode::Auto)?;
-    Ok(sim.can_play_card(index))
+    e.query_wire(|sim| Ok(sim.can_play_card(index)))
 }
 
 pub(crate) fn exec_card_stats_via_sim(e: &mut Engine, c: C) -> R<CardCosts> {
-    let mut sim = build_wire_sim(e, WireSelectMode::Auto)?;
-    match sim.card_stats_wire(c as u16) {
-        Ok(costs) => Ok(costs),
-        Err(err) => Err(sim.fast_err_to_string(err)),
-    }
+    e.query_wire(|sim| sim.card_stats_wire(c as u16))
 }
 
 pub(crate) fn exec_fire_opening_via_sim(e: &mut Engine) -> R {
-    let sel = build_wire_selector(e, false);
-    let mut sim = build_wire_sim(e, sel)?;
-    let res = sim.fire_opening_audition_entry();
-    finish_wire_result(&mut sim, e, res)
+    let selector = build_wire_selector(e)?;
+    e.execute_wire(selector, WireSim::fire_opening_audition_entry)
 }
 
 pub(crate) fn exec_replay_hosted_via_sim(
@@ -976,52 +957,60 @@ pub(crate) fn exec_replay_hosted_via_sim(
     initial_deck_len: usize,
     issued: Option<Vec<Vec<usize>>>,
 ) -> R<crate::search::HostedPicks> {
+    if action < -1 && (-2_i64 - action as i64) as usize >= e.drinks.len() {
+        return Err("invalid drink slot".into());
+    }
     let sel = WireSelectMode::SilentHosted(SilentHostedSelect::new(initial_deck_len, issued));
-    let mut sim = build_wire_sim(e, sel)?;
-    let res = match action {
-        -1 => sim.end_turn_wire(false, true),
-        i if i >= 0 => sim.play_card_wire(i as usize, false),
-        i => {
-            let slot = (-2_i64 - i as i64) as usize;
-            if slot >= e.drinks.len() {
-                return Err("invalid drink slot".into());
-            }
-            sim.use_drink_wire(slot)
+    e.transition(sel, |sim| {
+        match step_action(sim, action) {
+            Ok(()) | Err(FastErr::ScoreLimit) => (),
+            Err(err) => return Err(err),
         }
-    };
-    finish_wire_result(&mut sim, e, res)?;
-    let WireSelectMode::SilentHosted(ref sh) = sim.selector else {
-        unreachable!()
-    };
-    Ok(sh.finish_facts())
+        let WireSelectMode::SilentHosted(sh) = &sim.selector else { unreachable!() };
+        Ok(sh.finish_facts())
+    })
 }
 
 pub(crate) fn exec_apply_command_via_sim(e: &mut Engine, command: &Cell) -> R {
-    let mut consumed_hist_type: Option<i32> = None;
+    // Command metadata belongs to the projection; changing it is not a request
+    // to discard the gameplay core. Rule-affecting writes update both below.
     if e.audit {
-        e.audit_log.clear();
-        e.probes.clear();
+        let wire = Arc::make_mut(&mut e.projection);
+        wire.audit_log.clear();
+        wire.probes.clear();
         if let Some(v) = command.get("moveTargets") {
-            e.x.move_targets = MoveTargets::capture(v);
+            wire.x.move_targets = MoveTargets::capture(v);
         }
         if let Some(v) = command.get("holdReleaseTargets") {
-            e.x.hold_release_targets = MoveTargets::capture(v);
+            wire.x.hold_release_targets = MoveTargets::capture(v);
         }
         if let Some(v) = command.get("choicesByPlay") {
-            e.x.choices_by_play = ChoicesByPlay::capture(v);
+            wire.x.choices_by_play = ChoicesByPlay::capture(v);
         }
         if let Some(v) = command.get("historyActions") {
-            e.x.history_actions = History::capture(v);
+            wire.x.history_actions = History::capture(v);
         }
         if let Some(v) = command.get("historyCursor") {
-            e.x.native_history_cursor = n(v);
+            wire.x.native_history_cursor = n(v);
         }
         if b(&command["resetBoundaryScore"]) {
-            e.boundary_card_score = 0;
+            wire.boundary_card_score = 0;
+            if let Some(Ok(sim)) = e.sim.as_mut() {
+                Arc::make_mut(sim).st.boundary_card_score = 0;
+            }
         }
-        if e.x.history_actions.recorded() {
+        if wire.x.history_actions.recorded() {
             if let Some(ty) = command["historyType"].as_i64() {
-                consumed_hist_type = Some(ty as i32);
+                let mut h = HistoryReplaySelect {
+                    history_actions: wire.x.history_actions.clone(),
+                    history_cursor: wire.x.native_history_cursor,
+                    history_ended: wire.x.native_history_ended,
+                    ..Default::default()
+                };
+                let result = h.consume_history(ty as i32).map(|_| ());
+                wire.x.native_history_cursor = h.history_cursor;
+                wire.x.native_history_ended = h.history_ended;
+                result?;
             }
         }
     }
@@ -1030,37 +1019,6 @@ pub(crate) fn exec_apply_command_via_sim(e: &mut Engine, command: &Cell) -> R {
     }
 
     match s(&command["op"]) {
-        "finalize" if e.audit => {
-            if let Some(ty) = consumed_hist_type {
-                let mut h = HistoryReplaySelect {
-                    history_actions: e.x.history_actions.clone(),
-                    history_cursor: e.x.native_history_cursor,
-                    history_ended: e.x.native_history_ended,
-                    ..HistoryReplaySelect::default()
-                };
-                h.consume_history(ty)?;
-                e.x.native_history_cursor = h.history_cursor;
-                e.x.native_history_ended = h.history_ended;
-            }
-            let applied = e.x.native_created_missing.is_empty()
-                && e.x.native_created_cursor >= e.x.native_created_cards.len();
-            e.x.native_created_applied = applied;
-            return e.verify_strict_warnings();
-        }
-        _ => {}
-    }
-
-    let sel = build_wire_selector(e, e.audit);
-    let mut sim = build_wire_sim(e, sel)?;
-    if let Some(ty) = consumed_hist_type {
-        if let Err(err) = sim.selector.consume_command_history(ty) {
-            let msg = sim.fast_err_to_string(err);
-            sync_engine_from_sim(&sim, e);
-            return Err(msg);
-        }
-    }
-
-    let res = match s(&command["op"]) {
         "play" => {
             let index = command["index"]
                 .as_u64()
@@ -1072,26 +1030,40 @@ pub(crate) fn exec_apply_command_via_sim(e: &mut Engine, command: &Cell) -> R {
             if recorded && !e.audit {
                 return Err("recorded replay requires an audit board".into());
             }
-            sim.play_card_wire(index, recorded)
+            let selector = build_wire_selector(e)?;
+            e.execute_wire(selector, |sim| sim.play_card_wire(index, recorded))
         }
         "end" => {
-            let automatic = e.audit && b(&command["automatic"]);
-            sim.end_turn_wire(automatic, !automatic)
+            if !e.audit {
+                return e.step(-1);
+            }
+            e.end_turn(command)
         }
         "drink" => {
-            let id = s(&command["id"]);
-            let slot = (0..sim.drinks_len())
-                .find(|&i| sim.drink_id(i) == id && sim.drink_uses(i) > 0)
-                .ok_or_else(|| format!("drink unavailable: {id}"))?;
-            sim.use_drink_wire(slot)
+            e.use_drink(s(&command["id"]))
         }
         "item" if e.audit => {
             let id = s(&command["id"]);
-            sim.use_item_wire(id)
+            let selector = build_wire_selector(e)?;
+            e.execute_wire(selector, |sim| sim.use_item_wire(id, command))
         }
-        other => return Err(format!("invalid engine command: {other}")),
-    };
-    finish_wire_result(&mut sim, e, res)
+        "finalize" if e.audit => {
+            let wire = Arc::make_mut(&mut e.projection);
+            let applied = wire.x.native_created_missing.is_empty()
+                && wire.x.native_created_cursor >= wire.x.native_created_cards.len();
+            wire.x.native_created_applied = applied;
+            if let Some(Ok(sim)) = &mut e.sim {
+                Arc::make_mut(sim).observer.native_created_applied = applied;
+            }
+            if let Some(choices) = e.take_selectors() {
+                if !choices.is_empty() {
+                    return Err(format!("used 0/{} Selects", choices.len()));
+                }
+            }
+            e.verify_strict_warnings()
+        }
+        other => Err(format!("invalid engine command: {other}")),
+    }
 }
 
 // ============================================================================
@@ -1113,10 +1085,6 @@ fn ratio_id(r: &Cell) -> Option<&Arc<str>> {
     } else {
         None
     }
-}
-
-fn p_permil(v: i32) -> f32 {
-    v as f32 / 1000.0
 }
 
 impl Engine {
@@ -1142,75 +1110,30 @@ impl Engine {
         self.statuses.iter().map(Status::debuff_blocks).sum()
     }
     pub fn set_status_value(&mut self, kind: &str, value: i32, turns: Option<i32>) {
-        if value <= 0 {
-            self.statuses.retain(|r| !r.is_kind(kind));
-            return;
-        }
-        let is_scalar = matches!(
-            kind,
-            "review" | "concentration" | "enthusiastic" | "playableValueAdd"
-        );
-        if is_scalar {
-            let mut updated = false;
-            self.statuses.update_kind(kind, |rows| {
-                let mut keep_first = false;
-                rows.retain_mut(|r| {
-                    if !r.is_kind(kind) {
-                        return true;
-                    }
-                    if keep_first {
-                        return false;
-                    }
-                    keep_first = true;
-                    updated = true;
-                    r.set_value(value);
-                    if let Some(t) = turns {
-                        r.set_turns(t);
-                    }
-                    true
-                });
-            });
-            if updated {
-                return;
+        let turn = self.turn;
+        if kind == "playableValueAdd" {
+            if let Some(i) = self.statuses.iter().position(|r| r.is_kind(kind)) {
+                if value <= 0 { self.statuses.remove(i); }
+                else {
+                    let row = &mut self.statuses[i];
+                    row.set_value(value);
+                    if let Some(t) = turns { row.set_turns(t); }
+                }
+            } else if value > 0 {
+                self.statuses.push(Status::new(kind, kind, value, turns.unwrap_or(1), Some(i64::from(turn))));
             }
+        } else {
+            write_counter(&mut self.statuses, kind, value, turns.unwrap_or(999), turn);
         }
-        self.statuses.push(Status::new(
-            kind,
-            kind,
-            value,
-            turns.unwrap_or(999),
-            Some(i64::from(self.turn)),
-        ));
     }
     pub fn set_status_turns(&mut self, kind: &str, turns: i32) {
+        if !self.has(kind) { return; }
         if turns <= 0 {
             self.statuses.retain(|r| !r.is_kind(kind));
-            return;
-        }
-        let mut updated = false;
-        self.statuses.update_kind(kind, |rows| {
-            let mut keep_first = false;
-            rows.retain_mut(|r| {
-                if !r.is_kind(kind) {
-                    return true;
-                }
-                if keep_first {
-                    return false;
-                }
-                keep_first = true;
-                updated = true;
-                r.set_turns(turns);
-                true
+        } else {
+            self.statuses.update_kind(kind, |rows| {
+                for row in rows.iter_mut().filter(|r| r.is_kind(kind)) { row.set_turns(turns); }
             });
-        });
-        if !updated {
-            self.statuses.push(Status::new(
-                kind,
-                kind,
-                0,
-                turns,
-                Some(i64::from(self.turn)),
-            ));
         }
     }
     #[inline]
@@ -1228,67 +1151,15 @@ impl Engine {
         self.statuses.multiple("lessonParameterMultiple", false)
     }
     pub fn parameter_multiplier(&self) -> f32 {
-        let mut mul = 1.0f32;
-        if self.statuses.has_k(StatusKind::parameterBuff) {
-            mul += p_permil(self.config.settings.parameter_buff_permil)
-                + p_permil(self.statuses.value_k(StatusKind::parameterBuffAdditive));
-        }
-        if self.statuses.has_k(StatusKind::parameterBuffPerTurn) {
-            mul += self.statuses.turns_k(StatusKind::parameterBuffPerTurn) as f32 * 0.1;
-        }
-        let debuff = if self.statuses.has_k(StatusKind::parameterDebuff) {
-            (1.0 - p_permil(self.config.settings.gimmick_parameter_debuff_permil)).max(0.0)
-        } else {
-            1.0
-        };
-        let stance = match self.stance.ty {
-            1 => {
-                1.0 + p_permil(if self.stance.step >= 2 {
-                    self.config.settings.concentration_lesson_value_multiple_permil2
-                } else {
-                    self.config.settings.concentration_lesson_value_multiple_permil1
-                })
-            }
-            2 => {
-                1.0 - p_permil(if self.stance.step >= 2 {
-                    self.config.settings.preservation_lesson_value_multiple_permil2
-                } else {
-                    self.config.settings.preservation_lesson_value_multiple_permil1
-                })
-            }
-            3 => 1.0 + p_permil(self.config.settings.full_power_lesson_value_multiple_permil),
-            4 => 1.0 - p_permil(self.config.settings.over_preservation_lesson_value_multiple_permil),
-            _ => 1.0,
-        };
-        mul * debuff * stance
+        crate::sim::exec::parameter_display_permil(
+            &self.config.settings, self.stance.ty, self.stance.step,
+            |k| self.statuses.has_k(k), |k| self.statuses.value_k(k), |k| self.statuses.turns_k(k),
+        )
     }
     pub fn permil_for_turn(&self, turn: i32) -> i32 {
-        let idx = (turn - 1).max(0) as usize;
-        if let Some(Some(p)) = self.config.turn_permils.get(idx) {
-            return *p;
-        }
-        if !self.config.turn_permils.is_empty() && self.config.extend_last_target {
-            if let Some(Some(p)) = self.config.turn_permils.last() {
-                return *p;
-            }
-        }
-        let attr = self.turn_target_attr(turn);
-        let ap = self.config.attribute_permil(attr);
-        if ap != 0 { ap } else { 1000 }
-    }
-    pub(crate) fn turn_target_attr(&self, turn: i32) -> &str {
-        if self.config.turn_targets.is_empty() {
-            return "vocal";
-        }
-        let idx = (turn - 1).max(0) as usize;
-        let slot = if idx < self.config.turn_targets.len() {
-            &self.config.turn_targets[idx]
-        } else if self.config.extend_last_target {
-            self.config.turn_targets.last().unwrap()
-        } else {
-            &self.config.turn_targets[idx % self.config.turn_targets.len()]
-        };
-        slot.as_deref().unwrap_or("vocal")
+        let permils = &self.config.turn_permils;
+        permils.get(turn.wrapping_sub(1) as usize).copied().flatten()
+            .unwrap_or_else(|| permils.last().map_or(1000, |p| p.unwrap_or_default()))
     }
     #[inline]
     pub fn score_of(&self) -> i32 {
@@ -1525,6 +1396,9 @@ impl Engine {
     pub fn register_enchant(&mut self, id: &str, opts: &Cell) -> R<Option<usize>> {
         self.register_subscription(id, opts.into())
     }
+}
+
+impl WireOverlay {
     pub(crate) fn register_subscription(
         &mut self,
         id: &str,
@@ -1678,6 +1552,9 @@ impl Engine {
         self.enchantments.push(Enchant::new(rule, reg, charges));
         Ok(Some(slot))
     }
+}
+
+impl Engine {
 
     pub(crate) fn schedule_master(
         &mut self,
@@ -1686,8 +1563,9 @@ impl Engine {
         source: Option<&str>,
         phase: &str,
     ) -> R {
+        let at = self.turn + delay;
         self.scheduled.push(Scheduled {
-            at: self.turn + delay,
+            at,
             phase: ScheduledPhase::new(phase),
             effect: EffectBinding::Master(effect),
             source: source.map(Arc::from),
@@ -1715,8 +1593,8 @@ impl Engine {
             let Cell::String(eid) = swap.unwrap_or(&row["produceCardStatusEnchantId"]) else {
                 continue;
             };
-            let old = card.growth_enchant();
-            if eid.is_empty() || eid.as_ref() == old {
+            let old: Arc<str> = Arc::from(card.growth_enchant());
+            if eid.is_empty() || eid == &old {
                 continue;
             }
             let erow = self.master.enchant(eid);
@@ -1724,11 +1602,11 @@ impl Engine {
                 continue;
             }
             let eid = Arc::clone(eid);
-            let old_count = n(&self.master.enchant(old)["triggerCount"]);
+            let old_count = n(&self.master.enchant(&old)["triggerCount"]);
             let mut prior = Enchant::default();
             if !old.is_empty() {
                 for e in &mut self.enchantments {
-                    if !e.is_null() && e.rule().card == Some(c) && e.rule().id.as_ref() == old {
+                    if !e.is_null() && e.rule().card == Some(c) && e.rule().id.as_ref() == old.as_ref() {
                         let removed = e.take();
                         if prior.is_null() {
                             prior = removed;
@@ -2018,27 +1896,43 @@ impl Engine {
     // --- Thin SimCore-backed execution bridges (single rule kernel!) ---
     pub fn apply_status_enchant(
         &mut self,
-        _id: &str,
+        id: &str,
         value: i32,
         turns: i32,
         kind: &str,
         opts: &Cell,
     ) -> R {
+        if b(&opts["snapshot"]) && !kind.is_empty() {
+            // A capture describes a row, not a grant: tickOnGrant backdates
+            // the capture clock and is distinct from turnStartGrant.
+            let row = if id == kind || id.is_empty() { &Cell::Null } else { self.master.enchant(id) };
+            let fallback = |v, key: &str, other: &str| {
+                if v != 0 { return v }
+                let n1 = n(&row[key]);
+                if n1 != 0 { n1 } else { n(&row[other]) }
+            };
+            let amount = fallback(value, "effectValue1", "value");
+            let duration = if turns == 0 && kind == "parameterBuff" { 0 }
+                else { let t = fallback(turns, "effectTurn", "turn"); if t > 0 { t } else { 999 } };
+            let grant = self.turn - i32::from(b(&opts["tickOnGrant"]));
+            let mut status = Status::new(if id.is_empty() { kind } else { id }, kind, amount, duration, Some(i64::from(grant)));
+            status.overlay(opts);
+            self.statuses.push(status);
+            return Ok(());
+        }
         let Some(sk) = StatusKind::parse(kind) else {
             return Ok(());
         };
-        let snapshot = b(&opts["snapshot"]);
         let tick = b(&opts["tickOnGrant"]) || b(&opts["turnStartGrant"]) || b(&opts["itemGrant"]);
         let uses = n(&opts["uses"]) as i16;
         let search_idx = self
             .master
             .search_index(s(&opts["searchId"]))
             .map_or(NONE16, |i| i as u16);
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = sim.apply_status_wire(sk, value, turns, uses, search_idx, tick, snapshot);
-        finish_wire_result(&mut sim, self, res)?;
+        self.execute_wire(WireSelectMode::Auto, |sim|
+            sim.apply_status_wire(sk, value, turns, uses, search_idx, tick))?;
         if b(&opts["itemGrant"]) {
-            for row in self.statuses.iter_mut().rev() {
+            for row in Arc::make_mut(&mut self.projection).statuses.iter_mut().rev() {
                 if row.is_k(sk) {
                     row.mark_item_grant();
                     break;
@@ -2049,56 +1943,24 @@ impl Engine {
     }
 
     pub fn tick_statuses(&mut self) {
-        if let Ok(mut sim) = build_wire_sim(self, WireSelectMode::Auto) {
+        let _ = self.execute_wire(WireSelectMode::Auto, |sim| {
             sim.tick_statuses_wire();
-            sync_engine_from_sim(&sim, self);
-        }
+            Ok(())
+        });
     }
 
     pub fn take_effect_play_count_buff(&mut self, c: C) -> R<i32> {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        match sim.take_effect_play_count_buff_wire(c as u16) {
-            Ok(reps) => {
-                sync_engine_from_sim(&sim, self);
-                Ok(reps)
-            }
-            Err(err) => Err(sim.fast_err_to_string(err)),
-        }
+        self.transition(WireSelectMode::Auto, |sim| sim.take_effect_play_count_buff_wire(c as u16))
     }
 
     pub fn use_drink(&mut self, id: &str) -> R {
-        if let Some(slot) = self.drinks.iter().position(|d| d.id() == id && d.uses > 0) {
-            return self.step(-2 - slot as i32);
-        }
-        let effs: Vec<Cell> = self
-            .master
-            .drink_effects(id)
-            .into_iter()
-            .cloned()
-            .collect();
-        if effs.is_empty() {
-            return Err(format!("drink unavailable: {id}"));
-        }
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = (|| -> Result<(), FastErr> {
-            sim.st.using_drink = true;
-            let r = (|| -> Result<(), FastErr> {
-                for row in &effs {
-                    sim.apply_effect_cell_wire(row, NONE16)?;
-                }
-                Ok(())
-            })();
-            sim.st.using_drink = false;
-            r
-        })();
-        finish_wire_result(&mut sim, self, res)
+        let selector = build_wire_selector(self)?;
+        self.execute_wire(selector, |sim| sim.use_drink_id(id))
     }
 
     pub fn fire_phase_enchants(&mut self, phases: &[&str], _event: &Cell) -> R {
         let parsed: Vec<PhaseKind> = phases.iter().map(|p| PhaseKind::parse(p)).collect();
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = sim.fire_phase_wire(&parsed);
-        finish_wire_result(&mut sim, self, res)
+        self.execute_wire(WireSelectMode::Auto, |sim| sim.fire_phase_wire(&parsed))
     }
 
     pub fn tick_triggers(&mut self, phase: &str, event: &Cell) -> R {
@@ -2121,21 +1983,17 @@ impl Engine {
     }
 
     pub fn activate_enchant(&mut self, idx: usize) -> R {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = sim.activate_enchant_wire(idx);
-        finish_wire_result(&mut sim, self, res)
+        self.execute_wire(WireSelectMode::Auto, |sim| sim.activate_enchant_wire(idx))
     }
 
     pub(crate) fn apply_effect_cell(&mut self, row: &Cell, card: Option<C>) -> R {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = sim.apply_effect_cell_wire(row, card.map_or(NONE16, |c| c as u16));
-        finish_wire_result(&mut sim, self, res)
+        self.execute_wire(WireSelectMode::Auto, |sim|
+            sim.apply_effect_cell_wire(row, card.map_or(NONE16, |c| c as u16)))
     }
 
     pub fn run_chain(&mut self, ids: &[Cell]) -> R {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
         let master = Arc::clone(&self.master);
-        let res = (|| -> Result<(), FastErr> {
+        self.execute_wire(WireSelectMode::Auto, |sim| {
             for id in ids {
                 let row = master.effect(s(id));
                 if !row.is_null() {
@@ -2143,8 +2001,7 @@ impl Engine {
                 }
             }
             Ok(())
-        })();
-        finish_wire_result(&mut sim, self, res)
+        })
     }
 
     pub fn take_scheduled_effects(&mut self, phase: &str) -> Vec<Scheduled> {
@@ -2167,38 +2024,28 @@ impl Engine {
         if due.is_empty() {
             return Ok(());
         }
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
         let master = Arc::clone(&self.master);
-        let res = (|| -> Result<(), FastErr> {
+        self.execute_wire(WireSelectMode::Auto, |sim| {
             for sc in due {
                 let row = sc.effect.view(&master).as_row();
                 sim.apply_effect_cell_wire(row, NONE16)?;
             }
             Ok(())
-        })();
-        finish_wire_result(&mut sim, self, res)
+        })
     }
 
     pub(crate) fn apply_turn_gimmicks(&mut self, phase: &str, _turn: i32, _gates: Option<&Cell>) -> R {
         let p = if phase == "turnEnd" { 1 } else { 0 };
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = sim.apply_turn_gimmicks_wire(p);
-        finish_wire_result(&mut sim, self, res)
+        self.execute_wire(WireSelectMode::Auto, |sim| sim.apply_turn_gimmicks_wire(p))
     }
 
     pub(crate) fn check_support_card_upgrades(&mut self, cards: &[C]) -> R {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
         let ids: Vec<u16> = cards.iter().map(|&c| c as u16).collect();
-        let res = sim.check_support_upgrades(&ids);
-        finish_wire_result(&mut sim, self, res)
+        self.execute_wire(WireSelectMode::Auto, |sim| sim.check_support_upgrades(&ids))
     }
 
     pub fn trigger_condition_met(&mut self, row: &Cell, _gates: Option<&Cell>) -> R<bool> {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        match sim.trigger_condition_met_wire(row) {
-            Ok(v) => Ok(v),
-            Err(err) => Err(sim.fast_err_to_string(err)),
-        }
+        self.query_wire(|sim| sim.trigger_condition_met_wire(row))
     }
 
     pub fn can_play_card(&mut self, index: usize) -> R<bool> {
@@ -2209,14 +2056,176 @@ impl Engine {
         exec_card_stats_via_sim(self, c)
     }
 
-    pub fn end_turn(&mut self, _opts: &Cell) -> R {
-        self.step(-1)
+    pub fn end_turn(&mut self, opts: &Cell) -> R {
+        let automatic = &opts["automatic"];
+        let selector = build_wire_selector(self)?;
+        self.execute_wire(selector, |sim| sim.end_turn_wire(b(automatic), automatic.as_bool() == Some(false)))
     }
 
     #[cfg(test)]
     pub(crate) fn play_card_forced_test(&mut self, index: usize) -> R {
-        let mut sim = build_wire_sim(self, WireSelectMode::Auto)?;
-        let res = sim.play_card_inner(index, false, true, false);
-        finish_wire_result(&mut sim, self, res)
+        self.execute_wire(WireSelectMode::Auto, |sim| sim.play_card_inner(index, false, true, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn board(audit: bool) -> Engine {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceCard"] = data!([
+            {"id":"paid","stamina":3},
+            {"id":"pick","playEffects":[{"produceExamEffectId":"choose"}]}
+        ]);
+        tables["ProduceCardSearch"] = data!([{"id":"deck","cardPositionType":"ProduceCardPositionType_Deck"}]);
+        tables["ProduceExamEffect"] = data!([{
+            "id":"choose","effectType":"ProduceExamEffectType_ExamCardMove","produceCardSearchId":"deck",
+            "movePositionType":"ProduceCardMovePositionType_Lost","pickRangeType":"ProducePickRangeType_Select",
+            "pickCountMin":1,"pickCountMax":1
+        },{"id":"focus","effectType":"ExamLessonBuff","effectValue1":4},
+          {"id":"good","effectType":"ExamParameterBuff","effectTurn":3}]);
+        let master = crate::Master::from_pack(data!({"version":2,"rules":{"handLimit":5},"tables":tables})).unwrap();
+        Engine::new(Arc::new(master), data!({
+            "audit":audit,"startTurn":1,"limitTurn":4,"playPerTurn":4,"stamina":10,"maxStamina":10,
+            "autoEndTurn":false,"skipInitialTurnStart":true,
+            "initialHand":[{"id":"paid"},{"id":"pick"},{"id":"paid"}],
+            "deck":[{"id":"paid","guid":"a","capturedTag":17},{"id":"paid","guid":"b","lessonValueAdd":6}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn wire_forks_rebase_on_public_scalar_and_nested_pool_mutation() {
+        let mut root = board(false);
+        let round = Arc::clone(&root.cached_wire_sim().unwrap().round);
+        root.step(0).unwrap();
+        let mut fork = root.clone();
+        fork.pools.hand.swap(0, 1);
+        fork.stamina = 2;
+        assert!(!fork.can_play_card(0).unwrap());
+        assert_eq!(fork.card_stats(fork.pools.hand[0]).unwrap().stamina, 3);
+        assert_eq!(root.card_stats(root.pools.hand[0]).unwrap().stamina, 0);
+        assert!(Arc::ptr_eq(&round, &root.cached_wire_sim().unwrap().round),
+                "an untouched wire command and cost read must reuse the opening's compiled round");
+
+        fork.block = 1;
+        assert!(fork.can_play_card(0).unwrap());
+        fork.step(0).unwrap();
+        assert_eq!((fork.block, fork.stamina, fork.played.len()), (0, 0, 2));
+        assert_eq!((root.block, root.stamina, root.played.len()), (0, 7, 1));
+        fork.reset_from(&root);
+        assert_eq!(fork.snapshot(true), root.snapshot(true));
+        fork.step_with_selects(0, vec![vec![1]]).unwrap();
+        assert_eq!(fork.snapshot(true)["pools"]["lost"][0]["guid"], data!("b"));
+        assert!(root.pools.lost.is_empty());
+    }
+
+    #[test]
+    fn wire_invalidated_import_reports_failure_without_reusing_old_gameplay() {
+        let mut b = board(false);
+        assert!(b.can_play_card(0).unwrap());
+        let original = b.snapshot(true);
+        let mut empty = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES {
+            empty[name] = data!([]);
+        }
+        let other = crate::Master::from_pack(data!({"version":2,"rules":{},"tables":empty})).unwrap();
+        let prior = std::mem::replace(&mut b.master, Arc::new(other));
+        assert_eq!(b.step(0).unwrap_err(), "card form paid");
+        assert_eq!(b.can_play_card(0).unwrap_err(), "card form paid");
+        b.master = prior;
+        assert_eq!(b.snapshot(true), original);
+        b.step(0).unwrap();
+        assert_eq!(b.stamina, 7);
+    }
+
+    #[test]
+    fn wire_audit_selects_arbitrate_native_history_explicit_queue_and_move_targets() {
+        let root = board(true);
+        let play = data!({"op":"play","index":1,"moveTargets":[{"id":"paid"}],"selects":[[1]]});
+        let mut explicit = root.clone();
+        explicit.apply_command(&play).unwrap();
+        assert_eq!(explicit.snapshot(true)["pools"]["lost"][0]["guid"], data!("b"));
+        let mut missing = root.clone();
+        let mut prompt = play.clone();
+        prompt["selects"] = data!([]);
+        let expected = Cell::array(root.pools.deck.iter().map(|&c| root.card(c).to_cell()).collect());
+        for error in [
+            missing.apply_command(&prompt).unwrap_err(),
+            exec_replay_hosted_via_sim(&mut root.clone(), 1, root.pools.deck.len(), None).unwrap_err(),
+        ] {
+            let menu: Cell = serde_json::from_str(error.strip_prefix("SELECT_REQUIRED ").unwrap()).unwrap();
+            assert_eq!(menu["candidates"], expected);
+        }
+
+        let mut recorded = root.clone();
+        let mut replay = play;
+        replay["historyType"] = data!(1);
+        replay["historyActions"] = data!([{"type":1},{"type":4,"indexes":[0]}]);
+        assert_eq!(recorded.apply_command(&replay).unwrap_err(), "used 0/1 Selects");
+        assert_eq!(recorded.native_history_cursor(), 2);
+        assert_eq!(recorded.snapshot(true)["pools"]["lost"][0]["guid"], data!("a"));
+        assert_eq!(root.clone().apply_command(&data!({"op":"finalize","selects":[[]]})).unwrap_err(),
+                   "used 0/1 Selects");
+    }
+
+    #[test]
+    fn wire_end_distinguishes_manual_end_from_auto_end_acknowledgment() {
+        let mut b = board(true);
+        b.auto_end_turn = true;
+        b.play_per_turn = 1;
+        b.step(0).unwrap();
+        assert_eq!(b.turn, 2);
+        for (command, expected) in [
+            (data!({"op":"end"}), 2),
+            (data!({"op":"end","automatic":true}), 2),
+            (data!({"op":"end","automatic":false}), 3),
+        ] {
+            let mut branch = b.clone();
+            branch.apply_command(&command).unwrap();
+            assert_eq!(branch.turn, expected);
+        }
+    }
+
+    #[test]
+    fn scalar_rewrites_append_after_timed_grants_and_keep_prior_clocks() {
+        let mut b = board(false);
+        b.run_chain(&[Cell::from("focus"), Cell::from("good"), Cell::from("focus")]).unwrap();
+        let observed = |e: &Engine| e.statuses.iter()
+            .map(|s| (s.kind().to_owned(), s.value(), s.turns(), s.granted_turn()))
+            .collect::<Vec<_>>();
+        assert_eq!(observed(&b), [
+            ("concentration".into(), 0, 999, 1),
+            ("parameterBuff".into(), 0, 3, 1),
+            ("concentration".into(), 8, 999, 1),
+        ]);
+        // Tick from a later turn. The two counter rows age independently
+        // without consolidating or migrating across the timed grant.
+        b.turn = 2;
+        b.tick_statuses();
+        assert_eq!(observed(&b), [
+            ("concentration".into(), 0, 998, 1),
+            ("parameterBuff".into(), 0, 2, 1),
+            ("concentration".into(), 8, 998, 1),
+        ]);
+    }
+
+    #[test]
+    fn wire_unchanged_statuses_preserve_order_duplicate_counters_and_residuals() {
+        let mut b = board(false);
+        for row in [
+            data!({"kind":"review","value":"2","turns":999}),
+            data!({"kind":"unrecognized","value":0,"external":true}),
+            data!({"kind":"review","value":1,"turns":999,"source":"item"}),
+            data!({"kind":"concentration","value":0,"source":"initial"}),
+        ] {
+            b.statuses.push(Status::from_cell(&row));
+        }
+        let before = b.snapshot(true)["statuses"].clone();
+        b.step(0).unwrap();
+        assert_eq!(b.snapshot(true)["statuses"], before);
     }
 }

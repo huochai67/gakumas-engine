@@ -735,7 +735,8 @@ mod tests {
         let mp = std::path::Path::new("../../data/master.gkmp");
         let pp = std::path::Path::new("../../data/bench/hif-problems.json");
         let cp = std::path::Path::new("../../data/bench/dev.json");
-        if !mp.exists() || !pp.exists() || !cp.exists() {
+        if !mp.exists() && !pp.exists() && !cp.exists() {
+            eprintln!("HIF NN parity fixture not installed");
             return;
         }
         let master = Arc::new(engine_core::Master::open(mp).unwrap());
@@ -744,10 +745,11 @@ mod tests {
         let cases = load_cases(cp).unwrap();
         let vocab = engine_core::nn::NnVocab::from_master(&master);
         for case in cases.iter().take(10) {
-            let Some(prob) = probs.iter().find(|p| p.id == case.id) else { continue; };
+            let prob = probs.iter().find(|p| p.id == case.id).expect("unknown HIF test problem");
             let (mut eng, _) = build_problem_engine(&idx, prob, case.seed).unwrap();
             let mut sim = engine_core::sim::FastEngine::try_from_engine(&eng).unwrap();
-            for step_no in 0..15 {
+            for step_no in 0.. {
+                assert!(step_no < 1024, "{}#{} failed to reach a terminal state", case.id, case.slot);
                 let ea = vocab.extract_state(&mut eng, None);
                 let sa = vocab.extract_state_sim(&mut sim, None);
                 for i in 0..ea.global.len() {
@@ -764,6 +766,9 @@ mod tests {
                 assert_eq!(ea.drink_ids, sa.drink_ids, "{}#{} step {step_no} drink_ids", case.id, case.slot);
                 assert_eq!(ea.ench_ids, sa.ench_ids, "{}#{} step {step_no} ench_ids", case.id, case.slot);
                 assert_eq!(ea.legal_actions, sa.legal_actions, "{}#{} step {step_no} legal_actions", case.id, case.slot);
+                assert_eq!(ea.legal_kinds, sa.legal_kinds, "{}#{} step {step_no} legal_kinds", case.id, case.slot);
+                assert_eq!(ea.legal_ids, sa.legal_ids, "{}#{} step {step_no} legal_ids", case.id, case.slot);
+                assert_eq!(ea.legal_hand_pos, sa.legal_hand_pos, "{}#{} step {step_no} legal_hand_pos", case.id, case.slot);
                 for (name, ef, sf) in [
                     ("hand", &ea.hand_feats, &sa.hand_feats),
                     ("deck", &ea.deck_feats, &sa.deck_feats),
@@ -773,25 +778,19 @@ mod tests {
                     assert_eq!(ef.len(), sf.len(), "{}#{} step {step_no} {name} len", case.id, case.slot);
                     for (ci, (a, b)) in ef.iter().zip(sf.iter()).enumerate() {
                         for j in 0..a.len() {
-                            if (a[j] - b[j]).abs() > 1e-5 {
-                                if j == 23 || j == 24 {
-                                    continue;
-                                }
-                                panic!(
-                                    "{}#{} step {step_no} {name}[{ci}][{j}]: eng={} sim={}",
-                                    case.id, case.slot, a[j], b[j]
-                                );
-                            }
+                            assert!((a[j] - b[j]).abs() <= 1e-5,
+                                "{}#{} step {step_no} {name}[{ci}][{j}]: eng={} sim={}",
+                                case.id, case.slot, a[j], b[j]);
                         }
                     }
                 }
+                assert_eq!(eng.is_finished(), sim.is_finished(), "{}#{} step {step_no} finished", case.id, case.slot);
                 if eng.is_finished() {
                     break;
                 }
                 let act = ea.legal_actions[0];
-                if eng.step(act).is_err() || sim.step(act).is_err() {
-                    break;
-                }
+                eng.step(act).unwrap_or_else(|err| panic!("{}#{} step {step_no} wire action {act}: {err}", case.id, case.slot));
+                sim.step(act).unwrap_or_else(|err| panic!("{}#{} step {step_no} sim action {act}: {err:?}", case.id, case.slot));
             }
         }
     }

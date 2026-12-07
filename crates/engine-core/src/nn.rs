@@ -884,6 +884,83 @@ pub struct ExtractedState {
     pub legal_hand_pos: Vec<u8>,
 }
 
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    fn tables() -> Cell {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        tables
+    }
+
+    #[test]
+    fn lesson_operands_change_payout_without_becoming_public_growth() {
+        let mut tables = tables();
+        tables["ProduceCard"] = data!([{"id":"hit","playEffects":[{"produceExamEffectId":"lesson"}]}]);
+        tables["ProduceExamEffect"] = data!([{
+            "id":"lesson","effectType":"ProduceExamEffectType_ExamLesson","effectValue1":4,"effectCount":1
+        }]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {"id":"value","effectType":"LessonAdd","value":3},
+            {"id":"hits","effectType":"LessonCountAdd","value":1}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        let vocab = NnVocab::from_master(&master);
+        let mut wire = Engine::empty(master, &mut data!({"turnPermils":[1000],"noDraw":true}));
+        wire.turn = 1;
+        wire.limit_turn = 3;
+        wire.play_per_turn = 2;
+        let c = wire.add_card(data!({
+            "id":"hit","lessonValueAdd":2,"customizeGrowEffectIds":["value","hits"],
+            "addedGrows":[{"growType":"LessonAdd","value":10},{"growType":"LessonCountAdd","value":2}]
+        }));
+        wire.pools.hand.push(c);
+        let mut sim = crate::sim::FastEngine::try_from_engine(&wire).unwrap();
+        let before = vocab.extract_state_sim(&mut sim, None);
+        assert_eq!(&before.hand_feats[0][22..25], &[2.0/5.0, 2.0/30.0, 0.0]);
+        sim.step(0).unwrap();
+        wire.step(0).unwrap();
+        // (base 4 + visible 2 + intrinsic 3 + granted 10) × (1 + 1 + 2).
+        assert_eq!((sim.score_of(), wire.score_of()), (76, 76));
+        for after in [vocab.extract_state_sim(&mut sim, None), vocab.extract_state(&mut wire, None)] {
+            assert_eq!(&after.grave_feats[0][22..25], &[2.0/5.0, 5.0/30.0, 1.0/3.0]);
+        }
+    }
+
+    #[test]
+    fn observing_random_cost_coupon_preserves_next_payment() {
+        let mut tables = tables();
+        tables["ProduceCard"] = data!([{"id":"card","stamina":6}]);
+        tables["ProduceCardSearch"] = data!([{
+            "id":"random_hand","cardPositionType":"Hand","orderType":"Random","limitCount":1
+        }]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        let vocab = NnVocab::from_master(&master);
+        let mut wire = Engine::new(master, data!({
+            "skipInitialTurnStart":true,"startTurn":1,"limitTurn":3,"stamina":20,"maxStamina":20,"randomState":12345,
+            "initialHand":[{"id":"card"},{"id":"card"}]
+        })).unwrap();
+        wire.auto_end_turn = false;
+        wire.statuses.push(Status::from_cell(&data!({
+            "kind":"cardCostFix","searchId":"random_hand","turns":999,"uses":1,"value":0
+        })));
+        let mut observed = crate::sim::FastEngine::try_from_engine(&wire).unwrap();
+        let mut control = observed.clone();
+        let features = vocab.extract_state_sim(&mut observed, None);
+        // Both cards see the same lottery; exactly one quotes the free payment.
+        let free = features.hand_feats.iter().position(|f| f[25] == 0.0).unwrap();
+        assert_eq!(features.hand_feats[1 - free][25], 6.0 / 15.0);
+        assert_eq!(observed.rng(), control.rng());
+        let start = observed.rng();
+        observed.step(free as i32).unwrap();
+        control.step(free as i32).unwrap();
+        assert_ne!(observed.rng(), start, "a real payment resolves the lottery");
+        assert_eq!(observed.rng(), control.rng());
+        assert_eq!((observed.stamina(), control.stamina()), (20, 20));
+    }
+}
+
 /// Streaming binary writer for `.gkds` training datasets.
 pub struct GkdsWriter {
     w: BufWriter<File>,

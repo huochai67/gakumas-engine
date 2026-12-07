@@ -38,30 +38,98 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.step(action)
     }
 
+    #[cold]
+    fn drink_illegal(&mut self, msg: &'static str) -> FR {
+        if O::ENABLED {
+            self.observer.set_error(msg.to_owned());
+        }
+        Err(FastErr::Illegal)
+    }
+
+    /// ID-only replay commands without an inventory apply the master payload.
+    /// An explicit inventory, including an exhausted slot, is authoritative.
+    pub(crate) fn use_drink_id(&mut self, id: &str) -> FR {
+        if self.is_finished() { return self.drink_illegal("exam already finished"); }
+        let Some(&span) = self.fm().drink_effects_map.get(id) else {
+            if O::ENABLED {
+                self.observer.set_error(format!("drink {id} not in master data"));
+            }
+            return Err(FastErr::Illegal);
+        };
+        let slots = self.drinks_len();
+        if slots == 0 {
+            return self.consume_drink_span(span, Some(id), 0);
+        }
+        let mut carried = false;
+        for i in 0..slots {
+            if self.drink_id(i) == id {
+                if self.drink_uses(i) > 0 {
+                    return self.use_drink(i);
+                }
+                carried = true;
+            }
+        }
+        if O::ENABLED {
+            self.observer.set_error(if carried {
+                format!("drink {id} already used")
+            } else {
+                format!("drink {id} is not in this run's inventory")
+            });
+        }
+        Err(FastErr::Illegal)
+    }
+
     pub(crate) fn use_drink(&mut self, slot: usize) -> FR {
-        if self.is_finished() || slot >= self.drinks_len() || self.drink_uses(slot) <= 0 {
+        if self.is_finished() { return self.drink_illegal("exam already finished"); }
+        if slot >= self.drinks_len() { return self.drink_illegal("invalid drink slot"); }
+        if self.drink_uses(slot) <= 0 {
+            if O::ENABLED {
+                self.observer.set_error(format!("drink {} already used", self.drink_id(slot)));
+            }
             return Err(FastErr::Illegal);
         }
+        let span = self.round.drink_span(slot);
+        if span.1 == 0 && !self.fm().drink_effects_map.contains_key(self.drink_id(slot)) {
+            if O::ENABLED {
+                self.observer.set_error(format!("drink {} not in master data", self.drink_id(slot)));
+            }
+            return Err(FastErr::Illegal);
+        }
+        self.consume_drink_span(span, None, slot)?;
         if slot < MAX_DRINKS {
             self.st.drinks[slot].uses -= 1;
         } else {
             self.overflow.as_deref_mut().unwrap().extra_drinks[slot - MAX_DRINKS].uses -= 1;
         }
+        Ok(())
+    }
+
+    fn consume_drink_span(&mut self, (start, len): (u32, u16), uncarried_id: Option<&str>, slot: usize) -> FR {
         let prev_def = self.st.defer_score_limit;
         self.st.defer_score_limit = true;
         self.st.using_drink = true;
-        let (start, len) = self.round.drink_span(slot);
         let mut res = Ok(());
         for k in 0..len as usize {
             let eidx = self.fm().drink_effect_ids[start as usize + k];
+            if self.fm().effects[eidx as usize].op == EffectOp::Unsupported {
+                if O::ENABLED {
+                    let id = uncarried_id.unwrap_or_else(|| self.round.drink_ids[slot].as_ref());
+                    self.observer.on_unsupported_consumable(true, id, self.master.effect_at(eidx as usize).ty());
+                } else if self.round.strict {
+                    res = self.record_unmodeled("unsupported drink effect");
+                    break;
+                }
+                continue;
+            }
             if let Err(e) = self.apply_effect_idx(eidx, NONE16) {
                 res = Err(e);
                 break;
             }
         }
-        self.st.using_drink = false;
+        let res = res.and_then(|_| self.drain_force_plays(false));
         self.st.defer_score_limit = prev_def;
-        let res = res.and_then(|_| self.drain_force_plays(false)).and_then(|_| self.check_score_limit());
+        let res = res.and_then(|_| self.check_score_limit());
+        self.st.using_drink = false;
         match res {
             Err(FastErr::ScoreLimit) => Ok(()),
             other => other,
@@ -73,7 +141,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return Err(FastErr::Illegal);
         }
         let card = self.hand_card_at(index);
-        self.card_mut(card).added_grow_count &= GROW_COUNT_MASK;
         let interactive = !recorded && !forced;
         if interactive && self.is_play_restricted(card) {
             return Err(FastErr::Illegal);
@@ -85,10 +152,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if interactive && self.st.play_count >= self.playable_this_turn() {
             return Err(FastErr::Illegal);
         }
+        // A real play resolves coupon searches even when its debit is waived.
+        let quoted = self.card_stats(card)?;
         let (stats, req) = if free {
             (FastCosts { fixed_by: NONE16, ..FastCosts::default() }, 0)
         } else {
-            self.card_stats(card)?
+            quoted
         };
         if !recorded && !forced && !self.can_pay(&stats, req) {
             return Err(FastErr::Illegal);
@@ -109,8 +178,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.in_play_card = true;
         self.st.auto_ended = false;
         let gate = self.capture_gate();
-        let play_guard = if O::ENABLED {
-            self.observer.on_play_begin(self.st.turn, self.st.limit_border)
+        let observe_play = O::ENABLED && self.observer.probes_enabled();
+        let play_guard = if observe_play {
+            let before = O::wire_snapshot(self, false).map(|frame| {
+                let costs = self.project_card_costs(card, &stats, free);
+                (frame, costs.audit())
+            });
+            self.observer.on_play_begin(self.st.turn, self.st.limit_border, before)
         } else {
             O::PlayGuard::default()
         };
@@ -132,15 +206,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             Ok(()) => false,
             Err(FastErr::ScoreLimit) => true,
             Err(e) => {
-                if O::ENABLED {
+                if observe_play {
                     self.observer.on_play_abort(play_guard);
                 }
                 if top_level { self.st.in_play_card = false; }
                 return Err(e);
             }
         };
-        if O::ENABLED {
-            if let Err(e) = self.observer.on_play_end(self.st.turn, card, forced, play_guard, hit_limit) {
+        if observe_play {
+            let after = O::wire_snapshot(self, false);
+            if let Err(e) = self.observer.on_play_end(self.st.turn, card, forced, play_guard, hit_limit, after) {
                 if top_level { self.st.in_play_card = false; }
                 return Err(e);
             }
@@ -194,19 +269,19 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         if stats.review > 0 {
             let spent = self.st.review.min(stats.review);
-            self.st.review -= spent;
+            self.write_scalar(StatusKind::review, self.st.review - spent);
             self.st.review_consumption_sum += spent;
         }
         if stats.concentration > 0 {
             let spent = self.st.concentration.min(stats.concentration);
-            self.st.concentration -= spent;
+            self.write_scalar(StatusKind::concentration, self.st.concentration - spent);
             self.st.concentration_consumption_sum += spent;
         }
         if stats.full_power > 0 {
             self.st.full_power_point = (self.st.full_power_point - stats.full_power).max(0);
         }
         if stats.aggressive > 0 {
-            self.st.aggressive = (self.st.aggressive - stats.aggressive).max(0);
+            self.write_scalar(StatusKind::enthusiastic, (self.st.aggressive - stats.aggressive).max(0));
         }
         if stats.good > 0 {
             self.reduce_layer_turns(StatusKind::parameterBuff, stats.good);
@@ -249,7 +324,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
         let mut consume_q = [0u8; MAX_ENCHANTS];
         let mut consume_qn = 0usize;
-        let mut consume_ov = false;
+        let mut consume_ov = Vec::new();
         if stats.pays_buff() && self.has_phase_enchants(PhaseKind::ExamBuffConsume) {
             let mut cevt = evt;
             cevt.has_gate = true;
@@ -260,6 +335,26 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let (n, ov) = self.take_phase_queue_copy(&mut consume_q);
             consume_qn = n;
             consume_ov = ov;
+        }
+        if self.round.strict {
+            let fc = self.card_ref(card);
+            if self.fm().forms[fc.form_idx as usize].flags & FORM_HAS_UNRESOLVED != 0 {
+                let id = self.fm().form_id_str(fc.form_idx);
+                let up = fc.up;
+                let unresolved = &self.master.card_effects(id, up as i32)["unresolved"];
+                let msg = format!("unresolved play effect on {id}#{up}: {unresolved}");
+                self.observer.set_error(msg);
+                return Err(FastErr::Illegal);
+            }
+        }
+
+        if self.card_ref(card).added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED != 0 {
+            let prof = &self.round.intrinsic_lessons[self.card_ref(card).intrinsic_lesson as usize];
+            let (value, hits) = (prof.value_delta, prof.hits_delta);
+            let fc = self.card_mut(card);
+            fc.lesson_val_add = fc.lesson_val_add.saturating_add(value as i16);
+            fc.lesson_hit_add = fc.lesson_hit_add.saturating_add(hits as i8);
+            fc.added_grow_count &= GROW_COUNT_MASK;
         }
 
         // Fire ExamCardPlay + ExamPlayTurnCountInterval + ExamPlayCountInterval with pre-payment gate!
@@ -284,7 +379,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.eg_aggr = self.st.aggressive;
         self.st.eg_conc = self.st.concentration;
 
-        let has_consume = consume_qn > 0 || consume_ov;
+        let has_consume = consume_qn > 0 || !consume_ov.is_empty();
         if usable {
             let repeats = self.take_effect_play_count_buff(card)?;
             let fc = *self.card_ref(card);
@@ -303,7 +398,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                         if link.trigger_idx != NONE16 && !self.check_trigger_idx(link.trigger_idx, Some(gate))? {
                             continue;
                         }
-                        self.apply_effect_idx_tracked(link.effect_idx, card, true)?;
+                        self.apply_root_effect(link.effect_idx, card, fc.duration_profile)?;
                     }
                 }
             } else {
@@ -312,7 +407,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             self.st.defer_score_limit = saved_limit || has_consume;
             self.check_score_limit()?;
             if self.st.pending_conc != i32::MIN {
-                self.st.concentration = self.st.pending_conc.max(0);
+                self.write_scalar(StatusKind::concentration, self.st.pending_conc.max(0));
                 self.st.pending_conc = i32::MIN;
             }
             if self.overflow.is_some() {
@@ -335,10 +430,20 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         after_card_evt.from_card = 1;
         self.fire_phase(PhaseKind::ExamCardPlayAfter, after_card_evt)?;
 
+        let pending = self.st.pending_grows_len as usize;
+        self.st.pending_grows_len = 0;
+        for i in 0..pending {
+            let (c, gid, self_grant) = self.st.pending_grows[i];
+            self.apply_granted_operand(u16::from(c), gid, self_grant)?;
+        }
+        if self.overflow.is_some() {
+            self.drain_extra_pending_grows_ov()?;
+        }
+
         // Queue ExamPlayCountIntervalAfter
         let mut after_int_q = [0u8; MAX_ENCHANTS];
         let mut after_int_n = 0usize;
-        let mut after_int_ov = false;
+        let mut after_int_ov = Vec::new();
         if self.has_phase_enchants(PhaseKind::ExamPlayCountIntervalAfter) {
             let mut aevt = evt;
             aevt.has_gate = true;
@@ -369,27 +474,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             self.move_cards_detached_one(card, dest)?;
         }
         self.set_playing_card(NONE16);
-        if self.st.pending_grows_len > 0 {
-            let pn = self.st.pending_grows_len as usize;
-            let mut tmp = [(0u8, 0u16); 16];
-            tmp[..pn].copy_from_slice(&self.st.pending_grows[..pn]);
-            self.st.pending_grows_len = 0;
-            for k in 0..pn {
-                self.apply_grow_to_card(tmp[k].0 as u16, tmp[k].1)?;
-            }
-        }
-        if self.overflow.is_some() {
-            self.drain_extra_pending_grows_ov()?;
-        }
         if !forced && !free {
             if self.st.playable_add > 0 {
                 self.st.playable_add -= 1;
+                if let Some(rows) = self.observer.wire_statuses() { rows.spend_playable(); }
             } else {
                 self.st.base_plays_spent += 1;
             }
         }
         self.set_last_played(card);
-        if O::ENABLED {
+        if O::ENABLED && self.observer.probes_enabled() {
             let frame = self.capture_audit_frame();
             self.observer.on_play_post_pop(|| frame);
         }
@@ -413,14 +507,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.push_deferred_after(card, played_form);
             }
             if has_consume {
-                self.activate_queued_batch(&consume_q[..consume_qn], consume_ov, true)?;
+                self.activate_queued_batch(&consume_q[..consume_qn], &consume_ov, true)?;
             }
             Ok(())
         })();
         self.st.resolving_play_triggers = false;
         after_res?;
-        if after_int_n > 0 || after_int_ov {
-            self.activate_queued_batch(&after_int_q[..after_int_n], after_int_ov, false)?;
+        if after_int_n > 0 || !after_int_ov.is_empty() {
+            self.activate_queued_batch(&after_int_q[..after_int_n], &after_int_ov, false)?;
         }
         self.st.defer_score_limit = saved_limit;
         self.check_score_limit()
@@ -485,7 +579,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 if link.trigger_idx != NONE16 && !self.check_trigger_idx(link.trigger_idx, Some(gate))? {
                     continue;
                 }
-                self.apply_effect_idx_tracked(link.effect_idx, card, true)?;
+                self.apply_root_effect(link.effect_idx, card, fc.duration_profile)?;
             }
         }
         Ok(())
@@ -499,8 +593,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return Ok(());
         }
         let extra = std::mem::take(&mut ov.extra_pending_grows);
-        for (c, gid) in extra {
-            self.apply_grow_to_card(c, gid)?;
+        for (c, gid, self_grant) in extra {
+            self.apply_granted_operand(c, gid, self_grant)?;
         }
         Ok(())
     }
@@ -578,27 +672,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     (lm.flags & LAYER_USES_TRUTHY) != 0 && lm.used >= lm.uses
                 };
                 if exhausted {
-                    let mut w = 0usize;
-                    for r in 0..self.st.n_layers as usize {
-                        let lr = self.st.layers[r];
-                        if lr.kind == ku && (lr.flags & LAYER_USES_TRUTHY) != 0 && lr.used >= lr.uses {
-                            continue;
-                        }
-                        self.st.layers[w] = lr;
-                        w += 1;
-                    }
-                    self.st.n_layers = w as u8;
-                    if let Some(ov) = self.overflow.as_deref_mut() {
-                        ov.extra_layers.retain(|lr| {
-                            !(lr.kind == ku && (lr.flags & LAYER_USES_TRUTHY) != 0 && lr.used >= lr.uses)
-                        });
-                        while (self.st.n_layers as usize) < MAX_LAYERS && !ov.extra_layers.is_empty() {
-                            let lr = ov.extra_layers.remove(0);
-                            self.st.layers[self.st.n_layers as usize] = lr;
-                            self.st.n_layers += 1;
-                        }
-                    }
-                    self.recompute_layer_mask();
+                    self.retain_layers(|lr| lr.kind != ku || lr.flags & LAYER_USES_TRUTHY == 0 || lr.used < lr.uses);
                 }
                 return Ok(repeats);
             }
@@ -694,7 +768,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 idx
             };
             let prior_ae = self.st.active_enchant;
-            self.st.active_enchant = NONE8;
+            self.st.active_enchant = NONE16;
             let r = self.play_card_inner(hpos, free, true, false);
             self.st.active_enchant = prior_ae;
             let _ = r?;
@@ -741,7 +815,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if self.st.n_sched == 0 {
             return Ok(());
         }
-        let turn = self.st.turn as i16;
+        let turn = self.st.turn;
         let mut due_inline = [FastSched::default(); MAX_SCHED];
         let mut dn = 0usize;
         let mut w = 0usize;
@@ -756,27 +830,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         }
         self.st.n_sched = w as u8;
-        if dn == 0 { return Ok(()); }
-        let prev_in = self.st.in_scheduled;
-        let prev_src = self.st.scheduled_src;
-        self.st.in_scheduled = true;
-        let mut res = Ok(());
-        for k in 0..dn {
-            self.st.scheduled_src = due_inline[k].src;
-            if let Err(e) = self.apply_effect_idx(due_inline[k].effect_idx, NONE16) {
-                res = Err(e);
-                break;
-            }
-        }
-        self.st.in_scheduled = prev_in;
-        self.st.scheduled_src = prev_src;
-        res
+        self.fire_due_batch(&due_inline[..dn])
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn fire_scheduled_ov(&mut self, phase: u8) -> FR {
-        let turn = self.st.turn as i16;
+        let turn = self.st.turn;
         let mut due = Vec::new();
         let mut w = 0usize;
         for r in 0..self.st.n_sched as usize {
@@ -805,21 +865,23 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.st.n_sched += 1;
             }
         }
+        self.fire_due_batch(&due)
+    }
+
+    fn fire_due_batch(&mut self, due: &[FastSched]) -> FR {
         if due.is_empty() { return Ok(()); }
+        let saved_limit = std::mem::replace(&mut self.st.defer_score_limit, true);
         let prev_in = self.st.in_scheduled;
         let prev_src = self.st.scheduled_src;
         self.st.in_scheduled = true;
-        let mut res = Ok(());
-        for sc in due {
+        let res = due.iter().try_for_each(|sc| {
             self.st.scheduled_src = sc.src;
-            if let Err(e) = self.apply_effect_idx(sc.effect_idx, NONE16) {
-                res = Err(e);
-                break;
-            }
-        }
+            self.apply_effect_idx(sc.effect_idx, self.playing_card())
+        });
+        self.st.defer_score_limit = saved_limit;
         self.st.in_scheduled = prev_in;
         self.st.scheduled_src = prev_src;
-        res
+        res.and_then(|()| self.check_score_limit())
     }
 
     #[inline]
@@ -1020,9 +1082,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             + p(self.layer_val(StatusKind::aggressiveAddMultiple))),
                     );
                     if add != 0 {
-                        self.st.aggressive = (self.st.aggressive + add).max(0);
+                        self.write_scalar(StatusKind::enthusiastic, (self.st.aggressive + add).max(0));
                         self.note_batch_aggressive(v, add);
-                        let from_item = self.st.active_enchant != NONE8
+                        let from_item = self.st.active_enchant != NONE16
                             && (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0;
                         if !from_item {
                             self.st.aggressive_pending = true;
@@ -1144,6 +1206,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         if self.round.reset_aggressive {
             self.st.aggressive = 0;
+            if let Some(rows) = self.observer.wire_statuses() { rows.reset_aggressive(); }
             self.st.deferred_aggressive = 0;
         }
         let full = self.st.stance_ty == 3;
@@ -1162,7 +1225,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.turn += 1;
         self.st.turn_start_limit_turn = self.st.limit_turn as i16;
         if self.st.turn <= self.st.limit_turn && self.st.review > 0 && (self.st.review_grant_turn as i32) < self.st.turn - 1 {
-            self.st.review -= 1;
+            self.write_scalar(StatusKind::review, self.st.review - 1);
             self.st.review_consumption_sum += 1;
         }
         self.st.play_count = 0;
@@ -1217,7 +1280,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         qevt.queue = true;
         let mut timers_buf = [0u8; MAX_ENCHANTS];
         let mut timers_n = 0usize;
-        let mut timers_ov = false;
+        let mut timers_ov = Vec::new();
         if self.has_phase_enchants(PhaseKind::ExamTurnTimer) {
             self.clear_phase_queue();
             self.fire_phase(PhaseKind::ExamTurnTimer, qevt)?;
@@ -1228,7 +1291,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
         let mut intervals_buf = [0u8; MAX_ENCHANTS];
         let mut intervals_n = 0usize;
-        let mut intervals_ov = false;
+        let mut intervals_ov = Vec::new();
         if self.has_phase_enchants(PhaseKind::ExamTurnInterval) {
             self.clear_phase_queue();
             self.fire_phase(PhaseKind::ExamTurnInterval, qevt)?;
@@ -1296,16 +1359,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.tick_phase(PhaseKind::StartPlay, qevt)?;
                 let mut starts_buf = [0u8; MAX_ENCHANTS];
                 let (sn, sov) = self.take_phase_queue_copy(&mut starts_buf);
-                if sn > 0 || sov {
-                    self.activate_queued_batch(&starts_buf[..sn], sov, false)?;
+                if sn > 0 || !sov.is_empty() {
+                    self.activate_queued_batch(&starts_buf[..sn], &sov, false)?;
                 }
             }
-            if timers_n > 0 || timers_ov {
-                self.activate_queued_batch(&timers_buf[..timers_n], timers_ov, true)?;
+            if timers_n > 0 || !timers_ov.is_empty() {
+                self.activate_queued_batch(&timers_buf[..timers_n], &timers_ov, true)?;
             }
             self.fire_scheduled(0)?;
-            if intervals_n > 0 || intervals_ov {
-                self.activate_queued_batch(&intervals_buf[..intervals_n], intervals_ov, true)?;
+            if intervals_n > 0 || !intervals_ov.is_empty() {
+                self.activate_queued_batch(&intervals_buf[..intervals_n], &intervals_ov, true)?;
             }
             Ok(())
         })();

@@ -8,6 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 type EndgameSim = SimCore<NoopObserver, EndgameCaptureSelect>;
 
+// A saved/restored RNG word is not evidence of a random-free transition:
+// even a rejected card can read hidden randomness while computing its cost.
+#[inline]
+fn random_free(b: &EndgameSim, before: u32) -> bool {
+    !b.selector().used_rng && b.rng() == before
+}
+
 const TT_CAP: usize = 262_144;
 
 #[derive(Default)]
@@ -141,7 +148,7 @@ impl Walk {
         let result = child.step(action);
         let captured = child.selector_mut().take_captured();
         child.selector_mut().disarm();
-        if self.public && child.rng() != parent.rng() {
+        if self.public && !random_free(&child, parent.rng()) {
             self.complete = false;
             self.stopped = true;
             self.boards.push(child);
@@ -227,7 +234,7 @@ impl Walk {
         let mut actions = std::mem::take(&mut self.menus[depth]);
         let rng = b.rng();
         self.complete &= legal_menu_sim(b, &mut actions).1;
-        if self.public && b.rng() != rng {
+        if self.public && !random_free(b, rng) {
             self.complete = false;
             self.stopped = true;
             self.menus[depth] = actions;
@@ -332,7 +339,7 @@ fn expand_one(parent: &EndgameSim, prefix: &[RecordedCommand], action: i32, pick
     let result = child.step(action);
     let captured = child.selector_mut().take_captured();
     child.selector_mut().disarm();
-    if public && child.rng() != parent.rng() {
+    if public && !random_free(&child, parent.rng()) {
         *complete = false;
         return;
     }
@@ -416,7 +423,7 @@ fn forest_sim(
     let mut roots = Vec::new();
     let mut probe = root_sim.clone();
     let mut checked = legal_menu_sim(&mut probe, &mut roots).1 && base_clean;
-    if public && probe.rng() != root_sim.rng() {
+    if public && !random_free(&probe, root_sim.rng()) {
         return (BestLine::empty(-1), 0, false);
     }
     drop(probe);
@@ -463,7 +470,7 @@ fn forest_sim(
             for mut task in frontier {
                 let rng = task.board.rng();
                 prep_complete &= legal_menu_sim(&mut task.board, &mut menu).1;
-                if public && task.board.rng() != rng {
+                if public && !random_free(&task.board, rng) {
                     return (prep_best, prep_steps, false);
                 }
                 dedup_equivalent_actions_sim(&task.board, &mut menu);
@@ -541,6 +548,98 @@ fn forest_sim(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::FastEngine;
+
+    #[test]
+    fn public_proof_rejects_a_rewound_cost_lottery_but_proves_a_fixed_coupon() {
+        for random in [true, false] {
+            let mut tables = data!({});
+            for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+            let order = if random { "Random" } else { "Last" };
+            tables["ProduceCardSearch"] = data!([{"id":"couponTarget","cardPositionType":"DeckHand",
+                "orderType":order,"limitCount":1}]);
+            tables["ProduceExamEffect"] = data!([
+                {"id":"grant","effectType":"ExamSearchPlayCardStaminaConsumptionChange","effectValue1":0,
+                    "effectCount":1,"produceCardSearchId":"couponTarget"},
+                {"id":"win","effectType":"ExamAggressive","effectValue1":90,"effectCount":1}
+            ]);
+            tables["ProduceDrink"] = data!([{"id":"coupon","produceDrinkEffectIds":["grant"]}]);
+            tables["ProduceCard"] = data!([{"id":"blank"},
+                {"id":"winner","stamina":5,"playEffects":[{"produceExamEffectId":"win"}]}]);
+            let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+            let mut b = Engine::empty(master, &mut data!({}));
+            b.turn = 1; b.limit_turn = 1; b.play_per_turn = 1; b.stamina = 1; b.max_stamina = 1;
+            let blank = b.add_card(data!({"id":"blank"}));
+            let winner = b.add_card(data!({"id":"winner"}));
+            b.pools.deck.push(blank); b.pools.hand.push(winner);
+            b.drinks.push(Drink::new(data!("coupon")).unwrap());
+            let mut sim = FastEngine::try_from_engine(&b).unwrap();
+            let deadline = || Instant::now() + Duration::from_secs(5);
+            // Probe both at the root and one step into DFS/parallel frontier preparation.
+            for already_granted in [false, true] {
+                if already_granted { sim.step(-2).unwrap(); }
+                for seed in [1, u32::MAX] {
+                    sim.clear_future_deck_and_set_rng(seed);
+                    let (line, _, proven) = fixed_before_sim(&sim, 64, deadline(), None);
+                    assert!(proven);
+                    // Seed 1 discounts the deck blank, so the winning hand action disappears
+                    // and no subsequent step consumes RNG: checking only the final word lies.
+                    assert_eq!(line.rank.score, if random && seed == 1 { 0 } else { 90 });
+                }
+                for threads in [1, 3] {
+                    let (line, _, proven) = solve_public_sim(&sim, deadline(), None, threads);
+                    assert_eq!(proven, !random);
+                    if proven {
+                        let mut replay = sim.clone();
+                        for cmd in &line.commands { replay.step(cmd.action).unwrap(); }
+                        assert!(replay.is_finished());
+                        assert_eq!(replay.score_of(), 90);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_tt_keeps_lower_score_when_it_unlocks_the_winning_card() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        tables["ProduceDrink"] = data!([
+            {"id":"draw","produceDrinkEffectIds":["draw"]},
+            {"id":"count","produceDrinkEffectIds":["perHand","shield"]}
+        ]);
+        tables["ProduceCardSearch"] = data!([{"id":"hand","cardPositionType":"Hand"}]);
+        tables["ProduceExamEffect"] = data!([
+            {"id":"draw","effectType":"ExamCardDraw","effectValue1":1,"effectCount":1},
+            {"id":"perHand","effectType":"ExamEffectPerSearchCount","produceCardSearchId":"hand","chainProduceExamEffectId":"ten"},
+            {"id":"ten","effectType":"ExamAggressive","effectValue1":10,"effectCount":1},
+            {"id":"shield","effectType":"ExamBlock","effectValue1":1,"effectCount":1},
+            {"id":"win","effectType":"ExamAggressive","effectValue1":90,"effectCount":1}
+        ]);
+        tables["ProduceExamTrigger"] = data!([{"id":"shieldAndLowScore","fieldStatusTypes":["BlockUp","ConditionThresholdMultiple"],
+            "fieldStatusValues":[1,10],"fieldStatusCheckTypes":["","ProduceExamFieldStatusCheckType_Not"]}]);
+        tables["ProduceCard"] = data!([{"id":"winner","playProduceExamTriggerId":"shieldAndLowScore",
+            "playEffects":[{"produceExamEffectId":"win"}]}]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{"handLimit":1},"tables":tables})).unwrap());
+        let mut b = Engine::empty(master, &mut data!({}));
+        b.turn = 1; b.limit_turn = 1; b.play_per_turn = 1;
+        let card = b.add_card(data!({"id":"winner"})); b.pools.deck.push(card);
+        for id in ["draw", "count"] { b.drinks.push(Drink::new(data!(id)).unwrap()); }
+        // draw->count and count->draw have identical resources, pools, and drinks, but only
+        // the lower-scoring order may play the shielded finisher.
+        let sim = FastEngine::try_from_engine(&b).unwrap();
+        for (order, score, can_finish) in [([-2, -3], 10, false), ([-3, -2], 0, true)] {
+            let mut after = sim.clone();
+            for action in order { after.step(action).unwrap(); }
+            assert_eq!((after.hand_len(), after.score_of(), after.can_play_card(0)), (1, score, can_finish));
+        }
+        for threads in [1, 3] {
+            let (line, _, proven) = solve_public_sim(&sim, Instant::now() + Duration::from_secs(5), None, threads);
+            assert!(proven);
+            assert_eq!((line.first_action, line.rank.score), (-3, 90));
+        }
+    }
+
     #[test]
     fn fixed_hold_does_not_hide_a_later_interactive_discard() {
         let mut tables = data!({});

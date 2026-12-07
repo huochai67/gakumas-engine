@@ -319,27 +319,7 @@ fn legal_menu_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
 ) -> (bool, bool) {
     out.clear();
     let u0 = e.unmodeled_len();
-    let mut buf = [0i32; 28];
-    if e.overflow.is_none() {
-        let (n, has_card) = e.legal_actions(&mut buf, None);
-        out.extend_from_slice(&buf[..n]);
-        return (has_card, e.unmodeled_len() == u0);
-    }
-    let mut has_card = false;
-    let hn = e.hand_len();
-    for i in 0..hn {
-        if e.can_play_card(i) {
-            out.push(i as i32);
-            has_card = true;
-        }
-    }
-    let nd = e.drinks_len();
-    for di in 0..nd {
-        if e.drink_uses(di) > 0 {
-            out.push(-2 - di as i32);
-        }
-    }
-    out.push(-1);
+    let has_card = e.legal_actions(|a| out.push(a), None);
     (has_card, e.unmodeled_len() == u0)
 }
 
@@ -1633,6 +1613,7 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
     }
     e.gimmick_zeal = gimmick_zeal;
     e.gimmick_enthusiastic = gimmick_zeal + e.status_value("zeal");
+    let turn = e.turn;
     if want_playable_total > 0 {
         let base_cap = e.playable_this_turn();
         if want_playable_total > base_cap {
@@ -1641,7 +1622,7 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
                 "playableValueAdd",
                 want_playable_total - base_cap,
                 1,
-                Some(e.turn as i64),
+                Some(i64::from(turn)),
             ));
         }
     }
@@ -1650,7 +1631,6 @@ pub fn hydrate_obs_engine(master: Arc<Master>, mut spec: Cell) -> R<Engine> {
     // (players frequently stack multiple copies of the same item/card enchant).
     // Temporarily set `in_turn_start = true` so `effectTurn = rem_turns` produces exact
     // `expires_turn = cur_turn + rem_turns - 1` (matching `rem_turns = exp - cur_turn + 1`).
-    let turn = e.turn;
     let prev_in_turn_start = e.x.in_turn_start;
     e.x.in_turn_start = true;
     for row in active_enchants {

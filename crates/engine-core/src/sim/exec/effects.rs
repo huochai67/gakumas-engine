@@ -11,13 +11,35 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // Effect Execution VM (dense match jump table, ZERO Cell!)
     // ------------------------------------------------------------------
     pub(crate) fn apply_effect_idx(&mut self, eidx: u16, card: u16) -> FR {
-        self.apply_effect_idx_tracked(eidx, card, false)
+        self.apply_effect_idx_tracked(eidx, card, false, 0)
     }
 
-    pub(super) fn apply_effect_idx_tracked(&mut self, eidx: u16, card: u16, is_root: bool) -> FR {
+    pub(super) fn apply_root_effect(&mut self, eidx: u16, card: u16, duration_profile: u32) -> FR {
+        self.apply_effect_idx_tracked(eidx, card, true, duration_profile)
+    }
+
+    fn apply_effect_idx_tracked(&mut self, eidx: u16, card: u16, is_root: bool, duration_profile: u32) -> FR {
         let (eff, is_inline) = self.get_effect(eidx);
-        if eff.op == EffectOp::Unsupported {
-            return self.record_unmodeled("unsupported effect type");
+        if eff.op == EffectOp::Unsupported || (O::ENABLED && self.observer.wire_enabled()) {
+            let (id, ty) = if is_inline {
+                match &self.round.inline_effect_rows[(eidx & !EFF_INLINE_BIT) as usize] {
+                    Ok(row) => (s(crate::master_views::text_field(row, "id", "Id")),
+                                s(crate::master_views::text_field(row, "effectType", "EffectType"))),
+                    Err(reason) => {
+                        let reason = reason.clone();
+                        return self.record_unmodeled(&reason);
+                    }
+                }
+            } else {
+                let view = self.master.effect_at(eidx as usize);
+                (view.id(), view.ty())
+            };
+            if O::ENABLED && self.observer.wire_enabled() {
+                self.observer.on_effect_id(id);
+            }
+            if eff.op == EffectOp::Unsupported {
+                return self.record_unmodeled(&format!("unsupported effect type {ty} (effect {id})"));
+            }
         }
         let prior_card = self.effect_source();
         let prior_non_lesson = self.st.non_lesson_source;
@@ -26,7 +48,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.non_lesson_source = eff.non_lesson_source;
         self.st.effect_stamina_reduced = false;
 
-        let pre = if O::ENABLED {
+        let pre = if O::ENABLED && self.observer.probes_enabled() {
             let lb = self.st.limit_border;
             let frame = if lb > 0 { Some(self.capture_audit_frame()) } else { None };
             self.observer.on_effect_pre(lb, || frame.unwrap())
@@ -34,12 +56,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             self.observer.on_effect_pre(0, || unreachable!())
         };
 
-        let mut res = self.exec_effect(eff, is_inline, card);
+        let mut res = self.exec_effect(eff, eidx, card, duration_profile);
         if res.is_ok()
             && self.st.effect_stamina_reduced
-            && self.st.active_enchant == NONE8
+            && self.st.active_enchant == NONE16
             && !self.st.in_gimmick
-            && self.st.scheduled_src == 0
+            && !matches!(self.st.scheduled_src, 1 | 2)
         {
             let mut evt = EVT_NONE;
             evt.card = card;
@@ -49,7 +71,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if res.is_ok() {
             res = self.check_score_limit();
         }
-        if O::ENABLED {
+        if O::ENABLED && self.observer.probes_enabled() {
             let cap = matches!(res, Err(FastErr::ScoreLimit));
             self.observer.on_effect_post(pre, is_root, set_terminal, cap);
         }
@@ -74,7 +96,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         loop {
             let src = self.effect_source();
             let hits = base + if src != NONE16 {
-                self.card_ref(src).lesson_hit_add as i32
+                let card = self.card_ref(src);
+                i32::from(card.lesson_hit_add) + i32::from(card.granted_lesson_hits)
             } else {
                 0
             };
@@ -155,13 +178,37 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
     }
 
-    pub(super) fn exec_effect(&mut self, e: FastEffect, is_inline: bool, card: u16) -> FR {
+    fn resolve_child(&mut self, inline: bool, pos: usize) -> FR<Option<u16>> {
+        let links = if inline { &self.round.inline_chain_effects } else { &self.fm().chain_effects };
+        match links.resolve(pos) {
+            Ok(idx) => Ok(Some(idx)),
+            Err(msg) => {
+                self.record_unmodeled(&msg)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn duration_turns(&self, effect: &FastEffect, profile: u32, target: DurationTarget, default: i32) -> i32 {
+        if profile != 0 {
+            if let Some(base) = effect.duration_base {
+                let (delta, floor) = self.round.duration_profiles[profile as usize - 1][target as usize];
+                if floor != 0 {
+                    return (i64::from(base) + delta).max(floor) as i32;
+                }
+            }
+        }
+        nz(effect.turns, default)
+    }
+
+    fn exec_effect(&mut self, e: FastEffect, eidx: u16, card: u16, duration_profile: u32) -> FR {
+        let is_inline = eidx & EFF_INLINE_BIT != 0;
         let count = nz(e.count as i32, 1);
         let raw_count = e.count as i32;
-        let turns = e.turns as i32;
+        let turns = e.turns;
         let card_cnt = nz(e.v1, e.count as i32).max(1);
         // Apply card-level grow deltas for root card effects
-        let is_card_root = card != NONE16 && card == self.playing_card() && self.st.active_enchant == NONE8;
+        let is_card_root = card != NONE16 && card == self.playing_card() && self.st.active_enchant == NONE16;
         let fc = if is_card_root { *self.card_ref(card) } else { FastCard::default() };
 
         match e.op {
@@ -199,14 +246,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             EffectOp::ExamLessonDependExamCardPlayAggressive => {
                 let before = self.st.aggressive;
                 self.effect_lessons(guarded_gain(before, e.v1 + fc.dep_aggr_add as i32), count)?;
-                self.st.aggressive = retained(before, e.v2);
+                self.write_scalar(StatusKind::enthusiastic, retained(before, e.v2));
                 Ok(())
             }
             EffectOp::ExamLessonDependExamReview => {
                 let before = self.st.review;
                 self.effect_lessons(guarded_gain(before, e.v1 + fc.dep_review_add as i32), count)?;
                 if e.v2 > 0 {
-                    self.st.review = retained(before, e.v2);
+                    self.write_scalar(StatusKind::review, retained(before, e.v2));
                 }
                 Ok(())
             }
@@ -304,21 +351,21 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             EffectOp::ExamBlockAddDown => self.apply_status(StatusKind::blockAddDown, 0, nz(turns, 1), e.status_val_fallback, e.status_turn_fallback, 0, NONE16),
             EffectOp::ExamParameterBuff => {
-                let t = (nz(turns, 3) + fc.dur_param_delta as i32).max(1);
+                let t = self.duration_turns(&e, duration_profile, DurationTarget::ParameterBuff, 3);
                 self.apply_status(StatusKind::parameterBuff, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)
             }
             EffectOp::ExamParameterBuffAdditive => self.apply_status(StatusKind::parameterBuffAdditive, e.v1, turns, e.status_val_fallback, e.status_turn_fallback, 0, NONE16),
             EffectOp::ExamParameterBuffAdditiveFix => self.apply_status(StatusKind::parameterBuffAddFix, e.v1, turns, e.status_val_fallback, e.status_turn_fallback, 0, NONE16),
             EffectOp::ExamParameterBuffMultiplePerTurn => {
-                let t = (nz(turns, 3) + fc.dur_pt_delta as i32).max(1);
+                let t = self.duration_turns(&e, duration_profile, DurationTarget::ParameterBuffPerTurn, 3);
                 self.apply_status(StatusKind::parameterBuffPerTurn, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)
             }
             EffectOp::ExamStaminaConsumptionDown => {
-                let t = (nz(turns, 3) + fc.dur_stam_down_delta as i32).max(1);
+                let t = self.duration_turns(&e, duration_profile, DurationTarget::StaminaDown, 3);
                 self.apply_status(StatusKind::staminaConsumptionDown, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)
             }
             EffectOp::ExamStaminaConsumptionAdd => {
-                let t = (nz(turns, 1) + fc.dur_stam_add_delta as i32).max(1);
+                let t = self.duration_turns(&e, duration_profile, DurationTarget::StaminaAdd, 1);
                 self.apply_status(StatusKind::staminaConsumptionAdd, 0, t, 0, 0, 0, NONE16)
             }
             EffectOp::ExamStaminaConsumptionDownFix => self.apply_status(StatusKind::staminaConsumptionDownFix, e.v1, turns, e.status_val_fallback, e.status_turn_fallback, 0, NONE16),
@@ -411,9 +458,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             EffectOp::ExamAggressiveValueMultiple => {
                 let add = gain_f(self.st.aggressive, e.v1);
                 if add != 0 {
-                    self.st.aggressive = (self.st.aggressive + add).max(0);
+                    self.write_scalar(StatusKind::enthusiastic, (self.st.aggressive + add).max(0));
                     self.note_batch_aggressive(add, add);
-                    let from_item = self.st.active_enchant != NONE8
+                    let from_item = self.st.active_enchant != NONE16
                         && (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0;
                     if !from_item { self.st.aggressive_pending = true; }
                 }
@@ -423,7 +470,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             EffectOp::ExamCardPlayAggressive => {
                 self.add_aggressive((e.v1 + fc.aggr_add as i32) * count)?;
                 let ae = self.st.active_enchant;
-                if ae == NONE8 || (self.enchant_ref(ae as usize).flags & ENC_ENCORE) != 0 {
+                if ae == NONE16 || (self.enchant_ref(ae as usize).flags & ENC_ENCORE) != 0 {
                     self.flush_aggressive_hooks()?;
                     self.tick_phase(PhaseKind::ExamAggressiveUpInterval, EVT_NONE)?;
                 }
@@ -448,7 +495,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             EffectOp::ExamLessonBuff => self.add_concentration((e.v1 + fc.conc_add as i32) * count),
             EffectOp::ExamLessonBuffReduce => {
-                self.st.concentration = (self.st.concentration - e.v1).max(0);
+                self.write_scalar(StatusKind::concentration, (self.st.concentration - e.v1).max(0));
                 Ok(())
             }
             EffectOp::ExamParameterBuffReduce => {
@@ -462,7 +509,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             EffectOp::ExamParameterBuffDependLessonBuff => {
                 let before = self.st.concentration;
                 self.apply_status(StatusKind::parameterBuff, 0, guarded_gain(before, e.v1), 0, 0, 0, NONE16)?;
-                if e.v2 > 0 { self.st.concentration = retained(before, e.v2); }
+                if e.v2 > 0 { self.write_scalar(StatusKind::concentration, retained(before, e.v2)); }
                 Ok(())
             }
             EffectOp::ExamLessonBuffPerSearchCount => {
@@ -484,14 +531,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 let before = self.st.aggressive;
                 let amt = guarded_gain(before, e.v1);
                 for _ in 0..raw_count { self.add_review(amt, false)?; }
-                self.st.aggressive = retained(before, e.v2);
+                self.write_scalar(StatusKind::enthusiastic, retained(before, e.v2));
                 Ok(())
             }
             EffectOp::ExamLessonAddMultipleLessonBuff => {
                 let before = self.st.concentration;
                 if before > 0 {
                     let add = ((i64::from(before) * i64::from(e.v1)) as f32 / 1000.0).ceil() as i32;
-                    self.st.concentration += add;
+                    self.write_scalar(StatusKind::concentration, before + add);
                     if add > 0 { self.fire_watch(WatchKind::LessonBuff, add)?; }
                 }
                 Ok(())
@@ -512,17 +559,26 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             EffectOp::ExamStatusEnchant => {
                 let lim = if raw_count > 0 { raw_count as i16 } else { 0 };
-                self.register_enchant(e.enchant_idx, NONE16, self.st.using_drink, false, lim, 0, e.turns)
+                self.register_enchant(e.enchant_idx, NONE16, self.st.using_drink, false, lim, 0, e.turns as i16)
             }
             EffectOp::ExamStatusEnchantEncore => {
                 if card != NONE16 {
                     self.card_mut(card).flags |= CARD_ENCORE_REG;
                 }
-                self.register_enchant(e.enchant_idx, card, self.st.using_drink, true, count as i16, e.v1 as i8, e.turns)
+                self.register_enchant(e.enchant_idx, card, self.st.using_drink, true, count as i16, e.v1 as i8, e.turns as i16)
             }
             EffectOp::ExamCardDraw => self.draw(card_cnt, false),
             EffectOp::ExamCardUpgrade => self.exec_card_upgrade(e),
             EffectOp::ExamCardMove => self.exec_card_move(e),
+            EffectOp::MissingCardMoveSearch => {
+                let row = if is_inline {
+                    self.round.inline_effect_rows[(eidx & !EFF_INLINE_BIT) as usize].as_ref().unwrap()
+                } else {
+                    self.master.effect_at(eidx as usize).as_row()
+                };
+                let sid = s(crate::master_views::text_field(row, "produceCardSearchId", "ProduceCardSearchId"));
+                self.record_unmodeled(&format!("card move search {sid} not in master data"))
+            }
             EffectOp::ExamCardShuffleDeckGrave => self.shuffle_grave_into_deck(),
             EffectOp::ExamCardShuffleDeckLost => self.shuffle_lost_into_deck(),
             EffectOp::ExamHandGraveCountCardDraw => self.exec_hand_grave_draw(e),
@@ -534,38 +590,35 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 if e.chain_len == 0 {
                     return self.record_unmodeled("ExamEffectPerSearchCount without a chain effect");
                 }
-                let inner = if is_inline {
-                    self.round.inline_chain_effects[e.chain_start as usize]
-                } else {
-                    self.fm().chain_effects[e.chain_start as usize]
-                };
                 let matches = self.search_count_idx(e.search_idx)?;
                 for _ in 0..matches {
-                    self.apply_effect_idx(inner, card)?;
+                    if let Some(inner) = self.resolve_child(is_inline, e.chain_start as usize)? {
+                        self.apply_effect_idx(inner, card)?;
+                    }
                 }
                 Ok(())
             }
             EffectOp::ExamEffectTimer | EffectOp::ExamEffectTimerEndTurn => {
                 let phase = if e.op == EffectOp::ExamEffectTimerEndTurn { 1 } else { 0 };
                 let delay = if phase == 0 { nz(turns, e.v1).max(1) } else { e.v1 };
-                let at = (self.st.turn + delay) as i16;
-                let src = if self.st.active_enchant != NONE8 {
-                    if (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0 { 1 } else { 0 }
+                let at = self.st.turn + delay;
+                let src = if self.st.active_enchant != NONE16 {
+                    if (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_FROM_ITEM) != 0 { 1 } else { 5 }
                 } else if self.st.scheduled_src != 0 {
                     self.st.scheduled_src
                 } else if self.st.in_gimmick {
                     2
+                } else if self.st.using_drink {
+                    3
+                } else if self.playing_card() != NONE16 {
+                    4
                 } else {
                     0
                 };
                 let cs = e.chain_start as usize;
                 let cl = e.chain_len as usize;
                 for k in 0..cl {
-                    let effect_idx = if is_inline {
-                        self.round.inline_chain_effects[cs + k]
-                    } else {
-                        self.fm().chain_effects[cs + k]
-                    };
+                    let Some(effect_idx) = self.resolve_child(is_inline, cs + k)? else { continue };
                     self.push_sched(FastSched {
                         at_turn: at,
                         phase,
@@ -579,12 +632,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 let cs = e.chain_start as usize;
                 let cl = e.chain_len as usize;
                 for k in 0..cl {
-                    let ce = if is_inline {
-                        self.round.inline_chain_effects[cs + k]
-                    } else {
-                        self.fm().chain_effects[cs + k]
-                    };
-                    self.apply_effect_idx(ce, card)?;
+                    if let Some(child) = self.resolve_child(is_inline, cs + k)? {
+                        self.apply_effect_idx(child, card)?;
+                    }
                 }
                 Ok(())
             }
@@ -592,7 +642,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             EffectOp::ExamCardDuplicate | EffectOp::ExamCardCreateSearch => {
                 self.create_copies_fast(e, card_cnt)
             }
-            EffectOp::Unsupported => self.record_unmodeled("unsupported effect type"),
+            EffectOp::Unsupported => unreachable!("unmodeled opcode handled before effect entry"),
         }
     }
 
@@ -693,19 +743,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let nc = self.pick_cards(e.search_idx, 0, e, false, &mut cands)?;
         let gs = e.grow_start as usize;
         let gl = e.grow_len as usize;
-        for i in 0..nc {
-            let c = cands.as_slice()[i];
-            for k in 0..gl {
-                let gid = if is_inline {
-                    self.round.inline_grow_ids[gs + k]
-                } else {
-                    self.fm().grow_ids[gs + k]
-                };
-                if self.playing_card() == c {
-                    self.push_pending_grow(c, gid);
-                } else {
-                    self.apply_grow_to_card(c, gid)?;
-                }
+        for k in 0..gl {
+            let gid = if is_inline {
+                self.round.inline_grow_ids[gs + k]
+            } else {
+                self.fm().grow_ids[gs + k]
+            };
+            for &c in &cands.as_slice()[..nc] {
+                self.apply_grow_to_card(c, gid)?;
             }
         }
         Ok(())
@@ -728,7 +773,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         } else {
             if sr.is_self
-                && self.st.active_enchant != NONE8
+                && self.st.active_enchant != NONE16
                 && (self.enchant_ref(self.st.active_enchant as usize).flags & ENC_ENCORE) != 0
             {
                 return Ok(());
@@ -806,13 +851,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
             self.observer
                 .on_card_create_single(nc, &id_owned, up as i32, pos_str)?;
+            self.observer.on_generated_card(nc, fi, true);
             self.arm_card_growth_one(nc)?;
-            let eff_dest = if dest == MovePos::Hand && self.hand_slots() == 0 {
-                MovePos::DeckTop
-            } else {
-                dest
-            };
-            return self.move_cards(&[nc], eff_dest, eff_dest == MovePos::Hand);
+            let arrivals = self.place_created_only(&[nc], dest);
+            return self.fire_created_arrivals(&[nc][..arrivals]);
         }
         let batch = self
             .observer
@@ -820,6 +862,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let mut created = Vec::with_capacity(count);
         for _ in 0..count {
             let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
+            self.observer.on_generated_card(nc, fi, true);
             self.arm_card_growth_one(nc)?;
             created.push(nc);
         }
@@ -834,11 +877,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             pos_str,
             [&piles[0], &piles[1], &piles[2], &piles[3], &piles[4]],
         );
-        if arrivals > 0 {
+        self.fire_created_arrivals(&created[..arrivals])
+    }
+
+    fn fire_created_arrivals(&mut self, cards: &[u16]) -> FR {
+        if !cards.is_empty() {
             if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
-                self.check_support_upgrades(&created[..arrivals])?;
+                self.check_support_upgrades(cards)?;
             }
-            for &c in &created[..arrivals] {
+            for &c in cards {
                 self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, false)?;
             }
         }
@@ -1032,283 +1079,23 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     let id_str = self.fm().form_id_str(fc.form_idx).to_owned();
                     self.observer
                         .on_card_create_single(nc, &id_str, fc.up as i32, "copy")?;
+                    self.observer.on_generated_card(nc, fc.form_idx, false);
                 }
                 created.push(nc);
             }
             return self.move_cards(created.as_slice(), dest, dest == MovePos::Hand);
         }
-        // Fresh pool (ProduceCardPool) creation (e.g. SSR random drink!)
-        let plan = self.round.plan_code;
-        let ps = sr.pool_start as usize;
-        let pl = sr.pool_len as usize;
-        let mut forms: Vec<u16> = Vec::with_capacity(pl.max(32));
-        {
-            let entries = &self.fm().pool_entries[ps..ps + pl];
-            for ent in entries {
-                if (ent.plan_code != 0 && ent.plan_code != plan && !self.round.is_whitelisted(ent.form_idx))
-                    || self.round.is_blacklisted(ent.form_idx)
-                {
-                    continue;
-                }
-                let copies = if eff.pick_is_select { 1 } else { ent.copies as usize };
-                if copies == 0 { continue; }
-                for _ in 0..copies {
-                    forms.push(ent.form_idx);
-                }
-            }
-        }
-        let hooked = eff.pick_is_select && S::HAS_HOOK && self.selector.has_active_hook();
-        let shortage_bounds = if eff.pick_shortage {
-            let mut smin = (eff.pick_min as i32).max(0);
-            let mut smax = if eff.pick_max != 0 {
-                eff.pick_max as i32
-            } else {
-                smin
-            };
-            let found = if eff.pick_ref_search != NONE16 {
-                self.search_count_idx(eff.pick_ref_search)?
-            } else {
-                0
-            };
-            smin = (smin - found).max(0);
-            smax = (smax - found).max(0);
-            Some((smin, smax))
-        } else {
-            None
-        };
-        if shortage_bounds.is_some_and(|(_, smax)| smax <= 0) && !hooked {
-            if sr.order == SearchOrder::Random {
-                for _ in 0..forms.len() {
-                    self.next_key();
-                }
-            }
-            return Ok(());
-        }
-        if hooked {
-            let n = forms.len();
-            if sr.order == SearchOrder::Random && n > 0 {
-                for _ in 0..n { self.next_key(); }
-                Self::order_forms_with(self, &mut forms, sr.order);
-            }
-            if sr.limit > 0 {
-                forms.truncate(sr.limit as usize);
-            }
-            let mut min = (eff.pick_min as i32).max(0);
-            let mut max = (eff.pick_max as i32).max(min);
-            if !self.selector.is_recorded_history() && eff.pick_shortage {
-                let found = self.search_count_idx(eff.pick_ref_search)?;
-                min = (min - found).max(0);
-                max = (max - found).max(0);
-            }
-            let cands: Vec<SelectCand> = forms
-                .iter()
-                .map(|&fi| {
-                    let f = self.fm().forms[fi as usize];
-                    SelectCand {
-                        handle: NONE16,
-                        form_idx: fi,
-                        id_hash: f.id_hash,
-                        up: f.upgrade_count,
-                        cust_count: 0,
-                        is_trouble: (f.flags & FORM_IS_TRB) != 0,
-                    }
-                })
-                .collect();
-            let fm_ptr = self.fm;
-            let meta = SelectMeta {
-                turn: self.st.turn,
-                effect_tag: 0x51e7_0001_cafe_babe ^ ((eff.op as u64) << 8) ^ (eff.move_pos as u64),
-                is_deck_hold: eff.op == EffectOp::ExamCardMove
-                    && eff.move_pos == MovePos::Hold
-                    && matches!(sr.pos, SearchPos::Deck | SearchPos::DeckGrave),
-                destructive: matches!(eff.move_pos, MovePos::Grave | MovePos::Lost | MovePos::Deck),
-            };
-            let outcome = self.selector.select_indexes(
-                &cands,
-                min.min(cands.len() as i32),
-                max.min(cands.len() as i32),
-                meta,
-                unsafe { &(*fm_ptr).form_ids },
-            )?;
-            if let SelectOutcome::Picked(indexes) = outcome {
-                if indexes.is_empty() {
-                    return Ok(());
-                }
-                let mut created = SmallU16::new();
-                for idx in indexes {
-                    let fi = forms[idx];
-                    let up = self.fm().forms[fi as usize].upgrade_count;
-                    let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
-                    if O::ENABLED {
-                        let id_str = self.fm().form_id_str(fi).to_owned();
-                        self.observer
-                            .on_card_create_single(nc, &id_str, up as i32, "copy")?;
-                    }
-                    self.arm_card_growth_one(nc)?;
-                    created.push(nc);
-                }
-                return self.move_cards(created.as_slice(), dest, dest == MovePos::Hand);
-            }
-        }
-        if forms.is_empty() {
-            if eff.pick_is_select && self.st.strict_select_replay {
-                self.record_select(Vec::new());
-            }
-            return Ok(());
-        }
-        let n = forms.len();
-        if eff.pick_is_select && S::HAS_MOVE_TARGETS && self.selector.move_targets_len() > 0 {
-            let take = if count > 0 { count as usize } else { usize::MAX };
-            let target_len = self.selector.move_targets_len().min(take);
-            let mut picked_forms: Vec<u16> = Vec::new();
-            let mut chosen: Vec<usize> = Vec::new();
-            for i in 0..target_len {
-                let (tid_ref, target_sub) = self.selector.move_target_at(i);
-                let target_id = tid_ref.to_owned();
-                let mut candidates = Vec::new();
-                let mut exact = false;
-                for (index, &fi) in forms.iter().enumerate() {
-                    if chosen.contains(&index) {
-                        continue;
-                    }
-                    if self.fm().form_id_str(fi) != target_id.as_str() {
-                        continue;
-                    }
-                    let up = self.fm().forms[fi as usize].upgrade_count as i32;
-                    let matching = up == target_sub;
-                    if matching && !exact {
-                        candidates.clear();
-                        exact = true;
-                    }
-                    if !exact || matching {
-                        candidates.push(index);
-                    }
-                }
-                let Some(&first) = candidates.first() else {
-                    break;
-                };
-                let mut index = first;
-                let mut fi = forms[first];
-                if self.round.auto_select && candidates.len() > 1 {
-                    let mut best = self.evaluate_card_select_form(fi)?;
-                    for &alt in &candidates[1..] {
-                        let score = self.evaluate_card_select_form(forms[alt])?;
-                        if score > best {
-                            best = score;
-                            index = alt;
-                            fi = forms[alt];
-                        }
-                    }
-                }
-                chosen.push(index);
-                picked_forms.push(fi);
-            }
-            if !picked_forms.is_empty() {
-                self.selector.consume_move_targets(picked_forms.len());
-                if sr.order == SearchOrder::Random {
-                    for _ in 0..n * 2 {
-                        self.next_key();
-                    }
-                }
-                let mut created = SmallU16::new();
-                for fi in picked_forms {
-                    let up = self.fm().forms[fi as usize].upgrade_count;
-                    let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
-                    if O::ENABLED {
-                        let id_str = self.fm().form_id_str(fi).to_owned();
-                        self.observer
-                            .on_card_create_single(nc, &id_str, up as i32, "copy")?;
-                    }
-                    self.arm_card_growth_one(nc)?;
-                    created.push(nc);
-                }
-                return self.move_cards(created.as_slice(), dest, dest == MovePos::Hand);
-            }
-        }
-        let take_n = if eff.pick_is_select && self.st.strict_select_replay {
-            if sr.order == SearchOrder::Random {
-                for _ in 0..n { self.next_key(); }
-                Self::order_forms_with(self, &mut forms, sr.order);
-            } else {
-                Self::order_forms_with(self, &mut forms, sr.order);
-            }
-            let pool_len = if sr.limit > 0 { n.min(sr.limit as usize) } else { n };
-            let mut min = (eff.pick_min as i32).max(0);
-            let mut max = (eff.pick_max as i32).max(min);
-            if eff.pick_shortage {
-                let found = self.search_count_idx(eff.pick_ref_search)?;
-                min = (min - found).max(0);
-                max = (max - found).max(0);
-            }
-            let lo = (min as usize).min(pool_len);
-            let hi = (max as usize).min(pool_len);
-            let cn = if count > 0 { (count as usize).clamp(lo, hi) } else { hi };
-            self.record_select((0..cn).collect());
-            cn
-        } else if !eff.pick_is_random {
-            if sr.order == SearchOrder::Random {
-                for _ in 0..n { self.next_key(); }
-            }
-            Self::order_forms_with(self, &mut forms, sr.order);
-            if S::HAS_MOVE_TARGETS
-                && self.selector.move_targets_present()
-                && eff.pick_is_select
-                && eff.pick_min == 0
-            {
-                return Ok(());
-            }
-            let desired = if count > 0 { count as usize } else { n };
-            let lim = if sr.limit > 0 { sr.limit as usize } else { n };
-            desired.min(lim).min(n)
-        } else {
-            let last = sr.order == SearchOrder::Last;
-            let mut ranked: Vec<(u16, usize)> = forms
-                .iter()
-                .enumerate()
-                .map(|(i, &f)| (f, if last { n - i - 1 } else { i }))
-                .collect();
-            if sr.order == SearchOrder::Random {
-                for _ in 0..n {
-                    self.next_key();
-                }
-                Self::order_ranked_forms_random(self, &mut ranked);
-            }
-            if sr.limit > 0 && (sr.limit as usize) < ranked.len() {
-                ranked.truncate(sr.limit as usize);
-            }
-            let (rmin, rmax) = if let Some(b) = shortage_bounds {
-                b
-            } else {
-                let mn = eff.pick_min as i32;
-                let mx = if eff.pick_max != 0 { eff.pick_max as i32 } else { mn };
-                (mn, mx)
-            };
-            let sampled = self
-                .next_rand((rmax.wrapping_add(1).wrapping_sub(rmin)) as u32)
-                .wrapping_add(rmin as u32) as usize;
-            Self::order_ranked_forms_random(self, &mut ranked);
-            ranked.truncate(sampled);
-            if ranked.len() > 1 {
-                ranked.sort_by_key(|&(_, rank)| rank);
-            }
-            let out_len = ranked.len();
-            for (dst, (f, _)) in forms.iter_mut().zip(ranked) {
-                *dst = f;
-            }
-            out_len
-        };
-        if take_n == 0 {
-            return Ok(());
-        }
+        let mut forms = SmallU16::new();
+        self.pick_cards_impl(eff.search_idx, count, eff, false, &mut forms)?;
         let mut created = SmallU16::new();
-        for k in 0..take_n {
-            let fi = forms[k];
+        for &fi in forms.as_slice() {
             let up = self.fm().forms[fi as usize].upgrade_count;
             let nc = self.alloc_card(FastCard { form_idx: fi, up, ..FastCard::default() });
             if O::ENABLED {
                 let id_str = self.fm().form_id_str(fi).to_owned();
                 self.observer
                     .on_card_create_single(nc, &id_str, up as i32, "copy")?;
+                self.observer.on_generated_card(nc, fi, false);
             }
             self.arm_card_growth_one(nc)?;
             created.push(nc);
@@ -1316,34 +1103,42 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.move_cards(created.as_slice(), dest, dest == MovePos::Hand)
     }
 
-    pub(super) fn order_ranked_forms_random(&mut self, arr: &mut [(u16, usize)]) {
-        let mut keyed: Vec<(i32, usize, (u16, usize))> = arr
-            .iter()
-            .enumerate()
-            .map(|(i, &item)| (self.next_key() as i32, i, item))
-            .collect();
-        keyed.sort_unstable_by_key(|&(k, i, _)| (k, i));
-        for (dst, (_, _, item)) in arr.iter_mut().zip(keyed) {
-            *dst = item;
+    /// Physical searches return handles; fresh searches return forms. Delay
+    /// materialization until a candidate actually leaves the picker.
+    fn collect_pick_candidates(&mut self, sidx: u16, select: bool, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
+        let sr = self.fm().searches[sidx as usize];
+        if !sr.is_fresh_pool {
+            return self.collect_search_candidates(sidx, upgrade_only, out);
         }
-    }
-
-    pub(super) fn order_forms_with(&mut self, arr: &mut [u16], ord: SearchOrder) {
-        match ord {
-            SearchOrder::First => {}
-            SearchOrder::Last => arr.reverse(),
-            SearchOrder::Random => {
-                let mut keyed: Vec<(i32, usize, u16)> = arr
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &f)| (self.next_key() as i32, i, f))
-                    .collect();
-                keyed.sort_unstable_by_key(|&(k, i, _)| (k, i));
-                for (dst, (_, _, f)) in arr.iter_mut().zip(keyed) {
-                    *dst = f;
-                }
+        out.clear();
+        let start = sr.pool_start as usize;
+        for entry in &self.fm().pool_entries[start..start + sr.pool_len as usize] {
+            let fi = entry.form_idx;
+            if (entry.plan_code != 0 && entry.plan_code != self.round.plan_code && !self.round.is_whitelisted(fi))
+                || self.round.is_blacklisted(fi)
+            {
+                continue;
+            }
+            let form = self.fm().forms[fi as usize];
+            if upgrade_only && !(form.upgrade_count == 0 && form.flags & FORM_CAN_UPGRADE != 0) {
+                continue;
+            }
+            for _ in 0..if select { 1 } else { entry.copies } {
+                out.push(fi);
             }
         }
+        Ok(out.len())
+    }
+
+    fn pick_candidate(&self, id: u16, fresh: bool) -> SelectCand {
+        let (handle, fi, up, cust_count) = if fresh {
+            (NONE16, id, self.fm().forms[id as usize].upgrade_count, 0)
+        } else {
+            let card = self.card_ref(id);
+            (id, card.form_idx, card.up, card.cust_count)
+        };
+        let form = self.fm().forms[fi as usize];
+        SelectCand { handle, form_idx: fi, id_hash: form.id_hash, up, cust_count, is_trouble: form.flags & FORM_IS_TRB != 0 }
     }
 
     #[inline]
@@ -1378,26 +1173,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             .or_else(|| self.st.hand[..self.st.hand_len as usize].iter().rposition(|&x| x == cb))
     }
 
-    pub(super) fn pick_cards_hooked_select(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
-        let sr = self.fm().searches[sidx as usize];
-        out.clear();
-        let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
-        if sr.order == SearchOrder::Random && nc > 0 {
-            for _ in 0..nc { self.next_key(); }
-            self.order_cards(out.as_mut_slice(), sr.order);
-        } else if nc > 0 {
-            self.order_cards(out.as_mut_slice(), sr.order);
-        }
-        let pool_len = if sr.limit > 0 { nc.min(sr.limit as usize) } else { nc };
-        let mut min = (eff.pick_min as i32).max(0);
-        let mut max = (eff.pick_max as i32).max(min);
-        if eff.pick_shortage {
-            let found = self.search_count_idx(eff.pick_ref_search)?;
-            min = (min - found).max(0);
-            max = (max - found).max(0);
-        }
-        let lo = (min as usize).min(pool_len);
-        let hi = (max as usize).min(pool_len);
+    fn record_pick(&mut self, sr: FastSearch, count: i32, eff: FastEffect, lo: usize, hi: usize, out: &mut SmallU16) -> usize {
+        let pool_len = out.len();
         let n_take = if count > 0 { (count as usize).clamp(lo, hi) } else { hi };
         let start = if matches!(sr.pos, SearchPos::Hand | SearchPos::HandGrave | SearchPos::DeckHand)
             && eff.move_pos != MovePos::Hand
@@ -1412,7 +1189,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             out.as_mut_slice().copy_within(start..start + n_take, 0);
         }
         out.truncate(n_take);
-        Ok(n_take)
+        n_take
     }
 
     #[cold]
@@ -1475,10 +1252,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let mut edits: Option<Vec<(&crate::Cell, Option<&str>)>> = None;
         let mut play_trigger = s(&row["playProduceExamTriggerId"]);
         let (value, count, points) = if let Some((c, fc)) = live {
-            // Note: in FastCard, `lesson_val_add`, `lesson_hit_add`, `fpp_add` already incorporate
-            // customizers + added grows! Apply only play-link/trigger rewrites from `card_custom_raw` if any.
-            let mut val = i64::from(fc.lesson_val_add);
-            let mut cnt = i64::from(fc.lesson_hit_add);
+            let mut val = i64::from(fc.lesson_val_add) + i64::from(fc.granted_lesson_value);
+            let mut cnt = i64::from(fc.lesson_hit_add) + i64::from(fc.granted_lesson_hits);
+            if fc.added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED != 0 {
+                let p = &self.round.intrinsic_lessons[fc.intrinsic_lesson as usize];
+                val += i64::from(p.value);
+                cnt += i64::from(p.hits);
+            }
             let mut pts = i64::from(fc.fpp_add);
             if let Some(ov) = self.overflow.as_deref() {
                 for &(hc, gid) in &ov.post_play_grows {
@@ -1571,50 +1351,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn pick_cards_driver_hook(
-        &mut self,
-        sidx: u16,
-        eff: FastEffect,
-        upgrade_only: bool,
-        out: &mut SmallU16,
-    ) -> FR<(bool, usize, bool)> {
-        let sr = self.fm().searches[sidx as usize];
-        out.clear();
-        let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
-        let mut ordered = false;
-        if sr.order == SearchOrder::Random && nc > 0 {
-            for _ in 0..nc {
-                self.next_key();
-            }
-            self.order_cards(out.as_mut_slice(), sr.order);
-            ordered = true;
-        }
-        if sr.limit > 0 && (sr.limit as usize) < nc {
-            out.truncate(sr.limit as usize);
-        }
-        let pool_len = out.len();
-        let mut min = (eff.pick_min as i32).max(0);
-        let mut max = (eff.pick_max as i32).max(min);
-        if !self.selector.is_recorded_history() && eff.pick_shortage {
-            let found = self.search_count_idx(eff.pick_ref_search)?;
-            min = (min - found).max(0);
-            max = (max - found).max(0);
-        }
+    fn pick_cards_driver_hook(
+        &mut self, sr: FastSearch, eff: FastEffect, lo: usize, hi: usize, out: &mut SmallU16,
+    ) -> FR<Option<usize>> {
         let cands: Vec<SelectCand> = out
             .as_slice()
             .iter()
-            .map(|&c| {
-                let fc = *self.card_ref(c);
-                let f = self.fm().forms[fc.form_idx as usize];
-                SelectCand {
-                    handle: c,
-                    form_idx: fc.form_idx,
-                    id_hash: f.id_hash,
-                    up: fc.up,
-                    cust_count: fc.cust_count,
-                    is_trouble: (f.flags & FORM_IS_TRB) != 0,
-                }
-            })
+            .map(|&id| self.pick_candidate(id, sr.is_fresh_pool))
             .collect();
         let fm_ptr = self.fm;
         let meta = SelectMeta {
@@ -1627,24 +1370,24 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         };
         let outcome = self.selector.select_indexes(
             &cands,
-            min.min(pool_len as i32),
-            max.min(pool_len as i32),
+            lo as i32,
+            hi as i32,
             meta,
             unsafe { &(*fm_ptr).form_ids },
         )?;
         match outcome {
             SelectOutcome::Picked(indexes) => {
-                let mut picked = Vec::with_capacity(indexes.len());
-                for i in indexes {
-                    picked.push(out.as_slice()[i]);
+                let n = indexes.len();
+                // Drivers return validated, sorted indices, so compaction never
+                // overwrites an unread candidate.
+                let ids = out.as_mut_slice();
+                for (dst, src) in indexes.into_iter().enumerate() {
+                    ids[dst] = ids[src];
                 }
-                out.clear();
-                for c in picked {
-                    out.push(c);
-                }
-                Ok((true, out.len(), ordered))
+                out.truncate(n);
+                Ok(Some(n))
             }
-            SelectOutcome::Fallthrough => Ok((false, pool_len, ordered)),
+            SelectOutcome::Fallthrough => Ok(None),
         }
     }
 
@@ -1668,14 +1411,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let mut candidates = Vec::new();
             let mut exact = false;
             for (index, &c) in out.as_slice().iter().enumerate() {
-                if chosen.contains(&index) || picked.contains(&c) {
+                if chosen.contains(&index) || (!sr.is_fresh_pool && picked.contains(&c)) {
                     continue;
                 }
-                let fc = *self.card_ref(c);
-                if self.fm().form_id_str(fc.form_idx) != target_id.as_str() {
+                let candidate = self.pick_candidate(c, sr.is_fresh_pool);
+                if self.fm().form_id_str(candidate.form_idx) != target_id.as_str() {
                     continue;
                 }
-                let matching = fc.up as i32 == target_sub;
+                let matching = candidate.up as i32 == target_sub;
                 if matching && !exact {
                     candidates.clear();
                     exact = true;
@@ -1690,10 +1433,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let mut index = first;
             let mut c = out.as_slice()[first];
             if self.round.auto_select && candidates.len() > 1 {
-                let mut best = self.evaluate_card_select_card(c)?;
+                let evaluate = |s: &mut Self, id| if sr.is_fresh_pool {
+                    s.evaluate_card_select_form(id)
+                } else {
+                    s.evaluate_card_select_card(id)
+                };
+                let mut best = evaluate(self, c)?;
                 for &alt in &candidates[1..] {
                     let other = out.as_slice()[alt];
-                    let score = self.evaluate_card_select_card(other)?;
+                    let score = evaluate(self, other)?;
                     if score > best {
                         best = score;
                         index = alt;
@@ -1725,116 +1473,112 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let sr = self.fm().searches[sidx as usize];
         if eff.op == EffectOp::ExamCardMove && eff.move_pos == MovePos::Hand && self.hand_len() as i32 >= self.round.settings.hand_limit {
             let inc_hand = matches!(sr.pos, SearchPos::Hand | SearchPos::NotLost | SearchPos::DeckAll);
-            if S::HAS_HOOK || S::HAS_MOVE_TARGETS {
-                if inc_hand || eff.pick_is_select {
-                    let before_rng = self.st.rng;
-                    let res = self.pick_cards_impl(sidx, count, eff, upgrade_only, out);
-                    if inc_hand
-                        && res.as_ref().is_ok_and(|&np| {
-                            out.as_slice()[..np].iter().any(|&c| self.hand_contains(c))
-                        })
-                    {
-                        return res;
-                    }
-                    self.st.rng = before_rng;
-                    res?;
+            if inc_hand || eff.pick_is_select {
+                let before = self.st.rng;
+                let result = self.pick_cards_impl(sidx, count, eff, upgrade_only, out);
+                if inc_hand && result.is_ok() && out.as_slice().iter().any(|&id| self.hand_contains(id)) {
+                    return result;
                 }
-                if sr.order == SearchOrder::Random {
-                    out.clear();
-                    let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
-                    for _ in 0..nc { self.next_key(); }
-                }
-                out.clear();
-                return Ok(0);
+                self.st.rng = before;
+                result?;
             }
-            if eff.pick_is_select && self.st.strict_select_replay {
-                let before_rng = self.st.rng;
-                let n_picked = self.pick_cards_hooked_select(sidx, count, eff, upgrade_only, out)?;
-                if inc_hand
-                    && out.as_slice()[..n_picked]
-                        .iter()
-                        .any(|&c| self.hand_contains(c))
-                {
-                    return Ok(n_picked);
-                }
-                self.st.rng = before_rng;
-                if sr.order == SearchOrder::Random {
-                    out.clear();
-                    let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
-                    for _ in 0..nc { self.next_key(); }
-                }
-                out.clear();
-                return Ok(0);
+            if sr.order == SearchOrder::Random {
+                let n = self.collect_pick_candidates(sidx, eff.pick_is_select, upgrade_only, out)?;
+                for _ in 0..n { self.next_key(); }
             }
-            if !inc_hand && !eff.pick_is_select {
-                if sr.order == SearchOrder::Random {
-                    out.clear();
-                    let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
-                    for _ in 0..nc { self.next_key(); }
-                }
-                out.clear();
-                return Ok(0);
+            out.clear();
+            return Ok(0);
+        }
+        let n = self.pick_cards_impl(sidx, count, eff, upgrade_only, out)?;
+        if sr.is_fresh_pool {
+            for fi in out.as_mut_slice() {
+                let up = self.fm().forms[*fi as usize].upgrade_count;
+                *fi = self.alloc_card(FastCard { form_idx: *fi, up, ..FastCard::default() });
             }
         }
-        self.pick_cards_impl(sidx, count, eff, upgrade_only, out)
+        Ok(n)
     }
 
     pub(super) fn pick_cards_impl(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
         let sr = self.fm().searches[sidx as usize];
         let hooked = eff.pick_is_select && S::HAS_HOOK && self.selector.has_active_hook();
-        if hooked {
-            let (handled, np, _ordered) =
-                self.pick_cards_driver_hook(sidx, eff, upgrade_only, out)?;
-            if handled {
-                return Ok(np);
-            }
-        }
-        if !S::HAS_HOOK && eff.pick_is_select && self.st.strict_select_replay {
-            return self.pick_cards_hooked_select(sidx, count, eff, upgrade_only, out);
-        }
-        let mut take = count;
+        let recording = !S::HAS_HOOK && eff.pick_is_select && self.st.strict_select_replay;
+        let menu = hooked || recording;
+        // Native pickBounds precedes the gather even for recorded history.
+        // Interactive choiceBounds is a separate (possibly RNG-consuming)
+        // reference search, performed after ordering the actual menu.
+        let mut min = eff.pick_min as i32;
+        let mut max = nz(eff.pick_max as i32, min);
         if eff.pick_shortage {
             let found = self.search_count_idx(eff.pick_ref_search)?;
-            let max = (nz(eff.pick_max as i32, eff.pick_min as i32) - found).max(0);
-            if max <= 0 {
-                if sr.order == SearchOrder::Random {
-                    out.clear();
-                    let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
-                    for _ in 0..nc { self.next_key(); }
-                }
+            min = (min - found).max(0);
+            max = (max - found).max(0);
+            if max == 0 && !menu && sr.order != SearchOrder::Random {
                 out.clear();
                 return Ok(0);
             }
-            take = max;
         }
-        out.clear();
-        let nc = self.collect_search_candidates(sidx, upgrade_only, out)?;
+        let n = self.collect_pick_candidates(sidx, eff.pick_is_select, upgrade_only, out)?;
+        if eff.pick_shortage && max == 0 && !menu {
+            for _ in 0..n { self.next_key(); }
+            out.clear();
+            return Ok(0);
+        }
+        if sr.order == SearchOrder::Last {
+            out.as_mut_slice().reverse();
+        }
+        let limit = if sr.limit > 0 { sr.limit as usize } else { usize::MAX };
+        if sr.order != SearchOrder::Random && !sr.is_fresh_pool {
+            out.truncate(limit);
+        }
+        let ordered_random = menu && sr.order == SearchOrder::Random;
+        if menu {
+            if ordered_random {
+                for _ in 0..n { self.next_key(); }
+                self.order_cards(out.as_mut_slice(), SearchOrder::Random);
+            }
+            out.truncate(limit);
+            let mut lo = (eff.pick_min as i32).max(0);
+            let mut hi = (eff.pick_max as i32).max(lo);
+            if eff.pick_shortage && (recording || !self.selector.is_recorded_history()) {
+                let found = self.search_count_idx(eff.pick_ref_search)?;
+                lo = (lo - found).max(0);
+                hi = (hi - found).max(0);
+            }
+            let (lo, hi) = ((lo as usize).min(out.len()), (hi as usize).min(out.len()));
+            if recording {
+                return Ok(self.record_pick(sr, count, eff, lo, hi, out));
+            }
+            if let Some(n) = self.pick_cards_driver_hook(sr, eff, lo, hi, out)? {
+                return Ok(n);
+            }
+        }
+        let nc = out.len();
         if nc == 0 { return Ok(0); }
         if eff.pick_is_select
             && S::HAS_MOVE_TARGETS
             && self.selector.move_targets_len() > 0
         {
-            if let Some(np) = self.pick_cards_move_targets(sr, count, false, out)? {
+            if let Some(np) = self.pick_cards_move_targets(sr, count, ordered_random, out)? {
                 return Ok(np);
             }
         }
         if !eff.pick_is_random {
-            if sr.order == SearchOrder::Random {
+            if sr.order == SearchOrder::Random && !ordered_random {
                 for _ in 0..nc { self.next_key(); }
+                self.order_cards(out.as_mut_slice(), SearchOrder::Random);
             }
-            self.order_cards(out.as_mut_slice(), sr.order);
             if S::HAS_MOVE_TARGETS
                 && self.selector.move_targets_present()
-                && eff.pick_is_select
+                && eff.range_is_select
                 && eff.pick_min == 0
             {
                 out.clear();
                 return Ok(0);
             }
-            let desired = if take > 0 { take as usize } else { nc };
-            let lim = if sr.limit > 0 { sr.limit as usize } else { nc };
-            let n_take = desired.min(lim).min(nc);
-            if eff.pick_is_select
+            let desired = if eff.pick_shortage { max as usize } else if count > 0 { count as usize } else { nc };
+            let n_take = desired.min(limit).min(nc);
+            if eff.range_is_select
                 && matches!(sr.pos, SearchPos::Hand | SearchPos::HandGrave | SearchPos::DeckHand)
                 && eff.move_pos != MovePos::Hand
                 && n_take < nc
@@ -1845,60 +1589,56 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             out.truncate(n_take);
             return Ok(n_take);
         }
-        // pickRangeType == Random (exact match with pools.rs:1022-1061)
-        let mut n = nc;
-        if sr.order == SearchOrder::Random {
-            for _ in 0..n { self.next_key(); }
-        }
-        self.order_cards(out.as_mut_slice(), sr.order);
-        if sr.limit > 0 && (sr.limit as usize) < n {
-            n = sr.limit as usize;
-            out.truncate(n);
-        }
-        let (min, max) = if eff.pick_shortage {
-            let found = if eff.pick_ref_search != NONE16 {
-                self.search_count_idx(eff.pick_ref_search)?
-            } else { 0 };
-            let rmin = eff.pick_min as i32;
-            let rmax = if eff.pick_max != 0 { eff.pick_max as i32 } else { rmin };
-            ((rmin - found).max(0), (rmax - found).max(0))
+        self.pick_random_range(out, sr, min, max, limit, ordered_random);
+        Ok(out.len())
+    }
+
+    /// Keep each candidate's original rank across both random permutations.
+    /// It orders fresh forms and breaks ties for cards outside a physical pile.
+    fn pick_random_range(&mut self, out: &mut SmallU16, sr: FastSearch, min: i32, max: i32, limit: usize, ordered: bool) {
+        let n = out.len();
+        let mut inline = [(0i32, 0usize, 0usize, 0u16); MAX_CARDS];
+        let mut spill;
+        let ranked = if n <= MAX_CARDS {
+            &mut inline[..n]
         } else {
-            let rmin = eff.pick_min as i32;
-            let rmax = if eff.pick_max != 0 { eff.pick_max as i32 } else { rmin };
-            (rmin, rmax)
+            spill = vec![(0, 0, 0, 0); n];
+            spill.as_mut_slice()
         };
-        let sampled = self
-            .next_rand((max.wrapping_add(1).wrapping_sub(min)) as u32)
-            .wrapping_add(min as u32) as usize;
-        self.order_cards(&mut out.as_mut_slice()[..n], SearchOrder::Random);
-        let take_n = n.min(sampled);
-        out.truncate(take_n);
-        if take_n > 1 {
-            // Sort by pile index descending (matching pools.rs:1048-1061)
-            if take_n <= MAX_CARDS {
-                let mut ranked = [(0usize, 0u16); MAX_CARDS];
-                let slice = out.as_slice();
-                for k in 0..take_n {
-                    let c = slice[k];
-                    let rank = self.card_pile_rposition(c).unwrap_or(k);
-                    ranked[k] = (rank, c);
-                }
-                ranked[..take_n].sort_by_key(|&(r, _)| r);
-                let out_s = out.as_mut_slice();
-                for k in 0..take_n { out_s[k] = ranked[k].1; }
-            } else {
-                let mut ranked: Vec<(usize, u16)> = out
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &c)| (self.card_pile_rposition(c).unwrap_or(k), c))
-                    .collect();
-                ranked.sort_by_key(|&(r, _)| r);
-                let out_s = out.as_mut_slice();
-                for k in 0..take_n { out_s[k] = ranked[k].1; }
-            }
+        for (i, (&id, row)) in out.as_slice().iter().zip(ranked.iter_mut()).enumerate() {
+            let rank = if sr.order == SearchOrder::Last { n - 1 - i } else { i };
+            *row = (0, i, rank, id);
         }
-        Ok(take_n)
+        if sr.order == SearchOrder::Random && !ordered {
+            for _ in 0..n { self.next_key(); }
+            for row in ranked.iter_mut() { row.0 = self.next_key() as i32; }
+            ranked.sort_unstable_by_key(|r| (r.0, r.1));
+        }
+        let ranked = &mut ranked[..n.min(limit)];
+        let sampled = self.next_rand(max.wrapping_add(1).wrapping_sub(min) as u32).wrapping_add(min as u32) as usize;
+        for (i, row) in ranked.iter_mut().enumerate() {
+            row.0 = self.next_key() as i32;
+            row.1 = i;
+        }
+        ranked.sort_unstable_by_key(|r| (r.0, r.1));
+        let take = sampled.min(ranked.len());
+        let picked = &mut ranked[..take];
+        if take > 1 {
+            for (i, row) in picked.iter_mut().enumerate() {
+                if !sr.is_fresh_pool {
+                    row.2 = self.card_pile_rposition(row.3).unwrap_or(row.2);
+                }
+                row.1 = i;
+            }
+            picked.sort_unstable_by_key(|r| (r.2, r.1));
+        }
+        out.truncate(take);
+        for (id, row) in out.as_mut_slice().iter_mut().zip(picked) {
+            *id = row.3;
+        }
     }
 
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,274 @@
+use super::*;
+use crate::sim::observer::{AuditObserver, NoopObserver};
+use crate::sim::select::{CapturedSelect, EndgameCaptureSelect, ExplicitQueueSelect, HistoryReplaySelect, LiveSamplingSelect};
+use crate::{data, Cell, Engine, Master};
+use std::sync::Arc;
+
+fn tables() -> Cell {
+    let mut t = data!({});
+    for &k in crate::master_pack::REQUIRED_TABLES { t[k] = data!([]); }
+    t
+}
+
+fn master(t: Cell) -> Arc<Master> {
+    Arc::new(Master::from_pack(data!({"version":2,"tables":t,"rules":{"handLimit":8}})).unwrap())
+}
+
+fn opening() -> Cell {
+    data!({"startTurn":1,"limitTurn":6,"playPerTurn":5,"noDraw":true,"autoEndTurn":false,
+        "planType":"ProducePlanType_Plan1","skipInitialTurnStart":true,"randomState":12345})
+}
+
+#[test]
+fn unresolved_children_report_in_execution_order_in_master_and_inline_chains() {
+    for (op, phase, delay) in [("ExamChainEffect", None, 0), ("ExamEffectTimer", Some(0), 40_003), ("ExamEffectTimerEndTurn", Some(1), 1)] {
+        let root = data!({"id":"parent","effectType":op,"effectValue1":1,"effectTurn":40_003,
+            "chainProduceExamEffectIds":["a","unknown-a","b","unknown-b"],"chainProduceExamEffectId":"b"});
+        let mut t = tables();
+        t["ProduceExamEffect"] = data!([root.clone(),{"id":"a","effectType":"ExamAggressive","effectValue1":2},
+            {"id":"b","effectType":"ExamAggressive","effectValue1":7}]);
+        let m = master(t);
+        for inline in [false,true] {
+            for strict in [true,false] {
+                let mut opts = opening();
+                opts["strict"] = data!(strict);
+                let mut core = FastEngine::from_opening_cell(m.clone(), opts).unwrap();
+                let idx = if inline {
+                    Arc::make_mut(&mut core.round).compile_inline_effect(&root, &m, m.fast())
+                } else { m.effect_index("parent").unwrap() as u16 };
+                let result = core.apply_effect_idx(idx, NONE16);
+                assert_eq!(result, if strict { Err(FastErr::Unsupported) } else { Ok(()) });
+                let prefix = if phase.is_some() { "timer effect parent" } else { "chain" };
+                let mut errors = vec![format!("{prefix} references unknown effect \"unknown-a\"")];
+                if !strict { errors.push(format!("{prefix} references unknown effect \"unknown-b\"")); }
+                assert_eq!(core.unmodeled(), errors, "{op}, inline={inline}, strict={strict}");
+                if let Some(phase) = phase {
+                    core.fire_scheduled(phase).unwrap();
+                    assert_eq!(core.score_of(), 0, "timer must not execute at registration");
+                    core.st.turn += delay;
+                    core.fire_scheduled(1 - phase).unwrap();
+                    assert_eq!(core.score_of(), 0, "wrong phase must leave timers pending");
+                    core.fire_scheduled(phase).unwrap();
+                }
+                assert_eq!(core.score_of(), if strict { 2 } else { 9 });
+            }
+        }
+    }
+}
+
+#[test]
+fn singular_references_distinguish_timer_chain_and_per_search_count() {
+    let mut t = tables();
+    t["ProduceCard"] = data!([{"id":"x","playEffects":[]}]);
+    t["ProduceCardSearch"] = data!([{"id":"hand","cardPositionType":"Hand"}]);
+    t["ProduceExamEffect"] = data!([
+        {"id":"hit","effectType":"ExamAggressive","effectValue1":2},
+        {"id":"chain","effectType":"ExamChainEffect","chainProduceExamEffectId":"hit"},
+        {"id":"repeat","effectType":"ExamEffectPerSearchCount","produceCardSearchId":"hand",
+         "chainProduceExamEffectId":"missing","chainProduceExamEffectIds":["hit"]},
+        {"id":"timer","effectType":"ExamEffectTimerEndTurn","ChainProduceExamEffectId":"hit"},
+        {"id":"empty","effectType":"ExamEffectTimer"}
+    ]);
+    let m = master(t);
+    let mut opts = opening();
+    opts["initialHand"] = data!([{"id":"x"},{"id":"x"}]);
+    let mut sim = FastEngine::from_opening_cell(m.clone(), opts).unwrap();
+    for id in ["chain","repeat","timer","empty"] {
+        sim.apply_effect_idx(m.effect_index(id).unwrap() as u16, NONE16).unwrap();
+    }
+    assert_eq!(sim.unmodeled(), ["ProduceExamEffectType_ExamChainEffect without chain effects", "chain references unknown effect \"missing\"",
+        "chain references unknown effect \"missing\"", "timer effect empty references unknown effect null"]);
+    assert_eq!(sim.score_of(), 0);
+    sim.fire_scheduled(1).unwrap(); // end-turn delay zero is due on the same turn
+    assert_eq!(sim.score_of(), 2);
+}
+
+#[test]
+fn duration_grows_fold_in_order_only_on_roots_for_both_imports_and_live_grants() {
+    let mut t = tables();
+    let mut effects = Vec::new();
+    let mut roots = Vec::new();
+    let mut reductions = Vec::new();
+    let mut additions = Vec::new();
+    let mut grow_ids = Vec::new();
+    for (i, (effect, grow)) in [("ExamParameterBuff","ParameterBuffTurn"),
+        ("ExamParameterBuffMultiplePerTurn","ParameterBuffMultiplePerTurn"),
+        ("ExamStaminaConsumptionDown","StaminaConsumptionDownTurn"),
+        ("ExamStaminaConsumptionAdd","StaminaConsumptionAddTurn")].into_iter().enumerate() {
+        let id = format!("e{i}");
+        let mut row = data!({"id":id.clone(),"effectType":format!("ProduceExamEffectType_{effect}")});
+        match i {
+            0 => row["effectTurn"] = data!(3),
+            1 => row["effectTurn"] = data!("3"),
+            2 => row["EffectTurn"] = data!(9), // handler alias, *not* the duration-grow base
+            _ => row["effectTurn"] = data!(0),
+        }
+        effects.push(row);
+        roots.push(data!({"produceExamEffectId":id}));
+        reductions.push(data!({"growType":format!("{grow}Reduce"),"value":5}));
+        let gid = format!("g{i}");
+        additions.push(data!({"id":gid.clone(),"effectType":format!("{grow}Add"),"value":2}));
+        grow_ids.push(Cell::from(gid));
+    }
+    effects.push(data!({"id":"chain","effectType":"ExamChainEffect","chainProduceExamEffectIds":["e2","e3"]}));
+    roots.push(data!({"produceExamEffectId":"chain"}));
+    effects.push(data!({"id":"grant","effectType":"ExamAddGrowEffect","produceCardSearchId":"hand","produceCardGrowEffectIds":grow_ids}));
+    t["ProduceCardSearch"] = data!([{"id":"hand","cardPositionType":"Hand"}]);
+    t["ProduceExamEffect"] = Cell::array(effects);
+    t["ProduceCardGrowEffect"] = Cell::array(additions);
+    t["ProduceCard"] = data!([{"id":"x","playEffects":roots},{"id":"giver","playEffects":[{"produceExamEffectId":"grant"}]}]);
+    let m = master(t);
+    let mut opts = opening();
+    opts["initialHand"] = data!([{"id":"giver"},{"id":"x","addedGrows":reductions}]);
+    let direct = FastEngine::from_opening_cell(m.clone(), opts.clone()).unwrap();
+    let imported = FastEngine::try_from_engine_diag(&Engine::new(m, opts).unwrap()).unwrap();
+    for mut sim in [direct, imported] {
+        sim.step(0).unwrap();
+        sim.step(0).unwrap();
+        assert_eq!([StatusKind::parameterBuff, StatusKind::parameterBuffPerTurn, StatusKind::staminaConsumptionDown,
+            StatusKind::staminaConsumptionAdd].map(|kind| sim.layer_turns(kind)), [3,3,3+9,3+1]);
+    }
+}
+
+fn pick_master(fresh: bool, empty: bool) -> Arc<Master> {
+    let mut t = tables();
+    let mut search = data!({"id":"s","cardPositionType":"Deck","orderType":"Last","limitCount":2});
+    if fresh { search["produceCardPoolId"] = data!("pool"); }
+    t["ProduceCardPool"] = data!([{"id":"pool","produceCardRatios":if empty { data!([]) } else {
+        data!([{"produceCardId":"a","ratio":3},{"produceCardId":"b","ratio":2},{"produceCardId":"c","ratio":0}]) }}]);
+    t["ProduceCardSearch"] = data!([search,{"id":"ref","cardPositionType":"Hand","orderType":"Random"}]);
+    t["ProduceExamEffect"] = data!([{"id":"pick","effectType":if fresh { "ExamCardCreateSearch" } else { "ExamCardMove" },
+        "pickRangeType":"Select","pickCountMin":1,"pickCountMax":1,"pickCountType":"Shortage",
+        "pickCountReferenceProduceCardSearchId":"ref","movePositionType":"ProduceCardMovePositionType_Lost","produceCardSearchId":"s"}]);
+    t["ProduceCard"] = data!([{"id":"x","playEffects":[{"produceExamEffectId":"pick"}]},
+        {"id":"a","planType":"Common","playEffects":[]},{"id":"b","planType":"Common","playEffects":[]},
+        {"id":"c","planType":"Common","playEffects":[]}]);
+    master(t)
+}
+
+fn lost<O: SimObserver, S: SelectDriver>(sim: &SimCore<O,S>) -> Vec<String> {
+    sim.copy_piles_u16()[3].iter().map(|&id| sim.fm().form_id_str(sim.card_ref(id).form_idx).to_owned()).collect()
+}
+
+#[test]
+fn last_orders_physical_and_fresh_menus_before_limit_for_every_driver() {
+    for fresh in [false,true] {
+        let m = pick_master(fresh, false);
+        let mut opts = opening();
+        opts["initialHand"] = data!([{"id":"x"}]);
+        opts["deck"] = data!([{"id":"a"},{"id":"b"},{"id":"c"}]);
+        let mut auto = FastEngine::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        auto.set_strict_select_replay(true);
+        let mut choices = Vec::new();
+        auto.step_recording_selects(0, &mut choices).unwrap();
+        assert_eq!(choices, [vec![0]]);
+        assert_eq!(lost(&auto), ["c"]);
+        let mut explicit = SimCore::<NoopObserver,ExplicitQueueSelect>::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        explicit.step_with_selects(0, choices.clone()).unwrap();
+        assert_eq!(lost(&explicit), ["c"]);
+        let mut live = SimCore::<NoopObserver,LiveSamplingSelect>::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        live.selector_mut().active = true;
+        live.step(0).unwrap();
+        assert_eq!(lost(&live), ["c"]);
+        let mut capture = SimCore::<NoopObserver,EndgameCaptureSelect>::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        let mut pending = capture.clone();
+        pending.selector_mut().arm(vec![]);
+        assert_eq!(pending.step(0), Err(FastErr::SelectRequired));
+        assert_eq!(pending.selector_mut().take_captured(), Some(CapturedSelect::Menu {len:2,min:1,max:1}));
+        capture.selector_mut().arm(choices);
+        capture.step(0).unwrap();
+        assert_eq!(lost(&capture), ["c"]);
+        opts["historyActions"] = data!([{"type":1,"indexes":[0]},{"type":4,"indexes":[0]}]);
+        let mut history = SimCore::<AuditObserver,HistoryReplaySelect>::from_opening_cell(m, opts).unwrap();
+        history.play_audit(0, true, Some(1)).unwrap();
+        assert_eq!(lost(&history), ["c"]);
+    }
+}
+
+#[test]
+fn empty_shortage_prompts_consume_reference_rng_before_and_after_gather() {
+    for fresh in [false,true] {
+        let m = pick_master(fresh, true);
+        let mut opts = opening();
+        opts["initialHand"] = data!([{"id":"x"},{"id":"a"}]);
+        let mut recorder = FastEngine::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        let mut expected = recorder.clone();
+        let once = { expected.next_key(); expected.st.rng };
+        expected.next_key();
+        let twice = expected.st.rng;
+        recorder.set_strict_select_replay(true);
+        let mut choices = Vec::new();
+        recorder.step_recording_selects(0, &mut choices).unwrap();
+        assert_eq!(choices, [Vec::<usize>::new()]);
+        assert_eq!(recorder.st.rng, twice);
+        let mut explicit = SimCore::<NoopObserver,ExplicitQueueSelect>::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        explicit.step_with_selects(0, choices).unwrap();
+        assert_eq!(explicit.st.rng, twice);
+        opts["historyActions"] = data!([{"type":1,"indexes":[0]},{"type":4,"indexes":[]}]);
+        let mut history = SimCore::<AuditObserver,HistoryReplaySelect>::from_opening_cell(m, opts).unwrap();
+        history.play_audit(0,true,Some(1)).unwrap();
+        assert_eq!(history.st.rng, once, "history uses authoritative counts");
+    }
+}
+
+#[test]
+fn due_timer_batch_finishes_neighboring_effects_before_score_limit() {
+    for blocks in [1, MAX_SCHED + 1] {
+        let mut ids = vec!["hit"];
+        ids.resize(blocks + 1, "block");
+        let mut t = tables();
+        t["ProduceExamEffect"] = data!([
+            {"id":"hit","effectType":"ExamAggressive","effectValue1":20},
+            {"id":"block","effectType":"ExamBlockFix","effectValue1":3},
+            {"id":"timer","effectType":"ExamEffectTimerEndTurn","chainProduceExamEffectIds":ids}
+        ]);
+        let m = master(t);
+        let mut opts = opening();
+        opts["limitBorder"] = data!(10);
+        let mut core = FastEngine::from_opening_cell(m.clone(), opts).unwrap();
+        core.apply_effect_idx(m.effect_index("timer").unwrap() as u16, NONE16).unwrap();
+        assert_eq!(core.fire_scheduled(1), Err(FastErr::ScoreLimit));
+        assert_eq!((core.score_of(), core.st.block), (10, 3 * blocks as i32));
+    }
+}
+
+#[test]
+fn random_range_shortage_samples_once_and_preserves_original_rank() {
+    for fresh in [false, true] {
+        let mut t = tables();
+        let mut search = data!({"id":"pool","cardPositionType":"Deck","orderType":"Last","limitCount":2});
+        if fresh { search["produceCardPoolId"] = data!("forms"); }
+        t["ProduceCardSearch"] = data!([search,{"id":"held","cardPositionType":"Hand","orderType":"Random"}]);
+        t["ProduceCardPool"] = data!([{"id":"forms","produceCardRatios":[
+            {"id":"a","ratio":1},{"id":"b","ratio":1},{"id":"c","ratio":1}]}]);
+        t["ProduceCard"] = data!([{"id":"a","planType":"Common"},{"id":"b","planType":"Common"},{"id":"c","planType":"Common"}]);
+        t["ProduceExamEffect"] = data!([{"id":"pick","effectType":if fresh { "ExamCardCreateSearch" } else { "ExamCardMove" },
+            "produceCardSearchId":"pool","movePositionType":"ProduceCardMovePositionType_Lost",
+            "pickRangeType":"Random","pickCountType":"Shortage","pickCountMin":3,"pickCountMax":3,"pickCountReferenceProduceCardSearchId":"held"}]);
+        let m = master(t);
+        let mut opts = opening();
+        opts["initialHand"] = data!([{"id":"a"}]);
+        opts["deck"] = data!([{"id":"a"},{"id":"b"},{"id":"c"}]);
+        let mut sim = FastEngine::from_opening_cell(m.clone(), opts).unwrap();
+        let mut expected = sim.clone();
+        // One reference key, one sampled count, two keys for ranked candidates.
+        for _ in 0..4 { expected.next_key(); }
+        sim.apply_effect_idx(m.effect_index("pick").unwrap() as u16, NONE16).unwrap();
+        assert_eq!(sim.st.rng, expected.st.rng);
+        assert_eq!(lost(&sim), ["b","c"]);
+    }
+}
+
+#[test]
+fn zero_duration_modifier_is_distinct_from_no_modifier() {
+    let mut t = tables();
+    t["ProduceExamEffect"] = data!([{"id":"buff","effectType":"ProduceExamEffectType_ExamParameterBuff","effectTurn":"invalid"}]);
+    t["ProduceCard"] = data!([{"id":"x","playEffects":[{"produceExamEffectId":"buff"}]}]);
+    let mut opts = opening();
+    opts["initialHand"] = data!([{"id":"x","addedGrows":[{"growType":"ParameterBuffTurnAdd","value":0}]},{"id":"x"}]);
+    let mut sim = FastEngine::from_opening_cell(master(t), opts).unwrap();
+    sim.step(0).unwrap();
+    assert_eq!(sim.layer_turns(StatusKind::parameterBuff), 1);
+    sim.step(0).unwrap();
+    assert_eq!(sim.layer_turns(StatusKind::parameterBuff), 4);
+}

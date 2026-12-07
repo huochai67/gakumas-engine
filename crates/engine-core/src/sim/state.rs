@@ -37,6 +37,10 @@ pub(crate) struct FastCard {
     pub flags: u8,
     pub lesson_val_add: i16,
     pub lesson_hit_add: i8,
+    // Permanent addedGrows affect payouts but never materialize as visible lesson fields.
+    pub granted_lesson_value: i16,
+    pub granted_lesson_hits: i8,
+    pub intrinsic_lesson: u16,
     pub cost_custom_delta: i16,
     pub cost_pen_custom_reduce: i16,
     pub cost_stam_delta: i8, // negative = reduce, positive = add
@@ -55,10 +59,7 @@ pub(crate) struct FastCard {
     pub dep_block_add: i16,
     pub dep_review_add: i16,
     pub dep_aggr_add: i16,
-    pub dur_param_delta: i8,
-    pub dur_pt_delta: i8,
-    pub dur_stam_down_delta: i8,
-    pub dur_stam_add_delta: i8,
+    pub duration_profile: u32,
     pub play_trigger_override: u16,
     pub play_move_override: MovePos,
     pub custom_plays_start: u16,
@@ -82,6 +83,9 @@ impl Default for FastCard {
             flags: 0,
             lesson_val_add: 0,
             lesson_hit_add: 0,
+            granted_lesson_value: 0,
+            granted_lesson_hits: 0,
+            intrinsic_lesson: NONE16,
             cost_custom_delta: 0,
             cost_pen_custom_reduce: 0,
             cost_stam_delta: 0,
@@ -100,10 +104,7 @@ impl Default for FastCard {
             dep_block_add: 0,
             dep_review_add: 0,
             dep_aggr_add: 0,
-            dur_param_delta: 0,
-            dur_pt_delta: 0,
-            dur_stam_down_delta: 0,
-            dur_stam_add_delta: 0,
+            duration_profile: 0,
             play_trigger_override: NONE16,
             play_move_override: MovePos::Default,
             custom_plays_start: 0,
@@ -181,15 +182,15 @@ impl Default for FastEnchant {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FastSched {
-    pub at_turn: i16,
+    pub at_turn: i32,
     pub phase: u8, // 0=turnStart, 1=turnEnd
-    pub src: u8,   // 0=none, 1=item, 2=gimmick
+    pub src: u8,   // same encoding as scheduled_src
     pub effect_idx: u16,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FastDrink {
-    pub uses: i8,
+    pub uses: i32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -279,7 +280,7 @@ pub(crate) struct FastState {
     pub turn_used_supports: u16,
 
     // --- Execution context flags & transient scratch ---
-    pub active_enchant: u8, // NONE8 if none
+    pub active_enchant: u16, // NONE16 if none
     pub playing: u8,        // NONE8 if none
     pub effect_source_card: u8,
     pub deferred_aggressive: i32,
@@ -303,7 +304,7 @@ pub(crate) struct FastState {
     pub resolving_play_triggers: bool,
     pub suppress_boundary_fp_exit: bool,
     pub turn_start_stance_trans: bool,
-    pub scheduled_src: u8, // 0=none, 1=item, 2=gimmick
+    pub scheduled_src: u8, // 0=none, 1=item, 2=gimmick, 3=drink, 4=card, 5=enchant
     pub turn_start_limit_turn: i16, // -1 if none
     pub fp_payout_paid_turn: i16,   // -1 if none
     pub pending_conc: i32,          // i32::MIN if none
@@ -324,7 +325,7 @@ pub(crate) struct FastState {
     pub force_play_len: u8,
     pub force_plays: [(u8, u8); 16], // (card, flags: bit0=free, bit1=cmd_owned)
     pub pending_grows_len: u8,
-    pub pending_grows: [(u8, u16); 16],
+    pub pending_grows: [(u8, u16, bool); 16],
 
     // --- Enchant phase bitmasks & active counts ---
     pub phase_masks: [u64; PHASE_COUNT],
@@ -397,16 +398,7 @@ unsafe impl<O: SimObserver + Sync, S: SelectDriver + Sync> Sync for SimCore<O, S
 impl<O: SimObserver, S: SelectDriver> Clone for SimCore<O, S> {
     #[inline]
     fn clone(&self) -> Self {
-        Self {
-            master: Arc::clone(&self.master),
-            fm: self.fm,
-            round: Arc::clone(&self.round),
-            select_rec: std::ptr::null_mut(),
-            overflow: self.overflow.clone(),
-            observer: self.observer.clone(),
-            selector: self.selector.clone(),
-            st: self.st.clone(),
-        }
+        self.fork_with(self.observer.clone(), self.selector.clone())
     }
 }
 
@@ -841,17 +833,18 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     /// Clone simulation state into a `SimCore` with a different `SelectDriver` (e.g., `AutoSelect` -> `EndgameCaptureSelect`).
-    pub fn clone_with_selector<S2: SelectDriver>(&self, selector: S2) -> SimCore<O, S2>
-    where
-        O: Clone,
-    {
+    pub fn clone_with_selector<S2: SelectDriver>(&self, selector: S2) -> SimCore<O, S2> {
+        self.fork_with(self.observer.clone(), selector)
+    }
+
+    fn fork_with<O2: SimObserver, S2: SelectDriver>(&self, observer: O2, selector: S2) -> SimCore<O2, S2> {
         SimCore {
             master: Arc::clone(&self.master),
             fm: self.fm,
             round: Arc::clone(&self.round),
             select_rec: std::ptr::null_mut(),
             overflow: self.overflow.clone(),
-            observer: self.observer.clone(),
+            observer,
             selector,
             st: self.st.clone(),
         }
@@ -891,10 +884,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         true
     }
 
-    /// Sound 128-bit semantic structural fingerprint of `SimCore` excluding only additive score
-    /// accumulators (`judge_parameter`, `turn_score`, `score_by_attr`, `boundary_card_score`).
-    /// Explicitly feeds every non-score gameplay field (never raw struct bytes) and returns `None`
-    /// if `overflow.is_some()` or any non-standard/pending state is active.
+    /// Structural fingerprint for exact endgame pruning. Additive score may dominate only
+    /// if rules cannot read it. In score-sensitive rounds (or with custom opening clauses)
+    /// keep distinct scores distinct. Nonstandard/pending states bypass the TT entirely.
     pub fn exact_tt_key(&self) -> Option<(u64, u64)> {
         if self.overflow.is_some()
             || self.st.limit_border > 0
@@ -925,8 +917,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         fn pair(a: i32, c: i32) -> u64 {
             ((a as u32 as u64) << 32) | (c as u32 as u64)
         }
-        #[inline(always)]
-        fn card_hash(c: &FastCard) -> u64 {
+        let card_hash = |c: &FastCard| -> u64 {
             let mut h = 0x243f_6a88_85a3_08d3u64;
             h = mix1(
                 h,
@@ -954,8 +945,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     | ((c.cost_aggr_reduce as u8 as u64) << 24)
                     | ((c.cost_good_reduce as u8 as u64) << 32)
                     | ((c.cost_excl_reduce as u8 as u64) << 40)
-                    | ((c.cost_fpp_delta as u8 as u64) << 48)
-                    | ((c.dur_param_delta as u8 as u64) << 56),
+                    | ((c.cost_fpp_delta as u8 as u64) << 48),
             );
             h = mix1(
                 h,
@@ -973,15 +963,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             );
             h = mix1(
                 h,
-                (c.dur_pt_delta as u8 as u64)
-                    | ((c.dur_stam_down_delta as u8 as u64) << 8)
-                    | ((c.dur_stam_add_delta as u8 as u64) << 16)
-                    | ((c.play_trigger_override as u64) << 24)
+                ((c.play_trigger_override as u64) << 24)
                     | ((c.play_move_override as u8 as u64) << 40)
                     | ((c.custom_plays_len as u64) << 48)
                     | ((c.support_len as u64) << 56),
             );
             let sup = u32::from_le_bytes(c.support_ids) as u64;
+            h = mix1(h, u64::from(c.granted_lesson_value as u16)
+                | (u64::from(c.granted_lesson_hits as u8) << 16)
+                | (u64::from(c.intrinsic_lesson) << 24) | ((sup >> 16) << 40));
             h = mix1(
                 h,
                 (c.custom_plays_start as u64)
@@ -990,8 +980,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     | ((c.added_grow_count as u64) << 40)
                     | (sup << 48),
             );
+            if c.duration_profile != 0 {
+                for (delta, floor) in self.round.duration_profiles[c.duration_profile as usize - 1] {
+                    h = mix1(mix1(h, delta as u64), floor as u64);
+                }
+            }
             h
-        }
+        };
 
         let st = &self.st;
         let mut h1 = 0x428a_2f98_d728_ae22u64;
@@ -1001,6 +996,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             h2 = mix2(h2, v);
         };
 
+        if self.round.has_score_predicate || !self.round.opening_enchant_clauses.is_empty() {
+            feed(self.score_of() as u32 as u64);
+        }
         feed(pair(st.turn, st.limit_turn));
         feed(pair(st.play_count, st.play_per_turn));
         feed(pair(st.draw_per_turn, st.max_stamina));
@@ -1057,7 +1055,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let nd = st.n_drinks as usize;
         feed(nd as u64);
         for i in 0..nd {
-            feed(self.round.drink_hashes[i] ^ ((st.drinks[i].uses as u8 as u64) << 1));
+            feed(self.round.drink_hashes[i] ^ ((st.drinks[i].uses as u32 as u64) << 1));
         }
 
         let ne = st.n_enchants as usize;
@@ -1141,10 +1139,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         for i in 0..ns {
             let sc = &st.sched[i];
             feed(
-                (sc.at_turn as u16 as u64)
-                    | ((sc.phase as u64) << 16)
-                    | ((sc.src as u64) << 24)
-                    | ((sc.effect_idx as u64) << 32),
+                (sc.at_turn as u32 as u64)
+                    | ((sc.phase as u64) << 32)
+                    | ((sc.src as u64) << 40)
+                    | ((sc.effect_idx as u64) << 48),
             );
         }
         Some((h1, h2))
@@ -1279,7 +1277,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     #[inline(always)]
     pub fn drink_uses(&self, slot: usize) -> i32 {
         if slot < self.st.n_drinks as usize {
-            self.st.drinks[slot].uses as i32
+            self.st.drinks[slot].uses
         } else if self.overflow.is_none() {
             0
         } else {
@@ -1293,7 +1291,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.overflow
             .as_deref()
             .and_then(|ov| ov.extra_drinks.get(slot.wrapping_sub(MAX_DRINKS)))
-            .map_or(0, |d| d.uses as i32)
+            .map_or(0, |d| d.uses)
     }
 
     #[inline(always)]
@@ -1442,8 +1440,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.strict_select_replay = v;
     }
 
-    /// Attempt to compile & import an existing `Engine` snapshot into a zero-alloc `FastEngine`.
-    /// Returns `None` if the board uses audit mode, custom selectors, future_deck, or exotic features.
+    /// Fork a command-boundary state with fresh observation/selection drivers.
     pub fn try_from_engine(e: &Engine) -> Option<Self> {
         Self::try_from_engine_diag(e).ok()
     }
@@ -1453,9 +1450,17 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub fn try_from_engine_with(e: &Engine, observer: O, selector: S) -> Result<Self, String> {
-        if e.audit && !O::ENABLED { return Err("audit".into()); }
+        if !O::ENABLED && e.audit && (e.x.history_actions.recorded() || e.x.choices_by_play.enabled()
+            || e.x.move_targets.is_some() || e.x.hold_release_targets.is_some()) {
+            return Err("recorded replay requires its original driver".into());
+        }
         if e.has_selector() && !S::HAS_HOOK { return Err("selector".into()); }
-        if !e.x.native_created_cards.is_empty() && !O::ENABLED { return Err("native_created_cards".into()); }
+        if !O::ENABLED && (!e.x.native_created_cards.is_empty() || e.x.require_native_created_identity) {
+            return Err("native_created_cards".into());
+        }
+        if let Some(core) = e.cached_wire_sim() {
+            return Ok(core.fork_with(observer, selector));
+        }
         let fm_ref = e.master.fast();
         let fm_ptr = fm_ref as *const FastMaster;
         let mut round = FastRound::from_config(&e.config, e.strict, &e.master, fm_ref);
@@ -1464,9 +1469,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         // Prepare drinks (first 8 inline, extra in overflow)
         let mut drinks = [FastDrink::default(); MAX_DRINKS];
         for (i, d) in e.drinks.iter().enumerate() {
-            let fd = FastDrink { uses: d.uses.clamp(0, 127) as i8 };
-            let span = fm_ref.drink_effects_map.get(d.id()).copied()
-                .ok_or_else(|| format!("drink {}", d.id()))?;
+            let fd = FastDrink { uses: d.uses };
+            let span = fm_ref.drink_effects_map.get(d.id()).copied().unwrap_or((0, 0));
             round.drink_ids.push(Arc::from(d.id()));
             if i < MAX_DRINKS {
                 drinks[i] = fd;
@@ -1610,7 +1614,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             gimmick_turn_fired,
             gimmick_uses,
             turn_used_supports,
-            active_enchant: NONE8,
+            active_enchant: NONE16,
             playing: NONE8,
             effect_source_card: NONE8,
             deferred_aggressive: e.x.deferred_aggressive,
@@ -1655,7 +1659,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             force_play_len: 0,
             force_plays: [(0, 0); 16],
             pending_grows_len: 0,
-            pending_grows: [(0, 0); 16],
+            pending_grows: [(0, 0, false); 16],
             phase_masks: [0; PHASE_COUNT],
             watch_present: 0,
             n_enchants: 0,
@@ -1706,16 +1710,23 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         }
         for (card, cell) in &e.x.pending_grows {
-            if let Some(&gidx) = fm_ref.grow_by_id.get(s(&cell["id"])) {
+            let id = s(&cell["growEffectId"]);
+            let self_grant = id.is_empty();
+            let grow = if self_grant {
+                e.master.table("ProduceCardGrowEffect").iter().position(|row|
+                    row["effectType"] == cell["growType"] && n(&row["value"]) == n(&cell["value"])
+                ).map(|i| i as u16)
+            } else { fm_ref.grow_by_id.get(id).copied() };
+            if let Some(gidx) = grow {
                 let pn = st.pending_grows_len as usize;
                 if pn < st.pending_grows.len() && *card < NONE8 as usize {
-                    st.pending_grows[pn] = (*card as u8, gidx);
+                    st.pending_grows[pn] = (*card as u8, gidx, self_grant);
                     st.pending_grows_len = (pn + 1) as u8;
                 } else {
                     overflow
                         .get_or_insert_with(|| Box::new(OverflowState::default()))
                         .extra_pending_grows
-                        .push((*card as u16, gidx));
+                        .push((*card as u16, gidx, self_grant));
                 }
             }
         }
@@ -1759,9 +1770,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let custom_mods = arr(&custom["modifiers"]);
             let added_mods = card.added_grows();
             fc.added_grow_count = added_mods.len().min(GROW_COUNT_MASK as usize) as u8;
-            let custom_lesson_already = card.custom_lesson_key().is_some();
-            let mut unapplied_lval: i16 = 0;
-            let mut unapplied_lhit: i8 = 0;
+            let (old_value, old_hits) = card.custom_lesson_amounts();
+            round.bind_intrinsic_lesson(&mut fc, custom_mods, card.custom_lesson_key().unwrap_or(""), old_value, old_hits);
             if !custom_mods.is_empty() || !added_mods.is_empty() || !card.dynamic_ids().is_empty() || card.captured_ids().is_some_and(|a| !a.is_empty()) {
                 fc.flags |= CARD_HAS_CUST_MOD;
                 let mut has_rewrite = false;
@@ -1772,11 +1782,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                         let gk = GrowKind::parse(raw_gt);
                         let val = n(&m["value"]);
                         match gk {
-                            GrowKind::LessonAdd => {
-                                if !is_custom || !custom_lesson_already {
-                                    fc.lesson_val_add = fc.lesson_val_add.saturating_add(val as i16);
-                                    unapplied_lval = unapplied_lval.saturating_add(val as i16);
-                                }
+                            GrowKind::LessonAdd if !is_custom => {
+                                fc.granted_lesson_value = fc.granted_lesson_value.saturating_add(val as i16);
                             }
                             GrowKind::LessonReduce
                             | GrowKind::LessonCountReduce
@@ -1792,11 +1799,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                                         .push((ci as u16, gidx));
                                 }
                             }
-                            GrowKind::LessonCountAdd => {
-                                if !is_custom || !custom_lesson_already {
-                                    fc.lesson_hit_add = fc.lesson_hit_add.saturating_add(val as i8);
-                                    unapplied_lhit = unapplied_lhit.saturating_add(val as i8);
-                                }
+                            GrowKind::LessonCountAdd if !is_custom => {
+                                fc.granted_lesson_hits = fc.granted_lesson_hits.saturating_add(val as i8);
                             }
                             GrowKind::CostReduce => {
                                 if is_custom {
@@ -1851,14 +1855,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                                 if is_custom { fc.dep_review_add += val as i16; }
                             }
                             GrowKind::LessonDependAggressiveAdd => fc.dep_aggr_add += val as i16,
-                            GrowKind::ParamBuffTurnAdd => fc.dur_param_delta += val as i8,
-                            GrowKind::ParamBuffTurnReduce => fc.dur_param_delta -= val as i8,
-                            GrowKind::ParamBuffPtTurnAdd => fc.dur_pt_delta += val as i8,
-                            GrowKind::ParamBuffPtTurnReduce => fc.dur_pt_delta -= val as i8,
-                            GrowKind::StamDownTurnAdd => fc.dur_stam_down_delta += val as i8,
-                            GrowKind::StamDownTurnReduce => fc.dur_stam_down_delta -= val as i8,
-                            GrowKind::StamAddTurnAdd => fc.dur_stam_add_delta += val as i8,
-                            GrowKind::StamAddTurnReduce => fc.dur_stam_add_delta -= val as i8,
+                            GrowKind::Duration(target, sign) => {
+                                fc.duration_profile = round.extend_duration(fc.duration_profile, target.modifier(sign, val));
+                            }
                             GrowKind::PlayTriggerChange => {
                                 let tid = s(&m["triggerId"]);
                                 if !tid.is_empty() {
@@ -1881,7 +1880,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                                     fc.growth_enchant = fm_ref.enchant_by_id.get(se_id).copied().unwrap_or(NONE16);
                                 }
                             }
-                            GrowKind::StatusEnchantAdd => {}
+                            GrowKind::LessonAdd | GrowKind::LessonCountAdd | GrowKind::StatusEnchantAdd => {}
                             GrowKind::Other => {
                                 let ty = raw_gt.strip_prefix("ProduceCardGrowEffectType_").unwrap_or(raw_gt);
                                 if ty.starts_with("Cost") {
@@ -1890,13 +1889,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             }
                         }
                     }
-                }
-                if unapplied_lval != 0 || unapplied_lhit != 0 {
-                    if round.custom_lesson_unapplied.len() <= ci {
-                        round.custom_lesson_unapplied.resize(ci + 1, (0, 0));
-                    }
-                    round.custom_lesson_unapplied[ci] = (unapplied_lval, unapplied_lhit);
-                    fc.added_grow_count |= GROW_CUSTOM_LESSON_UNAPPLIED;
                 }
                 if has_rewrite || has_add_only {
                     let start = round.custom_play_rules.len();
@@ -2149,8 +2141,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             let eidx = round.compile_inline_effect(&row.row, &e.master, fm_ref);
                             round.opening_enchant_effects.push(eidx);
                         }
-                        EnchantEffect::Unknown(_) => {
-                            let eidx = round.push_unmodeled_inline_effect();
+                        EnchantEffect::Unknown(id) => {
+                            let eidx = round.push_unmodeled_inline_effect(format!("enchant {} references unknown effect {id}", r.id));
                             round.opening_enchant_effects.push(eidx);
                         }
                     }
@@ -2314,10 +2306,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let src = match sc.source.as_deref() {
                 Some("item") => 1,
                 Some("gimmick") => 2,
+                Some("drink") => 3,
+                Some("card") => 4,
+                Some("enchant") => 5,
                 _ => 0,
             };
             let fsc = FastSched {
-                at_turn: sc.at as i16,
+                at_turn: sc.at,
                 phase,
                 src,
                 effect_idx: eidx,
@@ -2389,6 +2384,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             stance_step: self.st.stance_step,
             stance_change_total: self.st.stance_counts[4],
             played_turn_ordinal,
+            wire: O::wire_snapshot(self, true),
             played_forced,
             pools: [
                 snap_pile(&piles[0]),

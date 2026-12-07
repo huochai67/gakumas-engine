@@ -37,7 +37,7 @@ pub use master::Master;
 pub use master_pack::{MasterPackHeader, MASTER_PACK_MAGIC, MASTER_PACK_VERSION};
 pub use master_views::CardCosts;
 pub use model::{
-    Attr, Drink, Engine, Played, Pools, Stance, StanceCounts, DECK_AUDIT_DREW,
+    Attr, Drink, Engine, Played, Pools, Stance, StanceCounts, WireOverlay, DECK_AUDIT_DREW,
     DECK_AUDIT_HAND_AFTER_DRAW, DECK_AUDIT_NONTOP, DECK_AUDIT_RNG,
 };
 pub use status::{Status, StatusList};

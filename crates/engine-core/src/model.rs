@@ -257,6 +257,31 @@ pub const DECK_AUDIT_HAND_AFTER_DRAW: u8 = 8;
 
 #[derive(Clone)]
 pub struct Engine {
+    pub(crate) projection: Arc<WireOverlay>,
+    pub(crate) sim: Option<Result<Arc<crate::wire::WireSim>, Arc<str>>>,
+}
+
+impl std::ops::Deref for Engine {
+    type Target = WireOverlay;
+
+    fn deref(&self) -> &WireOverlay {
+        &self.projection
+    }
+}
+
+impl std::ops::DerefMut for Engine {
+    fn deref_mut(&mut self) -> &mut WireOverlay {
+        // A caller may mutate any public field (including through a nested mutable borrow).
+        // Only the wire projection is authoritative until the next successful import.
+        self.sim = None;
+        Arc::make_mut(&mut self.projection)
+    }
+}
+
+/// Lossless wire projection. Kept outside the compact simulation state and shared by
+/// forks until changed, including card/status residuals and capture-only diagnostics.
+#[derive(Clone)]
+pub struct WireOverlay {
     pub master: Arc<Master>,
     pub config: Arc<Config>,
     pub turn: i32,
@@ -303,7 +328,6 @@ pub struct Engine {
     pub(crate) probes: Vec<Cell>,
     pub(crate) audit_log: Vec<Cell>,
     selectors: Option<Vec<Vec<usize>>>,
-    select_cursor: usize,
 }
 impl Engine {
     pub(crate) fn empty(master: Arc<Master>, opts: &mut Cell) -> Self {
@@ -315,7 +339,7 @@ impl Engine {
             x.choices_by_play = crate::replay::ChoicesByPlay::capture(&opts["choicesByPlay"]);
         }
         let config = Arc::new(Config::new(&master.rules, opts));
-        Self {
+        let projection = WireOverlay {
             master,
             config,
             turn: 0,
@@ -360,8 +384,8 @@ impl Engine {
             probes: Vec::new(),
             audit_log: Vec::new(),
             selectors: None,
-            select_cursor: 0,
-        }
+        };
+        Self { projection: Arc::new(projection), sim: None }
     }
     /// Return a thread-local non-atomic `Rc` handle pinning `self.master` without touching
     /// the shared `Arc<Master>` atomic refcount across worker threads.
@@ -392,11 +416,26 @@ impl Engine {
         copy.enchantments = self.enchantments.detach_for_thread();
         copy.drinks = self.drinks.iter().map(Drink::detach_for_thread).collect();
         copy.x.native_created_cards = Arc::new((*self.x.native_created_cards).clone());
+        copy.sim.clone_from(&self.sim);
         copy
     }
-    /// Reuse existing heap buffers (`Vec` capacities + unchanged `Arc` pointers) instead of
-    /// allocating/freeing 20+ heap buffers per playout.
+    /// Reset the authoritative simulation and its matching wire projection together.
     pub fn reset_from(&mut self, src: &Self) {
+        self.sim.clone_from(&src.sim);
+        if let Some(dst) = Arc::get_mut(&mut self.projection) {
+            dst.reset_from(&src.projection);
+        } else {
+            self.projection = Arc::clone(&src.projection);
+        }
+    }
+}
+
+impl WireOverlay {
+    #[inline]
+    pub(crate) fn card_mut(&mut self, c: C) -> &mut Card {
+        Arc::make_mut(&mut self.cards[c])
+    }
+    fn reset_from(&mut self, src: &Self) {
         if !Arc::ptr_eq(&self.master, &src.master) {
             self.master = Arc::clone(&src.master);
         }
@@ -462,8 +501,14 @@ impl Engine {
         self.probes.clone_from(&src.probes);
         self.audit_log.clone_from(&src.audit_log);
         self.selectors.clone_from(&src.selectors);
-        self.select_cursor = src.select_cursor;
     }
+}
+
+impl Engine {
+    pub(crate) fn cached_wire_sim(&self) -> Option<&crate::wire::WireSim> {
+        self.sim.as_ref()?.as_ref().ok().map(Arc::as_ref)
+    }
+
     #[inline]
     pub fn setting(&self, key: &str) -> i32 {
         self.config.settings.get(key)
@@ -471,10 +516,6 @@ impl Engine {
     #[inline]
     pub fn card(&self, c: C) -> &Card {
         &self.cards[c]
-    }
-    #[inline]
-    pub(crate) fn card_mut(&mut self, c: C) -> &mut Card {
-        Arc::make_mut(&mut self.cards[c])
     }
     pub(crate) fn add_card(&mut self, row: Cell) -> C {
         self.add_physical_card(Card::from_cell(row))
@@ -488,7 +529,10 @@ impl Engine {
     }
     #[inline]
     pub fn clear_deck_audit(&mut self) {
-        self.x.deck_audit = 0;
+        Arc::make_mut(&mut self.projection).x.deck_audit = 0;
+        if let Some(Ok(sim)) = &mut self.sim {
+            Arc::make_mut(sim).observer.deck_audit = 0;
+        }
     }
     #[inline]
     pub fn deck_audit_flags(&self) -> u8 {
@@ -518,15 +562,17 @@ impl Engine {
     /// Install a strict caller-supplied Select prefix. Missing choices return the ordered
     /// candidates and legal bounds. Retry on a fresh fork, never on a half-executed branch.
     pub fn set_choices(&mut self, choices: Vec<Vec<usize>>) {
-        self.selectors = Some(choices);
-        self.select_cursor = 0;
+        Arc::make_mut(&mut self.projection).selectors = Some(choices);
     }
     pub(crate) fn has_selector(&self) -> bool {
         self.selectors.is_some() || self.x.history_actions.recorded()
     }
     pub(crate) fn take_selectors(&mut self) -> Option<Vec<Vec<usize>>> {
-        self.select_cursor = 0;
-        self.selectors.take()
+        if self.selectors.is_some() {
+            Arc::make_mut(&mut self.projection).selectors.take()
+        } else {
+            None
+        }
     }
     pub(crate) fn verify_strict_warnings(&self) -> R {
         if self.strict && !self.audit {
@@ -588,7 +634,7 @@ impl Engine {
     /// Fast solver command; no JSON request or full-board observation. Discard the
     /// branch on error: a nested effect or Select can fail after payment.
     pub fn take_probes(&mut self) -> Vec<Cell> {
-        std::mem::take(&mut self.probes)
+        std::mem::take(&mut Arc::make_mut(&mut self.projection).probes)
     }
     pub fn native_history_cursor(&self) -> i32 {
         self.x.native_history_cursor

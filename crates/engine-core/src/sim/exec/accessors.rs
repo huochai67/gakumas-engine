@@ -85,18 +85,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     pub(crate) fn card_nn_fields(&self, c: u16) -> (u16, i8, i8, u8, i16, i8) {
         let fc = self.card_ref(c);
         let added = fc.added_grow_count & GROW_COUNT_MASK;
-        let (mut l_val, mut l_hit) = (fc.lesson_val_add, fc.lesson_hit_add);
-        if (fc.added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED) != 0 {
-            if let Some(&(dv, dh)) = self.round.custom_lesson_unapplied.get(c as usize) {
-                l_val = l_val.saturating_sub(dv);
-                l_hit = l_hit.saturating_sub(dh);
-            }
-        }
-        (fc.form_idx, fc.up, fc.cust_count, added, l_val, l_hit)
+        (fc.form_idx, fc.up, fc.cust_count, added, fc.lesson_val_add, fc.lesson_hit_add)
     }
     #[inline]
     pub(crate) fn card_nn_costs(&mut self, c: u16) -> (i32, i32) {
-        let Ok((st, _)) = self.card_stats(c) else {
+        let Ok(st) = self.card_stats_wire(c) else {
             return (0, 0);
         };
         let buff_cost = st.review + st.concentration + st.good + st.excellent;
@@ -492,10 +485,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let res = self.card_stats(c);
         self.st.rng = saved_rng;
         let (st, _) = res?;
-        Ok(crate::CardCosts {
+        Ok(self.project_card_costs(c, &st, false))
+    }
+
+    pub(super) fn project_card_costs(&self, c: u16, st: &FastCosts, free: bool) -> crate::CardCosts {
+        let surcharge = i32::from(!free && self.st.stance_ty == 1 && self.st.stance_step >= 2);
+        let penetrate = self.fm().forms[self.card_ref(c).form_idx as usize].force_stamina > 0;
+        crate::CardCosts {
             stamina: st.stamina,
             blockable: st.blockable,
-            force: st.stamina - st.blockable,
+            force: if penetrate { st.stamina - surcharge } else { surcharge },
             review: st.review,
             concentration: st.concentration,
             full_power: st.full_power,
@@ -503,7 +502,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             good: st.good,
             excellent: st.excellent,
             fixed_by: (st.fixed_by != NONE16).then_some(st.fixed_by as usize),
-        })
+        }
     }
 
     pub(crate) fn play_card_wire(&mut self, index: usize, recorded: bool) -> FR {
@@ -565,47 +564,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         uses: i16,
         search_idx: u16,
         tick_on_grant: bool,
-        snapshot: bool,
     ) -> FR {
-        if snapshot {
-            if kind == StatusKind::concentration {
-                self.st.concentration += val;
-                return Ok(());
-            }
-            if kind == StatusKind::review {
-                self.st.review += val;
-                return Ok(());
-            }
-            if kind == StatusKind::enthusiastic {
-                self.st.aggressive += val;
-                return Ok(());
-            }
-            if kind == StatusKind::playableValueAdd {
-                self.st.playable_add += val as i16;
-                if tick_on_grant {
-                    self.st.playable_add_tick = true;
-                }
-                self.st.playable_add_grant = self.st.turn as i16;
-                return Ok(());
-            }
-            let mut flags = 0u8;
-            if tick_on_grant {
-                flags |= LAYER_TICK_ON_GRANT;
-            }
-            if uses != 0 {
-                flags |= LAYER_USES_TRUTHY;
-            }
-            return self.push_layer(FastLayer {
-                kind: kind as u8,
-                flags,
-                search_idx,
-                value: val,
-                turns: turns as i16,
-                grant_turn: self.st.turn as i16,
-                uses,
-                used: 0,
-            });
-        }
         let prev_ts = self.st.in_turn_start;
         if tick_on_grant {
             self.st.in_turn_start = true;
@@ -644,72 +603,84 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.check_clauses(&fast_clauses, None, false)
     }
 
-    /// Execute an item's master exam effects directly on `SimCore` (for audit `op: "item"`).
-    pub(crate) fn use_item_wire(&mut self, id: &str) -> FR {
-        let master = std::sync::Arc::clone(&self.master);
-        let effs: Vec<u16> = master
-            .item_effects(id)
-            .into_iter()
-            .filter_map(|row| master.effect_index(s(&row["id"])).map(|i| i as u16))
-            .collect();
-        for eidx in effs {
-            self.apply_effect_idx(eidx, NONE16)?;
+    pub(crate) fn use_item_wire(&mut self, id: &str, opts: &crate::Cell) -> FR {
+        self.apply_item(id, opts, false)
+    }
+
+    /// Opening subscriptions have already been restored separately from captured timers.
+    pub(crate) fn apply_item(&mut self, id: &str, opts: &crate::Cell, opening: bool) -> FR {
+        use std::sync::Arc;
+        let master = Arc::clone(&self.master);
+        if master.row("ProduceItem", id).is_null() {
+            if O::ENABLED {
+                self.observer.set_error(format!("item {id} not in master data"));
+            }
+            return Err(FastErr::Illegal);
+        }
+        for view in master.consumable_effect_views(id, false) {
+            let row = view.as_row();
+            let ty = view.ty();
+            if ty.contains("ExamStatusEnchant") {
+                if opening { continue; }
+                let eid = row.get("produceExamStatusEnchantId").and_then(crate::Cell::as_str)
+                    .filter(|s| !s.is_empty()).unwrap_or_else(|| s(&row["ProduceExamStatusEnchantId"]));
+                if eid.is_empty() { continue; }
+                let def = self.fm().enchant_by_id.get(eid).copied().unwrap_or(NONE16);
+                let left = row.get("effectCount").or_else(|| row.get("EffectCount"))
+                    .filter(|v| !v.is_null()).map_or(0, |v| crate::n(v) + self.layer_val(StatusKind::itemFireLimitAdd));
+                let slot = self.enchant_count();
+                self.register_enchant(def, NONE16, false, false, left as i16, 0, 0)?;
+                if slot < self.enchant_count() {
+                    let entry = self.enchant_mut(slot);
+                    entry.flags |= ENC_FROM_ITEM;
+                    for turn in crate::arr(&opts["fireTurns"]).iter().map(crate::n).filter(|t| (0..32).contains(t)) {
+                        entry.fire_turns_mask |= 1u32 << turn;
+                    }
+                }
+            } else if EffectOp::parse(ty) == EffectOp::Unsupported {
+                self.observer.on_unsupported_consumable(false, id, ty);
+            } else {
+                // Item-effect IDs live in a different table from exam effects.
+                // Equal IDs need not denote equal programs.
+                let eidx = match self.round.inline_effect_rows.iter().position(|r| r.as_ref().ok() == Some(row)) {
+                    Some(i) => EFF_INLINE_BIT | i as u16,
+                    None => Arc::make_mut(&mut self.round).compile_inline_effect(row, &master, master.fast()),
+                };
+                self.apply_effect_idx(eidx, NONE16)?;
+            }
         }
         Ok(())
     }
 
     #[inline]
     pub fn parameter_multiplier(&self) -> f32 {
-        let mut mul = 1.0f32;
-        if self.has_layer(StatusKind::parameterBuff) {
-            mul += p(self.round.settings.parameter_buff_permil)
-                + p(self.layer_val(StatusKind::parameterBuffAdditive));
-        }
-        if self.has_layer(StatusKind::parameterBuffPerTurn) {
-            mul += self.layer_turns(StatusKind::parameterBuffPerTurn) as f32 * 0.1;
-        }
-        let debuff = if self.has_layer(StatusKind::parameterDebuff) {
-            (1.0 - p(self.round.settings.gimmick_parameter_debuff_permil)).max(0.0)
-        } else {
-            1.0
-        };
-        let stance = match self.st.stance_ty {
-            1 => 1.0 + p(if self.st.stance_step >= 2 {
-                self.round.settings.concentration_lesson_value_multiple_permil2
-            } else {
-                self.round.settings.concentration_lesson_value_multiple_permil1
-            }),
-            2 => 1.0 - p(if self.st.stance_step >= 2 {
-                self.round.settings.preservation_lesson_value_multiple_permil2
-            } else {
-                self.round.settings.preservation_lesson_value_multiple_permil1
-            }),
-            3 => 1.0 + p(self.round.settings.full_power_lesson_value_multiple_permil),
-            4 => 1.0 - p(self.round.settings.over_preservation_lesson_value_multiple_permil),
-            _ => 1.0,
-        };
-        mul * debuff * stance
+        parameter_display_permil(
+            &self.round.settings, self.st.stance_ty.into(), self.st.stance_step.into(),
+            |k| self.has_layer(k),
+            |k| match k {
+                StatusKind::review => self.st.review,
+                StatusKind::enthusiastic => self.st.aggressive,
+                _ => self.layer_val(k),
+            },
+            |k| self.layer_turns(k),
+        )
     }
 
     #[inline]
-    pub fn legal_actions(&mut self, out: &mut [i32; 28], filter: Option<&[i32]>) -> (usize, bool) {
-        let mut n = 0usize;
+    pub fn legal_actions(&mut self, mut emit: impl FnMut(i32), filter: Option<&[i32]>) -> bool {
         let mut has_card = false;
         let no_ov = self.overflow.is_none();
         let hn = if no_ov { self.st.hand_len as usize } else { self.hand_len() };
         let nd = if no_ov { self.st.n_drinks as usize } else { self.drinks_len() };
         if let Some(allowed) = filter {
             for &a in allowed {
-                if n >= 28 { break; }
                 if a == -1 {
-                    out[n] = -1;
-                    n += 1;
+                    emit(-1);
                 } else if a >= 0 {
                     let i = a as usize;
                     if i < hn && self.can_play_card(i) {
                         has_card = true;
-                        out[n] = a;
-                        n += 1;
+                        emit(a);
                     }
                 } else {
                     let slot = (-2 - a) as usize;
@@ -719,12 +690,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                         slot < nd && self.drink_uses(slot) > 0
                     };
                     if ok {
-                        out[n] = a;
-                        n += 1;
+                        emit(a);
                     }
                 }
             }
-            return (n, has_card);
+            return has_card;
         }
         if no_ov {
             if !self.is_finished() && self.st.play_count < self.playable_this_turn() {
@@ -732,45 +702,37 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     for i in 0..hn {
                         if self.can_play_card_no_limit(self.st.hand[i] as u16) {
                             has_card = true;
-                            out[n] = i as i32;
-                            n += 1;
+                            emit(i as i32);
                         }
                     }
                 } else {
                     for i in 0..hn {
                         if self.can_play_card_unchecked(self.st.hand[i] as u16) {
                             has_card = true;
-                            out[n] = i as i32;
-                            n += 1;
+                            emit(i as i32);
                         }
                     }
                 }
             }
             for i in 0..nd {
                 if self.st.drinks[i].uses > 0 {
-                    out[n] = -2 - i as i32;
-                    n += 1;
+                    emit(-2 - i as i32);
                 }
             }
         } else {
             for i in 0..hn {
-                if n >= 27 { break; }
                 if self.can_play_card(i) {
                     has_card = true;
-                    out[n] = i as i32;
-                    n += 1;
+                    emit(i as i32);
                 }
             }
             for i in 0..nd {
-                if n >= 27 { break; }
                 if self.drink_uses(i) > 0 {
-                    out[n] = -2 - i as i32;
-                    n += 1;
+                    emit(-2 - i as i32);
                 }
             }
         }
-        out[n] = -1;
-        n += 1;
-        (n, has_card)
+        emit(-1);
+        has_card
     }
 }

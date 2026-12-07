@@ -10,6 +10,7 @@
 //! And at exam end:
 //!   - exact `battleResults` total score and per-attribute `vocal/dance/visual` split
 //!   - zero unsupported rules, zero missing native-created identities, valid history tail.
+use crate::audit_json::{self, CheckpointFields};
 use crate::capture::*;
 use crate::history::HistoryAction;
 use crate::pack::{list_capture_dirs, read_capture_dir, CaptureBundle, GkcArchive};
@@ -101,6 +102,7 @@ fn compare_post_pop(
     after_state: &AuditFrame,
     effect_states: &[Option<AuditFrame>],
     checkpoint: &Value,
+    fields: &CheckpointFields,
 ) -> Vec<String> {
     let state: &AuditFrame = if str_v(checkpoint, "commandType") == "PlayEffect" {
         if let Some(pe_idx) = checkpoint.get("playEffectIndex").and_then(Value::as_u64) {
@@ -160,7 +162,7 @@ fn compare_post_pop(
     let mut e_keys: Vec<CardKey<'_>> = Vec::with_capacity(32);
     for (pi, pool_name) in ["hand", "deck", "grave", "lost", "hold"].iter().enumerate() {
         n_keys.clear();
-        if let Some(a) = checkpoint.get(*pool_name).and_then(Value::as_array) {
+        if let Some(a) = fields.get(checkpoint, pool_name).and_then(Value::as_array) {
             n_keys.extend(a.iter().map(post_pop_card_key_native));
         }
         e_keys.clear();
@@ -301,14 +303,15 @@ fn card_matches_hint(
 
 fn audit_one_log(
     bundle: &CaptureBundle,
-    events: &[Value],
+    replay_modes: &HashMap<String, bool>,
+    fields: &CheckpointFields,
     exam_rec: &ExamRecord,
     log: &Value,
     master: &Arc<Master>,
 ) -> Result<(), Vec<String>> {
     let seq_id = str_v(log, "sequenceId");
     let post_pop = post_pop_play_states(exam_rec, seq_id);
-    let missing = check_replay_evidence(exam_rec, log, &post_pop);
+    let missing = check_evidence_with(exam_rec, log, &post_pop, fields);
     if !missing.is_empty() {
         return Err(vec![format!("incomplete evidence: {}", missing.join("; "))]);
     }
@@ -408,7 +411,7 @@ fn audit_one_log(
         .collect();
     let turn_permils: Vec<i32> = turns.iter().map(|t| t.bonus_permil).collect();
 
-    let start_cand = replay_start_state(exam_rec, seq_id).map_err(|e| vec![e])?;
+    let start_cand = replay_start_with(exam_rec, seq_id, fields).map_err(|e| vec![e])?;
     let start = start_cand.as_ref().filter(|st| {
         replay_start_state_needed(
             st,
@@ -419,7 +422,7 @@ fn audit_one_log(
         )
     });
     let play_hints = checkpoint_play_hints(exam_rec, seq_id);
-    let native_created = native_created_identity_input(exam_rec, seq_id).map_err(|e| vec![e])?;
+    let native_created = native_created_with(exam_rec, seq_id, fields).map_err(|e| vec![e])?;
     let entry_grows = entry_grows_from_log(log, master);
     let turn_gimmicks = compile_gimmick_group(master, str_v(ex, "gimmickId"));
     let history_actions = load_bundle_history_actions(bundle, ex).map_err(|e| vec![e])?;
@@ -443,10 +446,7 @@ fn audit_one_log(
         }
     }
 
-    let replay_mode = events
-        .iter()
-        .find(|ev| str_v(ev, "sequenceId") == seq_id && ev.get("isReplay").is_some_and(Value::is_boolean))
-        .and_then(|ev| ev.get("isReplay").and_then(Value::as_bool));
+    let replay_mode = replay_modes.get(seq_id).copied();
     let exam_type = str_v(ex, "examType");
     let auto_select_context = if replay_mode == Some(false)
         && matches!(exam_type, "Contest" | "Competition")
@@ -700,7 +700,7 @@ fn audit_one_log(
                     )]);
                 }
             }
-            let diffs = compare_post_pop(master, &probe.after, &probe.effect_states, cp);
+            let diffs = compare_post_pop(master, &probe.after, &probe.effect_states, cp, fields);
             post_pop_compared += 1;
             if !diffs.is_empty() {
                 failures.push(format!("T{} play {}: {}", t.turn, play_ord + 1, diffs.join(", ")));
@@ -805,7 +805,7 @@ pub fn audit_bundle(bundle: &CaptureBundle, master: &Arc<Master>) -> CaptureAudi
             };
         }
     };
-    let events = match parse_events_jsonl(ev_bytes) {
+    let (events, fields) = match audit_json::parse(ev_bytes) {
         Ok(e) => e,
         Err(err) => {
             return CaptureAuditResult {
@@ -824,7 +824,16 @@ pub fn audit_bundle(bundle: &CaptureBundle, master: &Arc<Master>) -> CaptureAudi
             };
         }
     };
-    let exams = exams_of(&events);
+    let mut replay_modes = HashMap::new();
+    for ev in &events {
+        let seq = str_v(ev, "sequenceId");
+        if let Some(mode) = ev.get("isReplay").and_then(Value::as_bool) {
+            if !replay_modes.contains_key(seq) {
+                replay_modes.insert(seq.to_owned(), mode);
+            }
+        }
+    }
+    let exams = take_exams(events);
     if exams.is_empty() {
         return CaptureAuditResult {
             id: bundle.id.clone(),
@@ -846,7 +855,7 @@ pub fn audit_bundle(bundle: &CaptureBundle, master: &Arc<Master>) -> CaptureAudi
     let mut attempted = 0usize;
     let mut failures = Vec::new();
     for ex in &exams {
-        let logs = collapse_battle_logs(&ex.logs);
+        let logs = selected_battle_logs(&ex.logs);
         if logs.is_empty() {
             // Match batch/replay pairs where batch row carries result only and replay row carries log:
             if ex.result.is_some() && exams.iter().any(|o| !o.logs.is_empty() && o.result_source_exam_id == ex.exam_id) {
@@ -862,9 +871,9 @@ pub fn audit_bundle(bundle: &CaptureBundle, master: &Arc<Master>) -> CaptureAudi
             });
             continue;
         }
-        for log in &logs {
+        for log in logs {
             attempted += 1;
-            match audit_one_log(bundle, &events, ex, log, master) {
+            match audit_one_log(bundle, &replay_modes, &fields, ex, log, master) {
                 Ok(()) => clean += 1,
                 Err(reasons) => failures.push(FailureDetail {
                     exam: str_v(&ex.exam, "characterId").to_owned(),

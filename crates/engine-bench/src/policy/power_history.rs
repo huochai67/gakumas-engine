@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn charges_the_visible_physical_price_and_not_ambiguous_local_multiplicity() {
-        let master = board(0,false).master;
+        let master = Arc::clone(&board(0,false).master);
         let mut b = hydrate_obs_engine(master, data!({"startTurn":2,"skipInitialTurnStart":true,
             "limitTurn":8,"stamina":20,"maxStamina":20,"fullPowerPoint":14,
             "initialHand":[{"id":"spell","dynamicGrowEffectIds":["price","price"]}]})).unwrap();

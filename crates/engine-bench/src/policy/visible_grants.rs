@@ -163,7 +163,8 @@ impl Grants {
 
     pub(super) fn apply(&self, b: &mut Engine) -> usize {
         let mut changed = 0;
-        for g in self.live.iter().filter(|g| g.turn == b.turn) {
+        let turn = b.turn;
+        for g in self.live.iter().filter(|g| g.turn == turn) {
             let mut matches = b.statuses.iter().enumerate().filter(|(_, s)| {
                 s.is_kind(KIND) && s.value() == g.row.permille && s.turns() == g.row.turns
             });

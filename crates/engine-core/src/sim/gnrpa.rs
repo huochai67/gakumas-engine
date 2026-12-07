@@ -1,6 +1,8 @@
 //! Zero-allocation bare-metal GNRPA solver operating directly on `FastEngine`.
 use super::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
-use super::state::FastEngine;
+use super::observer::SimObserver;
+use super::select::{ExplicitQueueSelect, SelectDriver};
+use super::state::{FastEngine, SimCore};
 use super::exec::FastErr;
 use crate::{data, Cell, Engine};
 use std::time::{Duration, Instant};
@@ -141,7 +143,7 @@ impl FastRank {
     };
 
     #[inline(always)]
-    fn of(e: &FastEngine) -> Self {
+    fn of<O: SimObserver, S: SelectDriver>(e: &SimCore<O, S>) -> Self {
         let score = e.score_of();
         let capped = e.st.limit_border > 0 && score >= e.st.limit_border;
         let mut dr = 0i32;
@@ -173,7 +175,7 @@ impl FastRank {
 /// Compact recorded decision sequence for fast policy adaptation.
 struct FastSeq {
     options: Vec<(u64, f32)>,
-    menus: Vec<(u16, u8)>, // (end_offset, chosen_idx_in_menu)
+    menus: Vec<(usize, usize)>, // (end_offset, chosen_idx_in_menu)
 }
 
 impl FastSeq {
@@ -199,8 +201,7 @@ impl FastSeq {
 
 pub(crate) struct FastLine {
     pub rank: FastRank,
-    pub actions: [i8; 128],
-    pub n_actions: u8,
+    pub actions: Vec<i32>,
     seq: FastSeq,
 }
 
@@ -208,17 +209,14 @@ impl FastLine {
     fn empty() -> Self {
         Self {
             rank: FastRank::MIN,
-            actions: [0; 128],
-            n_actions: 0,
+            actions: Vec::with_capacity(128),
             seq: FastSeq::new(),
         }
     }
     #[inline(always)]
     fn copy_from(&mut self, other: &Self) {
         self.rank = other.rank;
-        let n = other.n_actions as usize;
-        self.actions[..n].copy_from_slice(&other.actions[..n]);
-        self.n_actions = other.n_actions;
+        self.actions.clone_from(&other.actions);
         self.seq.copy_from(&other.seq);
     }
 }
@@ -303,6 +301,8 @@ struct WorkerCtx<'a> {
     rollouts: u64,
     steps: u64,
     hit_unsupported: bool,
+    actions: Vec<i32>,
+    weights: Vec<f32>,
     scratch_line: FastLine,
     policies: Vec<Box<FastPolicy>>,
     level_bests: Vec<FastLine>,
@@ -337,6 +337,8 @@ impl<'a> WorkerCtx<'a> {
             rollouts: 0,
             steps: 0,
             hit_unsupported: false,
+            actions: Vec::with_capacity(28),
+            weights: Vec::with_capacity(28),
             scratch_line: FastLine::empty(),
             policies,
             level_bests,
@@ -352,16 +354,21 @@ impl<'a> WorkerCtx<'a> {
         self.rollouts += 1;
         self.work.reset_from(self.root);
         self.scratch_line.rank = FastRank::MIN;
-        self.scratch_line.n_actions = 0;
+        self.scratch_line.actions.clear();
         self.scratch_line.seq.clear();
 
-        let mut actions = [0i32; 28];
-        let mut weights = [0.0f32; 28];
-        let mut depth = 0usize;
-
-        while !self.work.is_finished() && depth < 120 {
+        let actions = &mut self.actions;
+        let weights = &mut self.weights;
+        while !self.work.is_finished() {
+            let depth = self.scratch_line.actions.len();
+            // Bound pathological long lines by the worker deadline, not by a narrow action count.
+            if depth != 0 && depth % 128 == 0 && Instant::now() >= self.deadline {
+                return;
+            }
             let filter = if depth == 0 { self.root_filter } else { None };
-            let (n_act, has_card) = self.work.legal_actions(&mut actions, filter);
+            actions.clear();
+            let has_card = self.work.legal_actions(|a| actions.push(a), filter);
+            let n_act = actions.len();
             if self.work.st.unsupported {
                 self.hit_unsupported = true;
                 return;
@@ -375,15 +382,15 @@ impl<'a> WorkerCtx<'a> {
                 let mctx = move_context(&self.work);
                 let mut max_w = f32::NEG_INFINITY;
                 let pol = &self.policies[pol_idx];
-                for i in 0..n_act {
-                    let a = actions[i];
+                weights.clear();
+                for &a in actions.iter() {
                     let code = move_key(&self.work, a, mctx);
                     let bias = move_bias(&self.work, a, has_card);
                     let w = pol.get(code) + bias;
                     if w > max_w {
                         max_w = w;
                     }
-                    weights[i] = w;
+                    weights.push(w);
                     self.scratch_line.seq.options.push((code, bias));
                 }
                 let mut sum = 0.0f32;
@@ -401,17 +408,16 @@ impl<'a> WorkerCtx<'a> {
                         break;
                     }
                 }
-                let end_off = self.scratch_line.seq.options.len() as u16;
-                self.scratch_line.seq.menus.push((end_off, chosen as u8));
+                let end_off = self.scratch_line.seq.options.len();
+                self.scratch_line.seq.menus.push((end_off, chosen));
                 actions[chosen]
             };
 
             self.steps += 1;
+            self.scratch_line.actions.push(act);
             match self.work.step(act) {
                 Ok(()) => {}
                 Err(FastErr::ScoreLimit) => {
-                    self.scratch_line.actions[depth] = act as i8;
-                    depth += 1;
                     break;
                 }
                 Err(FastErr::Unsupported) => {
@@ -422,8 +428,6 @@ impl<'a> WorkerCtx<'a> {
                     return;
                 }
             }
-            self.scratch_line.actions[depth] = act as i8;
-            depth += 1;
         }
         if !self.work.is_finished() || self.work.st.unsupported {
             if self.work.st.unsupported {
@@ -431,20 +435,14 @@ impl<'a> WorkerCtx<'a> {
             }
             return;
         }
-        self.scratch_line.n_actions = depth as u8;
         self.scratch_line.rank = FastRank::of(&self.work);
     }
 
-    fn adapt(pol: &mut FastPolicy, seq: &FastSeq, alpha: f32) {
-        let mut weights = [0.0f32; 28];
+    fn adapt(pol: &mut FastPolicy, seq: &FastSeq, alpha: f32, weights: &mut Vec<f32>) {
         let mut start = 0usize;
-        for &(end_u16, chosen_u8) in &seq.menus {
-            let end = end_u16 as usize;
+        for &(end, chosen) in &seq.menus {
             let n = end - start;
-            if n <= 1 || n > 28 {
-                start = end;
-                continue;
-            }
+            weights.clear();
             let opts = &seq.options[start..end];
             let mut max_w = f32::NEG_INFINITY;
             for i in 0..n {
@@ -453,7 +451,7 @@ impl<'a> WorkerCtx<'a> {
                 if w > max_w {
                     max_w = w;
                 }
-                weights[i] = w;
+                weights.push(w);
             }
             let mut sum = 0.0f32;
             for i in 0..n {
@@ -462,7 +460,6 @@ impl<'a> WorkerCtx<'a> {
                 sum += e;
             }
             let inv = 1.0 / sum.max(1e-12);
-            let chosen = chosen_u8 as usize;
             for i in 0..n {
                 let p = weights[i] * inv;
                 let delta = if i == chosen { alpha * (1.0 - p) } else { -alpha * p };
@@ -483,7 +480,7 @@ impl<'a> WorkerCtx<'a> {
         low[level - 1].copy_from(&high[0]);
 
         self.level_bests[level].rank = FastRank::MIN;
-        self.level_bests[level].n_actions = 0;
+        self.level_bests[level].actions.clear();
         self.level_bests[level].seq.clear();
 
         let iters = n_iter.max(1);
@@ -500,7 +497,7 @@ impl<'a> WorkerCtx<'a> {
                     self.level_bests[1].copy_from(&self.scratch_line);
                 }
                 if i + 1 < iters && !self.level_bests[1].seq.menus.is_empty() && !self.expired() {
-                    Self::adapt(&mut self.policies[0], &self.level_bests[1].seq, self.alpha);
+                    Self::adapt(&mut self.policies[0], &self.level_bests[1].seq, self.alpha, &mut self.weights);
                 }
             }
             return;
@@ -518,7 +515,7 @@ impl<'a> WorkerCtx<'a> {
                 high_b[0].copy_from(&low_b[level - 1]);
             }
             if i + 1 < iters && !self.level_bests[level].seq.menus.is_empty() && !self.expired() {
-                Self::adapt(&mut self.policies[level - 1], &self.level_bests[level].seq, self.alpha);
+                Self::adapt(&mut self.policies[level - 1], &self.level_bests[level].seq, self.alpha, &mut self.weights);
             }
         }
     }
@@ -549,7 +546,7 @@ impl<'a> WorkerCtx<'a> {
                 self.policies[level].clear();
                 stale = 0;
             } else if !global_best.seq.menus.is_empty() {
-                Self::adapt(&mut self.policies[level], &global_best.seq, self.alpha * 0.5);
+                Self::adapt(&mut self.policies[level], &global_best.seq, self.alpha * 0.5, &mut self.weights);
             }
             round += 1;
             if round >= 1024 {
@@ -580,12 +577,12 @@ pub fn gnrpa_solve_fast_engine(
     let rf_opt = root_filter.filter(|rf| !rf.is_empty());
     if !search_root.is_finished() {
         let mut probe = search_root.clone();
-        let mut acts = [0i32; 28];
-        let (n_act, _) = probe.legal_actions(&mut acts, rf_opt);
+        let mut any = false;
+        probe.legal_actions(|_| any = true, rf_opt);
         if probe.st.unsupported {
             return None;
         }
-        if n_act == 0 {
+        if !any {
             return Some((FastRank::MIN, Vec::new(), Vec::new(), 0, 0));
         }
     }
@@ -636,24 +633,27 @@ pub fn gnrpa_solve_fast_engine(
         total_steps += st;
         if line.rank > best_rank {
             best_rank = line.rank;
-            best_actions.clear();
-            for i in 0..line.n_actions as usize {
-                best_actions.push(line.actions[i] as i32);
-            }
+            best_actions = line.actions;
         }
     }
     let mut best_selects = Vec::with_capacity(best_actions.len());
     if best_rank != FastRank::MIN && !best_actions.is_empty() {
         let mut rep = search_root.clone();
+        let mut strict = search_root.clone_with_selector(ExplicitQueueSelect::default());
         for &act in &best_actions {
             let mut cmd_sels = Vec::new();
             match rep.step_recording_selects(act, &mut cmd_sels) {
-                Ok(()) | Err(FastErr::ScoreLimit) => best_selects.push(cmd_sels),
+                Ok(()) | Err(FastErr::ScoreLimit) => {}
                 Err(_) => return None,
             }
             if rep.st.unsupported {
                 return None;
             }
+            strict.step_with_selects(act, cmd_sels.clone()).ok()?;
+            best_selects.push(cmd_sels);
+        }
+        if !strict.is_finished() || FastRank::of(&strict) != best_rank {
+            return None;
         }
     }
     Some((best_rank, best_actions, best_selects, total_rollouts, total_steps))
@@ -676,11 +676,7 @@ pub(crate) fn gnrpa_solve_fast_deadline(
     if ctx.hit_unsupported {
         return None;
     }
-    let first_action = if best.n_actions > 0 {
-        best.actions[0] as i32
-    } else {
-        -1
-    };
+    let first_action = best.actions.first().copied().unwrap_or(-1);
     Some((best.rank, first_action, ctx.rollouts, ctx.steps))
 }
 
@@ -731,4 +727,182 @@ pub fn gnrpa_solve_board_fast(
         "steps": steps as i64,
         "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
     }))
+}
+
+#[cfg(test)]
+mod overflow_menu_edges {
+    use super::*;
+    use crate::{master_pack::REQUIRED_TABLES, Master};
+    use std::sync::Arc;
+
+    fn board() -> Engine {
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceCardSearch"] = data!([
+            {"id":"all","cardPositionType":"ProduceCardPositionType_DeckAll"}
+        ]);
+        tables["ProduceExamEffect"] = data!([
+            {"id":"lesson","effectType":"ExamLesson","effectValue1":10,"effectCount":1},
+            {"id":"ping","effectType":"ExamAggressive","effectValue1":1},
+            {"id":"count","effectType":"ExamEffectPerSearchCount","produceCardSearchId":"all","chainProduceExamEffectId":"ping"},
+            {"id":"buff","effectType":"ExamLessonBuff","effectValue1":7},
+            {"id":"aggr","effectType":"ExamCardPlayAggressive","effectValue1":1}
+        ]);
+        tables["ProduceCard"] = data!([
+            {"id":"blank"},
+            {"id":"winner","playEffects":[{"produceExamEffectId":"lesson"}]},
+            {"id":"gated","playProduceExamTriggerId":"gate"},
+            {"id":"counter","playEffects":[{"produceExamEffectId":"count"}]}
+        ]);
+        let mut gate = vec![data!("NoStance"); 8];
+        gate.push(data!("ReviewUp"));
+        tables["ProduceExamTrigger"] = data!([
+            {"id":"gate","phaseTypes":["ProduceExamPhaseType_ExamCardPlayAfter"],"fieldStatusTypes":Cell::array(gate)},
+            {"id":"never","phaseTypes":["ProduceExamPhaseType_ExamCardMoveLost"]},
+            {"id":"timer","phaseTypes":["ProduceExamPhaseType_ExamTurnTimer"],"phaseValues":[2]},
+            {"id":"interval","phaseTypes":["ProduceExamPhaseType_ExamTurnInterval"],"phaseValues":[1]},
+            {"id":"on_aggr","phaseTypes":["ProduceExamPhaseType_ExamAggressiveUpInterval"],"phaseValues":[1]}
+        ]);
+        let mut timer_effects = vec![data!("ping"); 17];
+        timer_effects.extend([data!("buff"), data!("aggr")]);
+        tables["ProduceExamStatusEnchant"] = data!([
+            {"id":"gated_ping","produceExamTriggerId":"gate","produceExamEffectIds":["ping"]},
+            {"id":"spacer","produceExamTriggerId":"never","produceExamEffectIds":["ping"]},
+            {"id":"on_timer","produceExamTriggerId":"timer","produceExamEffectIds":Cell::array(timer_effects)},
+            {"id":"on_interval","produceExamTriggerId":"interval","produceExamEffectIds":["lesson"]},
+            {"id":"on_aggressive","produceExamTriggerId":"on_aggr","produceExamEffectIds":["ping"]}
+        ]);
+        // Isolate the queued effects from the automatic full-power transition at turn start.
+        let master = Master::from_pack(data!({"version":2,"rules":{"fullPowerAutoEntry":10},"tables":tables})).unwrap();
+        let mut b = Engine::empty(Arc::new(master), &mut data!({"noDraw":true,"autoEndTurn":false}));
+        b.turn = 1;
+        b.limit_turn = 3;
+        b.play_per_turn = 1;
+        b
+    }
+
+    fn wide_hand(winner: usize) -> FastEngine {
+        let mut b = board();
+        b.limit_turn = 1;
+        for i in 0..=winner {
+            let obj = if i == winner { data!({"id":"winner","lessonValueAdd":7}) } else { data!({"id":"blank"}) };
+            let c = b.add_card(obj);
+            b.pools.hand.push(c);
+        }
+        FastEngine::try_from_engine(&b).unwrap()
+    }
+
+    #[test]
+    fn late_winning_hand_slot_is_sampled_and_reinforced() {
+        for (winner, filtered) in [(27, false), (27, true), (256, true)] {
+            let root = wide_hand(winner);
+            let allowed: Vec<i32> = (0..=winner as i32).collect();
+            let mut ctx = WorkerCtx::new(&root, 7, Instant::now() + Duration::from_secs(1), 1, 1.0,
+                                         filtered.then_some(allowed.as_slice()));
+            // A fixed policy makes the outcome independent of search time and rollout count.
+            let context = move_context(&root);
+            let win_key = move_key(&root, winner as i32, context);
+            ctx.policies[0].add(win_key, 8.);
+            ctx.policies[0].add(move_key(&root, 0, context), -8.);
+            ctx.policies[0].add(move_key(&root, -1, context), -8.);
+            ctx.playout(0);
+            assert_eq!(ctx.scratch_line.actions[0], winner as i32);
+            assert_eq!(ctx.scratch_line.rank.score, 17);
+            WorkerCtx::adapt(&mut ctx.policies[1], &ctx.scratch_line.seq, 1., &mut ctx.weights);
+            assert!(ctx.policies[1].get(win_key) > 0., "did not reinforce slot {winner}");
+        }
+    }
+
+    #[test]
+    fn filtered_action_255_replays_to_reported_rank() {
+        let root = wide_hand(255);
+        let (rank, actions, selects, _, _) =
+            gnrpa_solve_fast_engine(&root, 10, 1, 0, 1, 13, Some(&[255])).unwrap();
+        assert_eq!(actions[0], 255);
+        assert_eq!(rank.score, 17);
+        assert_eq!(actions.len(), selects.len());
+        let mut replay = root.clone_with_selector(ExplicitQueueSelect::default());
+        for (a, s) in actions.into_iter().zip(selects) {
+            replay.step_with_selects(a, s).unwrap();
+        }
+        assert!(replay.is_finished());
+        assert_eq!(FastRank::of(&replay), rank);
+    }
+
+    #[test]
+    fn lesson_bonus_uses_full_physical_card_identity() {
+        for handle in [1, 64, 256] {
+            let mut b = board();
+            for _ in 0..handle {
+                b.add_card(data!({"id":"blank"}));
+            }
+            let c = b.add_card(data!({"id":"winner","lessonValueAdd":7}));
+            b.pools.hand.push(c);
+            let mut core = FastEngine::try_from_engine(&b).unwrap();
+            core.step(0).unwrap();
+            assert_eq!(core.score_of(), 17, "lesson on handle {handle}");
+            if handle == 256 {
+                core.set_playing_card(255);
+                core.set_effect_source(256);
+                core.add_parameter(10, Default::default()).unwrap();
+                assert_eq!(core.score_of(), 27, "two wide handles are not the same source");
+            }
+        }
+    }
+
+    #[test]
+    fn combined_search_and_discard_cover_extra_cards_in_compact_piles() {
+        let mut b = board();
+        let c = b.add_card(data!({"id":"counter"}));
+        b.pools.hand.push(c);
+        for _ in 0..63 {
+            let c = b.add_card(data!({"id":"blank"}));
+            b.pools.deck.push(c);
+        }
+        let c = b.add_card(data!({"id":"blank"}));
+        b.pools.hand.push(c);
+        let mut core = FastEngine::try_from_engine(&b).unwrap();
+        assert!(!core.has_pool_overflow());
+        core.step(0).unwrap();
+        assert_eq!(core.score_of(), 65);
+        core.step(-1).unwrap();
+        assert_eq!(core.grave_len(), 2);
+    }
+
+    #[test]
+    fn ninth_trigger_clause_gates_both_the_menu_and_the_enchantment() {
+        for review in [0, 1] {
+            let mut b = board();
+            b.set_status_value("review", review, None);
+            for id in ["gated", "blank"] {
+                let c = b.add_card(data!({"id":id}));
+                b.pools.hand.push(c);
+            }
+            b.register_enchant("gated_ping", &data!({})).unwrap().unwrap();
+            let mut core = FastEngine::try_from_engine(&b).unwrap();
+            assert_eq!(core.can_play_card(0), review > 0);
+            core.step(1).unwrap();
+            assert_eq!(core.score_of(), review);
+        }
+    }
+
+    #[test]
+    fn queued_enchants_keep_their_slots_and_activation_order() {
+        for padding in [0, 48, 256] {
+            let mut b = board();
+            for _ in 0..padding {
+                b.register_enchant("spacer", &data!({})).unwrap().unwrap();
+            }
+            b.register_enchant("on_timer", &data!({"encore":true})).unwrap().unwrap();
+            b.register_enchant("on_interval", &data!({})).unwrap().unwrap();
+            b.register_enchant("on_aggressive", &data!({})).unwrap().unwrap();
+            let mut core = FastEngine::try_from_engine(&b).unwrap();
+            core.step(-1).unwrap();
+            // Timer: 17 pings, +7 concentration, plus encore's aggressive tick (+1 score).
+            // Interval runs afterwards, so its 10-point lesson scores 17, not 10.
+            assert_eq!(core.score_of(), 35, "enchant slot {padding}");
+        }
+    }
 }

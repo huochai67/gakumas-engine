@@ -10,7 +10,7 @@ use std::sync::Arc;
 // 1. EffectProgram / EffectView (read-only Master ProduceExamEffect metadata)
 // ============================================================================
 
-fn text_field<'a>(row: &'a Cell, lower: &str, upper: &str) -> &'a Cell {
+pub(crate) fn text_field<'a>(row: &'a Cell, lower: &str, upper: &str) -> &'a Cell {
     let value = &row[lower];
     if s(value).is_empty() {
         &row[upper]
@@ -157,6 +157,17 @@ pub struct CardCosts {
     pub good: i32,
     pub excellent: i32,
     pub fixed_by: Option<usize>,
+}
+
+impl CardCosts {
+    pub(crate) fn audit(self) -> Cell {
+        data!({
+            "staminaCost": self.stamina, "blockableCost": self.blockable, "forceCost": self.force,
+            "reviewCost": self.review, "concentrationCost": self.concentration, "fppCost": self.full_power,
+            "aggressiveCost": self.aggressive, "parameterBuffCost": self.good,
+            "parameterBuffPerTurnCost": self.excellent
+        })
+    }
 }
 
 // ============================================================================

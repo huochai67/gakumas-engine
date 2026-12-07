@@ -283,6 +283,7 @@ pub(crate) enum EffectOp {
     ExamCardCreateSearch,
     ExamCardCreateId,
     ExamCardMove,
+    MissingCardMoveSearch,
     ExamCardShuffleDeckGrave,
     ExamCardShuffleDeckLost,
     ExamHandGraveCountCardDraw,
@@ -484,14 +485,7 @@ pub(crate) enum GrowKind {
     LessonDependBlockAdd,
     LessonDependReviewAdd,
     LessonDependAggressiveAdd,
-    ParamBuffTurnAdd,
-    ParamBuffTurnReduce,
-    ParamBuffPtTurnAdd,
-    ParamBuffPtTurnReduce,
-    StamDownTurnAdd,
-    StamDownTurnReduce,
-    StamAddTurnAdd,
-    StamAddTurnReduce,
+    Duration(DurationTarget, i8),
     EffectAdd,
     EffectChange,
     PlayTriggerChange,
@@ -500,6 +494,18 @@ pub(crate) enum GrowKind {
     InitialAdd,
     StatusEnchantAdd,
     CardStatusEnchantChange,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DurationTarget {
+    ParameterBuff, ParameterBuffPerTurn, StaminaDown, StaminaAdd,
+}
+
+impl DurationTarget {
+    pub(crate) fn modifier(self, sign: i8, value: i32) -> (usize, i64) {
+        (self as usize, i64::from(sign) * i64::from(value))
+    }
 }
 
 impl GrowKind {
@@ -538,14 +544,14 @@ impl GrowKind {
             "LessonDependBlockAdd" => Self::LessonDependBlockAdd,
             "LessonDependExamReviewAdd" => Self::LessonDependReviewAdd,
             "LessonDependExamCardPlayAggressiveAdd" => Self::LessonDependAggressiveAdd,
-            "ParameterBuffTurnAdd" => Self::ParamBuffTurnAdd,
-            "ParameterBuffTurnReduce" => Self::ParamBuffTurnReduce,
-            "ParameterBuffMultiplePerTurnAdd" => Self::ParamBuffPtTurnAdd,
-            "ParameterBuffMultiplePerTurnReduce" => Self::ParamBuffPtTurnReduce,
-            "StaminaConsumptionDownTurnAdd" => Self::StamDownTurnAdd,
-            "StaminaConsumptionDownTurnReduce" => Self::StamDownTurnReduce,
-            "StaminaConsumptionAddTurnAdd" => Self::StamAddTurnAdd,
-            "StaminaConsumptionAddTurnReduce" => Self::StamAddTurnReduce,
+            "ParameterBuffTurnAdd" => Self::Duration(DurationTarget::ParameterBuff, 1),
+            "ParameterBuffTurnReduce" => Self::Duration(DurationTarget::ParameterBuff, -1),
+            "ParameterBuffMultiplePerTurnAdd" => Self::Duration(DurationTarget::ParameterBuffPerTurn, 1),
+            "ParameterBuffMultiplePerTurnReduce" => Self::Duration(DurationTarget::ParameterBuffPerTurn, -1),
+            "StaminaConsumptionDownTurnAdd" => Self::Duration(DurationTarget::StaminaDown, 1),
+            "StaminaConsumptionDownTurnReduce" => Self::Duration(DurationTarget::StaminaDown, -1),
+            "StaminaConsumptionAddTurnAdd" => Self::Duration(DurationTarget::StaminaAdd, 1),
+            "StaminaConsumptionAddTurnReduce" => Self::Duration(DurationTarget::StaminaAdd, -1),
             "EffectAdd" => Self::EffectAdd,
             "EffectChange" => Self::EffectChange,
             "PlayTriggerChange" => Self::PlayTriggerChange,
@@ -571,6 +577,8 @@ pub(crate) const FORM_HAS_BLOCK: u8 = 1 << 7;
 pub(crate) const FORM_STAT_LOST_PLAY: u8 = 1 << 0;
 pub(crate) const FORM_STAT_GRAVE_PLAY: u8 = 1 << 1;
 pub(crate) const FORM_STAT_RESTRICT: u8 = 1 << 2;
+pub(crate) const FORM_ACCEPTS_LESSON_VALUE: u8 = 1 << 3;
+pub(crate) const FORM_ACCEPTS_LESSON_COUNT: u8 = 1 << 4;
 
 pub(crate) const SEARCH_STAT_NONE: u8 = 0;
 pub(crate) const SEARCH_STAT_LOST_PLAY: u8 = 1;
@@ -621,12 +629,15 @@ pub(crate) struct FastEffect {
     pub v2: i32,
     pub count: i16,
     pub lesson_count: i16,
-    pub turns: i16,
+    pub turns: i32,
+    /// Lowercase operand used by duration grows, distinct from the handler's default/alias.
+    pub duration_base: Option<i32>,
     pub non_lesson_source: bool,
     pub search_idx: u16,
     pub enchant_idx: u16,
     pub move_pos: MovePos,
     pub pick_is_select: bool,
+    pub range_is_select: bool,
     pub pick_is_random: bool,
     pub pick_is_all: bool,
     pub pick_shortage: bool,
@@ -634,7 +645,7 @@ pub(crate) struct FastEffect {
     pub pick_max: i8,
     pub pick_ref_search: u16,
     pub chain_start: u32,
-    pub chain_len: u16,
+    pub chain_len: u32,
     pub grow_start: u32,
     pub grow_len: u16,
     pub create_start: u32,
@@ -647,6 +658,7 @@ pub(crate) struct FastEffect {
 #[derive(Clone, Copy)]
 pub(crate) struct FastEffectMeta {
     pub effect_type_id: u16,
+    pub lesson_count_target: bool,
     pub groups_start: u32,
     pub groups_len: u16,
 }
@@ -655,7 +667,6 @@ pub(crate) struct FastEffectMeta {
 pub(crate) struct FastGrow {
     pub kind: GrowKind,
     pub value: i32,
-    pub move_pos: MovePos,
     pub play_effect_idx: u16,
     pub groups_start: u32,
     pub groups_len: u16,
@@ -731,6 +742,28 @@ pub(crate) struct FastSearchMeta {
     pub groups_len: u16,
 }
 
+/// Keep unresolved operands in their exact execution positions. Only invalid
+/// links need diagnostic storage; normal chains remain dense u16 indices.
+#[derive(Clone, Default)]
+pub(crate) struct ChainLinks {
+    ids: Vec<u16>,
+    missing: HashMap<usize, std::sync::Arc<str>>,
+}
+
+impl ChainLinks {
+    fn missing(&mut self, msg: String) {
+        self.missing.insert(self.ids.len(), msg.into());
+        self.ids.push(NONE16);
+    }
+
+    pub(crate) fn resolve(&self, pos: usize) -> Result<u16, std::sync::Arc<str>> {
+        match self.ids[pos] {
+            NONE16 => Err(self.missing[&pos].clone()),
+            id => Ok(id),
+        }
+    }
+}
+
 pub(crate) struct FastMaster {
     pub forms: Box<[FastForm]>,
     pub form_ids: Box<[std::sync::Arc<str>]>,
@@ -738,13 +771,14 @@ pub(crate) struct FastMaster {
     pub move_links: Box<[FastPlayLink]>,
     pub effects: Box<[FastEffect]>,
     pub effect_meta: Box<[FastEffectMeta]>,
-    pub chain_effects: Box<[u16]>,
+    pub chain_effects: ChainLinks,
     pub grow_ids: Box<[u16]>,
     pub create_forms: Box<[u16]>,
     pub grows: Box<[FastGrow]>,
     pub grow_id_strs: Box<[std::sync::Arc<str>]>,
     pub groups: Box<[u16]>,
     pub triggers: Box<[FastTrigger]>,
+    pub has_score_predicate: bool,
     pub clauses: Box<[FastClause]>,
     pub enchants: Box<[FastEnchantDef]>,
     pub enchant_ids: Box<[std::sync::Arc<str>]>,
@@ -842,6 +876,15 @@ pub(crate) struct CustomUpVariant {
 }
 
 #[derive(Clone)]
+pub(crate) struct IntrinsicLesson {
+    pub key: std::sync::Arc<str>,
+    pub value: i32,
+    pub hits: i32,
+    pub value_delta: i32,
+    pub hits_delta: i32,
+}
+
+#[derive(Clone)]
 pub(crate) struct FastRound {
     pub settings: Settings,
     pub strict: bool,
@@ -855,6 +898,7 @@ pub(crate) struct FastRound {
     pub delay_mode: u8, // 0=off, 1=raw, 2=bonus, 3=add
     pub route_own: bool,
     pub turn_scoring: bool,
+    pub has_score_predicate: bool,
     pub plan_code: u8,
     pub judge_weights: Option<[f64; 3]>,
     pub attr_permils: [i32; 3], // vocal, dance, visual
@@ -869,6 +913,9 @@ pub(crate) struct FastRound {
     pub gimmick_actions: Vec<FastGimmickAction>,
     /// Per-card customizer rules (`EffectChange`, `PlayEffectTriggerChange`, `EffectAdd`) applied live to `form.play_links`
     pub custom_play_rules: Vec<FastCustomRule>,
+    /// A card stores a one-based handle, so clones/duplicates share immutable
+    /// transforms. Each slot is max(base + delta, floor); zero floor is identity.
+    pub duration_profiles: Vec<[(i64, i64); 4]>,
     /// Per-upgrade-level rebound rules for customized cards (supporting temporary/permanent upgrades & reverts)
     pub custom_up_variants: Vec<CustomUpVariant>,
     /// Pre-bound drinks for this opening (`(start, len)` into `FastMaster::drink_effect_ids`)
@@ -886,7 +933,9 @@ pub(crate) struct FastRound {
     pub opening_enchant_clauses: Vec<FastClause>,
     /// Compiled inline effects (`EffectBinding::Inline` from enchants, scheduled timers, or gimmicks)
     pub inline_effects: Vec<FastEffect>,
-    pub inline_chain_effects: Vec<u16>,
+    /// Original operands for cold wire projection and effect identity diagnostics.
+    pub inline_effect_rows: Vec<Result<Cell, String>>,
+    pub inline_chain_effects: ChainLinks,
     pub inline_grow_ids: Vec<u16>,
     pub inline_create_forms: Vec<u16>,
     /// Sorted form indices for `produceCardBlackList` and `planIgnoreProduceCardWhiteList`
@@ -903,12 +952,49 @@ pub(crate) struct FastRound {
     pub select_effect_type: Box<str>,
     /// Per-card customizer raw modifiers for `evaluate_card_select` tie-breaking (indexed by card handle)
     pub card_custom_raw: Vec<Cell>,
-    /// Unapplied intrinsic customizer `(lesson_val, lesson_hit)` deltas per card handle
-    /// (mirrors `Engine`'s lazy `apply_intrinsic_custom_lesson_modifiers` on first play for NN parity).
-    pub custom_lesson_unapplied: Vec<(i16, i8)>,
+    /// Immutable first-play changes, shared by duplicates of the same physical card.
+    pub intrinsic_lessons: Vec<IntrinsicLesson>,
 }
 
 impl FastRound {
+    pub(crate) fn bind_intrinsic_lesson(
+        &mut self, fc: &mut super::state::FastCard, mods: &[Cell],
+        old_key: &str, old_value: i32, old_hits: i32,
+    ) {
+        use std::fmt::Write;
+        let mut key = String::new();
+        let (mut value, mut hits) = (0, 0);
+        for m in mods {
+            let ty = s(&m["growType"]);
+            let v = n(&m["value"]);
+            match GrowKind::parse(ty) {
+                GrowKind::LessonAdd => value += v,
+                GrowKind::LessonCountAdd => hits += v,
+                _ => continue,
+            }
+            if !key.is_empty() { key.push('|'); }
+            let effect = s(&m["effectId"]);
+            let effect = if effect.is_empty() { s(&m["growEffectId"]) } else { effect };
+            write!(key, "{ty}:{v}:{effect}").unwrap();
+        }
+        if key != old_key {
+            fc.intrinsic_lesson = self.intrinsic_lessons.len() as u16;
+            fc.added_grow_count |= super::state::GROW_CUSTOM_LESSON_UNAPPLIED;
+            self.intrinsic_lessons.push(IntrinsicLesson {
+                key: key.into(), value, hits, value_delta: value - old_value, hits_delta: hits - old_hits,
+            });
+        }
+    }
+
+    pub(crate) fn extend_duration(&mut self, handle: u32, (slot, delta): (usize, i64)) -> u32 {
+        let mut profile = if handle == 0 { [(0, 0); 4] } else { self.duration_profiles[handle as usize - 1] };
+        let (sum, floor) = &mut profile[slot];
+        *sum += delta;
+        *floor = if *floor == 0 { 1 } else { (*floor + delta).max(1) };
+        self.duration_profiles.push(profile);
+        self.duration_profiles.len() as u32
+    }
+
     #[inline(always)]
     pub(crate) fn custom_up_variant(&self, grown_slot: u8, up: i8) -> Option<&CustomUpVariant> {
         if self.custom_up_variants.is_empty() || grown_slot == NONE8 {
@@ -1092,10 +1178,12 @@ impl FastRound {
         );
         let idx = self.inline_effects.len() as u16;
         self.inline_effects.push(ef);
+        self.inline_effect_rows.push(Ok(row.clone()));
         EFF_INLINE_BIT | idx
     }
-    pub(crate) fn push_unmodeled_inline_effect(&mut self) -> u16 {
+    pub(crate) fn push_unmodeled_inline_effect(&mut self, message: String) -> u16 {
         let idx = self.inline_effects.len() as u16;
+        self.inline_effect_rows.push(Err(message));
         self.inline_effects.push(FastEffect {
             op: EffectOp::Unsupported,
             v1: 0,
@@ -1103,11 +1191,13 @@ impl FastRound {
             count: 0,
             lesson_count: 1,
             turns: 0,
+            duration_base: None,
             non_lesson_source: true,
             search_idx: NONE16,
             enchant_idx: NONE16,
             move_pos: MovePos::Default,
             pick_is_select: false,
+            range_is_select: false,
             pick_is_random: false,
             pick_is_all: false,
             pick_shortage: false,
@@ -1251,7 +1341,7 @@ fn compile_effect_row(
     master: &Master,
     enchant_by_id: &HashMap<Box<str>, u16>,
     grow_by_id: &HashMap<Box<str>, u16>,
-    chain_effects: &mut Vec<u16>,
+    chain_effects: &mut ChainLinks,
     grow_ids: &mut Vec<u16>,
     create_forms: &mut Vec<u16>,
     groups_out: &mut Vec<u16>,
@@ -1279,7 +1369,7 @@ fn compile_effect_row(
     let hits = n(lc);
     let count = if lc.is_null() { n(&row["EffectCount"]) } else { hits } as i16;
     let lesson_count = (if hits == 0 { 1 } else { hits }) as i16;
-    let turns = n(if row["effectTurn"].is_null() { &row["EffectTurn"] } else { &row["effectTurn"] }) as i16;
+    let turns = n(if row["effectTurn"].is_null() { &row["EffectTurn"] } else { &row["effectTurn"] });
     let non_lesson_source = !ty_s.is_empty() && !op.is_lesson_source();
     let sid = if !s(&row["produceCardSearchId"]).is_empty() {
         s(&row["produceCardSearchId"])
@@ -1288,7 +1378,7 @@ fn compile_effect_row(
     };
     let search_idx = master.search_index(sid).map_or(NONE16, |i| i as u16);
     let op = if op == EffectOp::ExamCardMove && !sid.is_empty() && search_idx == NONE16 {
-        EffectOp::Unsupported
+        EffectOp::MissingCardMoveSearch
     } else {
         op
     };
@@ -1323,7 +1413,11 @@ fn compile_effect_row(
     };
     let pr = s(&row["pickRangeType"]);
     let pick_is_select = pr.to_ascii_lowercase().contains("select");
-    let pick_is_random = pr.to_ascii_lowercase().contains("random");
+    let range = if pr.is_empty() && search_idx != NONE16 {
+        s(&master.search(sid)["pickRangeType"])
+    } else { pr };
+    let range_is_select = range.to_ascii_lowercase().contains("select");
+    let pick_is_random = range.to_ascii_lowercase().contains("random");
     let pick_is_all = pr.ends_with("PickRangeType_All");
     let pick_shortage = s(&row["pickCountType"]).to_ascii_lowercase().ends_with("shortage");
     let pick_min = n(&row["pickCountMin"]) as i8;
@@ -1332,31 +1426,40 @@ fn compile_effect_row(
         .search_index(s(&row["pickCountReferenceProduceCardSearchId"]))
         .map_or(NONE16, |i| i as u16);
 
-    let chain_start = chain_effects.len() as u32;
-    let c_arr = if !arr(&row["chainProduceExamEffectIds"]).is_empty() {
-        arr(&row["chainProduceExamEffectIds"])
+    let chain_start = chain_effects.ids.len() as u32;
+    let chain = arr(if row["chainProduceExamEffectIds"].is_null() {
+        &row["ChainProduceExamEffectIds"]
     } else {
-        arr(&row["ChainProduceExamEffectIds"])
+        &row["chainProduceExamEffectIds"]
+    });
+    let single = if s(&row["chainProduceExamEffectId"]).is_empty() {
+        &row["ChainProduceExamEffectId"]
+    } else {
+        &row["chainProduceExamEffectId"]
     };
-    if !c_arr.is_empty() {
-        for cv in c_arr {
-            if let Some(ci) = master.effect_index(s(cv)) {
-                chain_effects.push(ci as u16);
-            }
+    let timer = matches!(op, EffectOp::ExamEffectTimer | EffectOp::ExamEffectTimerEndTurn);
+    let children = match op {
+        EffectOp::ExamChainEffect if chain.is_empty() => {
+            chain_effects.missing(format!("{ty_s} without chain effects"));
+            &[][..]
         }
-    } else {
-        let single = if !s(&row["chainProduceExamEffectId"]).is_empty() {
-            s(&row["chainProduceExamEffectId"])
+        EffectOp::ExamChainEffect => chain,
+        EffectOp::ExamEffectPerSearchCount if !s(single).is_empty() => std::slice::from_ref(single),
+        _ if timer && chain.is_empty() => std::slice::from_ref(single),
+        _ if timer => chain,
+        _ => &[],
+    };
+    for child in children {
+        if let Some(index) = master.effect_index(s(child)) {
+            chain_effects.ids.push(index as u16);
+        } else if timer {
+            let id = row["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(s(&row["Id"]));
+            chain_effects.missing(format!("timer effect {id} references unknown effect {child}"));
         } else {
-            s(&row["ChainProduceExamEffectId"])
-        };
-        if !single.is_empty() {
-            if let Some(ci) = master.effect_index(single) {
-                chain_effects.push(ci as u16);
-            }
+            chain_effects.missing(format!("chain references unknown effect {child}"));
         }
     }
-    let chain_len = (chain_effects.len() as u32 - chain_start) as u16;
+    let chain_len = chain_effects.ids.len() as u32 - chain_start;
 
     let grow_start = grow_ids.len() as u32;
     let g_field = if !row["produceCardGrowEffectIds"].is_null() {
@@ -1395,11 +1498,19 @@ fn compile_effect_row(
             count,
             lesson_count,
             turns,
+            duration_base: match s(&row["effectType"]) {
+                "ProduceExamEffectType_ExamParameterBuff"
+                | "ProduceExamEffectType_ExamParameterBuffMultiplePerTurn"
+                | "ProduceExamEffectType_ExamStaminaConsumptionDown"
+                | "ProduceExamEffectType_ExamStaminaConsumptionAdd" => Some(n(&row["effectTurn"])),
+                _ => None,
+            },
             non_lesson_source,
             search_idx,
             enchant_idx,
             move_pos: MovePos::parse(mp),
             pick_is_select,
+            range_is_select,
             pick_is_random,
             pick_is_all,
             pick_shortage,
@@ -1417,6 +1528,7 @@ fn compile_effect_row(
         },
         FastEffectMeta {
             effect_type_id,
+            lesson_count_target: ty_s.starts_with("ProduceExamEffectType_ExamLesson"),
             groups_start,
             groups_len,
         },
@@ -1455,11 +1567,6 @@ impl FastMaster {
             };
             let kind = GrowKind::parse(ty_raw);
             let value = n(&row["value"]);
-            let mp_raw = if !s(&row["playMovePositionType"]).is_empty() {
-                s(&row["playMovePositionType"])
-            } else {
-                s(&row["movePositionType"])
-            };
             let pe_id = if !s(&row["playProduceExamEffectId"]).is_empty() {
                 s(&row["playProduceExamEffectId"])
             } else {
@@ -1477,7 +1584,6 @@ impl FastMaster {
             grows.push(FastGrow {
                 kind,
                 value,
-                move_pos: MovePos::parse(mp_raw),
                 play_effect_idx,
                 groups_start: g_start,
                 groups_len: g_len,
@@ -1592,7 +1698,7 @@ impl FastMaster {
         // 4. Compile Effects
         let mut effects = Vec::with_capacity(effect_rows.len());
         let mut effect_meta = Vec::with_capacity(effect_rows.len());
-        let mut chain_effects = Vec::new();
+        let mut chain_effects = ChainLinks::default();
         let mut grow_ids = Vec::new();
         let mut create_forms = Vec::new();
         for row in effect_rows {
@@ -1611,41 +1717,6 @@ impl FastMaster {
             effects.push(ef);
             effect_meta.push(meta);
         }
-
-        // Reserve one trailing Unsupported effect slot for unresolved card playEffect links.
-        let unresolved_effect_idx = effects.len() as u16;
-        effects.push(FastEffect {
-            op: EffectOp::Unsupported,
-            v1: 0,
-            v2: 0,
-            count: 0,
-            lesson_count: 1,
-            turns: 0,
-            non_lesson_source: true,
-            search_idx: NONE16,
-            enchant_idx: NONE16,
-            status_val_fallback: 0,
-            status_turn_fallback: 0,
-            move_pos: MovePos::Default,
-            pick_is_select: false,
-            pick_is_random: false,
-            pick_is_all: false,
-            pick_shortage: false,
-            pick_min: 0,
-            pick_max: 0,
-            pick_ref_search: NONE16,
-            chain_start: 0,
-            chain_len: 0,
-            grow_start: 0,
-            grow_len: 0,
-            create_start: 0,
-            create_len: 0,
-        });
-        effect_meta.push(FastEffectMeta {
-            effect_type_id: 0,
-            groups_start: 0,
-            groups_len: 0,
-        });
 
         // 5. Compile Forms
         let mut forms = Vec::with_capacity(card_rows.len());
@@ -1698,10 +1769,6 @@ impl FastMaster {
                     });
                 } else {
                     has_unresolved = true;
-                    play_links.push(FastPlayLink {
-                        effect_idx: unresolved_effect_idx,
-                        trigger_idx: tidx,
-                    });
                 }
             }
             let plays_len = (play_links.len() as u32 - plays_start) as u16;
@@ -1766,6 +1833,17 @@ impl FastMaster {
             }
 
             let mut status_bits = 0u8;
+            let roots = &play_links[plays_start as usize..][..plays_len as usize];
+            if roots.iter().any(|l| effects[l.effect_idx as usize].op.is_lesson_source()) {
+                status_bits |= FORM_ACCEPTS_LESSON_VALUE;
+            }
+            let groups = arr(&row["effectGroupIds"]);
+            let accepts_count = if groups.is_empty() {
+                roots.iter().any(|l| effect_meta[l.effect_idx as usize].lesson_count_target)
+            } else {
+                groups.iter().any(|g| s(g).contains("exam_lesson-"))
+            };
+            if accepts_count { status_bits |= FORM_ACCEPTS_LESSON_COUNT; }
             let pm_norm = norm_key_cell(&row["playMovePositionType"]);
             if pm_norm.ends_with("LOST") || pm_norm.ends_with('6') {
                 status_bits |= FORM_STAT_LOST_PLAY;
@@ -1946,13 +2024,14 @@ impl FastMaster {
             move_links: move_links.into_boxed_slice(),
             effects: effects.into_boxed_slice(),
             effect_meta: effect_meta.into_boxed_slice(),
-            chain_effects: chain_effects.into_boxed_slice(),
+            chain_effects,
             grow_ids: grow_ids.into_boxed_slice(),
             create_forms: create_forms.into_boxed_slice(),
             grows: grows.into_boxed_slice(),
             grow_id_strs: grow_id_strs.into_boxed_slice(),
             groups: groups.into_boxed_slice(),
             triggers: triggers.into_boxed_slice(),
+            has_score_predicate: clauses.iter().any(|c| matches!(c.kind, ClauseKind::ConditionThresholdMultiple)),
             clauses: clauses.into_boxed_slice(),
             enchants: enchants.into_boxed_slice(),
             enchant_ids: enchant_ids.into_boxed_slice(),
@@ -2094,7 +2173,8 @@ impl FastRound {
         }
 
         let mut inline_effects = Vec::new();
-        let mut inline_chain_effects = Vec::new();
+        let mut inline_effect_rows = Vec::new();
+        let mut inline_chain_effects = ChainLinks::default();
         let mut inline_grow_ids = Vec::new();
         let mut inline_create_forms = Vec::new();
         let mut dummy_groups = Vec::new();
@@ -2170,6 +2250,7 @@ impl FastRound {
                             );
                             let idx = inline_effects.len() as u16;
                             inline_effects.push(ef);
+                            inline_effect_rows.push(Ok(a["effect"].clone()));
                             EFF_INLINE_BIT | idx
                         } else {
                             let eid = s(&a["id"]);
@@ -2190,6 +2271,7 @@ impl FastRound {
                                     &mut dummy_grp_map,
                                 );
                                 inline_effects.push(ef);
+                                inline_effect_rows.push(Err(format!("turn gimmick references unknown effect {}", a["id"])));
                                 EFF_INLINE_BIT | idx
                             }
                         };
@@ -2254,6 +2336,7 @@ impl FastRound {
             delay_mode,
             route_own: cfg.route_own,
             turn_scoring: cfg.turn_scoring,
+            has_score_predicate: fm.has_score_predicate || gimmicks.iter().any(|g| matches!(g.cond_kind, ClauseKind::ConditionThresholdMultiple)),
             plan_code: fm.plan_code_of(&cfg.plan_type),
             judge_weights: cfg.judge_weights,
             attr_permils: [
@@ -2271,6 +2354,7 @@ impl FastRound {
             gimmicks: gimmicks.into_boxed_slice(),
             gimmick_actions,
             custom_play_rules: Vec::new(),
+            duration_profiles: Vec::new(),
             custom_up_variants: Vec::new(),
             drink_spans: [(0, 0); 8],
             drink_hashes: [0; 8],
@@ -2284,6 +2368,7 @@ impl FastRound {
             opening_enchant_grows: Vec::new(),
             opening_enchant_clauses: Vec::new(),
             inline_effects,
+            inline_effect_rows,
             inline_chain_effects,
             inline_grow_ids,
             inline_create_forms,
@@ -2296,7 +2381,7 @@ impl FastRound {
             select_plan_three: cfg.select_plan_three,
             select_effect_type: cfg.select_effect_type.clone(),
             card_custom_raw: Vec::new(),
-            custom_lesson_unapplied: Vec::new(),
+            intrinsic_lessons: Vec::new(),
         }
     }
 }

@@ -174,8 +174,7 @@ fn r3_empty_root_filter_does_not_bypass_with_end_turn() {
     b.play_per_turn = 1;
 
     let mut fast = FastEngine::try_from_engine(&b).expect("must import");
-    let mut acts = [0i32; 28];
-    assert_eq!(fast.legal_actions(&mut acts, Some(&[0])), (0, false));
+    assert!(!fast.legal_actions(|a| panic!("unexpected legal action {a}"), Some(&[0])));
 
     let (rank, f_acts, f_sels, _, _) =
         gnrpa_solve_fast_engine(&fast, 40, 2, 2, 8, 1, Some(&[0]))
@@ -695,12 +694,14 @@ fn p0_synthetic_differential_fuzz_matches_engine_step_by_step() {
         let mut fast = FastEngine::try_from_engine(&eng).expect("synthetic board must import");
         fast.set_strict_select_replay(true);
 
-        let mut acts_buf = [0i32; 28];
+        let mut acts_buf = Vec::with_capacity(28);
         let mut sels = Vec::new();
         for step_idx in 0..64 {
             assert_eq!(fast.is_finished(), eng.is_finished(), "trial={trial} step={step_idx} finished");
             if fast.is_finished() { break; }
-            let (n_act, _) = fast.legal_actions(&mut acts_buf, None);
+            acts_buf.clear();
+            fast.legal_actions(|a| acts_buf.push(a), None);
+            let n_act = acts_buf.len();
             assert!(n_act > 0);
             let act = acts_buf[(next_u64(&mut prng) as usize) % n_act];
             let f_res = fast.step_recording_selects(act, &mut sels);

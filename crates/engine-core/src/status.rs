@@ -437,6 +437,10 @@ impl Status {
     pub fn kind(&self) -> &str {
         self.kind.text().unwrap_or("")
     }
+    pub(crate) fn set_projected_kind(&mut self, kind: Kind) {
+        self.canonical(Slot::Kind);
+        self.kind = Name::Known(kind);
+    }
     pub fn is_kind(&self, k: &str) -> bool {
         self.kind.text() == Some(k)
     }

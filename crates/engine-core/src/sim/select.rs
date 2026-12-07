@@ -22,6 +22,39 @@ pub struct SelectCand {
     pub is_trouble: bool,
 }
 
+/// A suspended prompt keeps its candidate order and physical handles until
+/// the consumer serializes it. A wire session can then resolve grown cards,
+/// residual fields and duplicate physical copies; bare search has only forms.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPrompt {
+    ordinal: usize,
+    min: i32,
+    max: i32,
+    cards: Vec<(SelectCand, Arc<str>)>,
+}
+
+impl PendingPrompt {
+    fn capture(ordinal: usize, min: i32, max: i32, cands: &[SelectCand], ids: &[Arc<str>]) -> Self {
+        let cards = cands.iter().map(|c| {
+            (*c, ids.get(c.form_idx as usize).cloned().unwrap_or_default())
+        }).collect();
+        Self { ordinal, min, max, cards }
+    }
+
+    pub(crate) fn format_with(self, mut card: impl FnMut(SelectCand, Arc<str>) -> Cell) -> String {
+        let candidates = Cell::array(self.cards.into_iter().map(|(c, id)| card(c, id)).collect());
+        format!("SELECT_REQUIRED {}", data!({
+            "ordinal": self.ordinal, "candidates": candidates, "min": self.min, "max": self.max
+        }))
+    }
+
+    fn format_forms(self) -> String {
+        self.format_with(|c, id| data!({
+            "id": Cell::String(id), "upgradeCount": i32::from(c.up), "customizeCount": i32::from(c.cust_count)
+        }))
+    }
+}
+
 /// Lightweight per-prompt metadata passed to `SelectDriver::select_indexes` (zero allocations).
 #[derive(Clone, Copy, Debug)]
 pub struct SelectMeta {
@@ -54,6 +87,10 @@ pub trait SelectDriver: Clone + Default {
     const HAS_MOVE_TARGETS: bool = false;
     type SavedTargets;
 
+    /// Observe gameplay RNG draws, including speculative legality checks that rewind them.
+    #[inline(always)]
+    fn on_rng_draw(&mut self) {}
+
     #[inline(always)]
     fn init_opening(&mut self, _opts: &Cell) {}
 
@@ -68,6 +105,12 @@ pub trait SelectDriver: Clone + Default {
     #[inline(always)]
     fn is_recorded_history(&self) -> bool {
         false
+    }
+
+    /// Cursor for wire snapshots captured before the facade's command projection.
+    #[inline(always)]
+    fn native_history_cursor(&self) -> Option<i32> {
+        None
     }
 
     /// Called at the start of `play_card` to arm per-play `choicesByPlay` move targets (audit mode).
@@ -220,6 +263,7 @@ pub struct HistoryReplaySelect {
     pub(crate) choices_by_play: ChoicesByPlay,
     pub(crate) move_targets: Option<MoveTargets>,
     pub(crate) hold_release_targets: Option<MoveTargets>,
+    pub(crate) explicit: ExplicitQueueSelect,
     pub last_error: Option<String>,
 }
 
@@ -281,12 +325,16 @@ impl SelectDriver for HistoryReplaySelect {
 
     #[inline(always)]
     fn has_active_hook(&self) -> bool {
-        self.history_actions.recorded()
+        self.recorded() || self.explicit.has_active_hook()
     }
 
     #[inline(always)]
     fn is_recorded_history(&self) -> bool {
         self.history_actions.recorded()
+    }
+
+    fn native_history_cursor(&self) -> Option<i32> {
+        Some(self.history_cursor)
     }
 
     #[inline]
@@ -336,13 +384,13 @@ impl SelectDriver for HistoryReplaySelect {
     fn select_indexes(
         &mut self,
         cands: &[SelectCand],
-        _min: i32,
-        _max: i32,
-        _meta: SelectMeta,
-        _form_ids: &[Arc<str>],
+        min: i32,
+        max: i32,
+        meta: SelectMeta,
+        form_ids: &[Arc<str>],
     ) -> Result<SelectOutcome, FastErr> {
         if !self.history_actions.recorded() {
-            return Ok(SelectOutcome::Fallthrough);
+            return self.explicit.select_indexes(cands, min, max, meta, form_ids);
         }
         let ordinal = self.history_cursor as usize;
         let choice = match self.consume_history(4) {
@@ -374,8 +422,14 @@ impl SelectDriver for HistoryReplaySelect {
         }
     }
 
+    fn verify_choices(&mut self) -> Result<(), FastErr> {
+        // A nonempty caller queue remains unused if authoritative native history
+        // supplied all the picks.
+        self.explicit.verify_choices()
+    }
+
     fn take_error(&mut self) -> Option<String> {
-        self.last_error.take()
+        self.last_error.take().or_else(|| self.explicit.take_error())
     }
 }
 
@@ -390,6 +444,7 @@ pub struct ExplicitQueueSelect {
     pub auto_deck_hold_init_len: Option<usize>,
     pub verify_hosted_hold: bool,
     pub last_error: Option<String>,
+    pending: Option<PendingPrompt>,
 }
 
 impl ExplicitQueueSelect {
@@ -400,6 +455,7 @@ impl ExplicitQueueSelect {
             auto_deck_hold_init_len: None,
             verify_hosted_hold: false,
             last_error: None,
+            pending: None,
         }
     }
 
@@ -407,6 +463,7 @@ impl ExplicitQueueSelect {
         self.choices = Some(choices);
         self.cursor = 0;
         self.last_error = None;
+        self.pending = None;
     }
 }
 
@@ -448,23 +505,7 @@ impl SelectDriver for ExplicitQueueSelect {
                     return Ok(SelectOutcome::Picked(pick));
                 }
             }
-            let options: Vec<Cell> = cands
-                .iter()
-                .map(|c| {
-                    let id = form_ids
-                        .get(c.form_idx as usize)
-                        .map_or("", |s| s.as_ref());
-                    data!({
-                        "id": id,
-                        "upgradeCount": c.up as i32,
-                        "customizeCount": c.cust_count as i32,
-                    })
-                })
-                .collect();
-            self.last_error = Some(format!(
-                "SELECT_REQUIRED {}",
-                data!({"ordinal": ordinal, "candidates": options, "min": min, "max": max})
-            ));
+            self.pending = Some(PendingPrompt::capture(ordinal, min, max, cands, form_ids));
             return Err(FastErr::SelectRequired);
         };
         if let Err(e) = validate_choice(choice, cands.len(), min_count, max_count, ordinal) {
@@ -499,7 +540,7 @@ impl SelectDriver for ExplicitQueueSelect {
     }
 
     fn take_error(&mut self) -> Option<String> {
-        self.last_error.take()
+        self.last_error.take().or_else(|| self.pending.take().map(PendingPrompt::format_forms))
     }
 }
 
@@ -592,6 +633,7 @@ pub struct EndgameCaptureSelect {
     pub choices: Vec<Vec<usize>>,
     pub cursor: usize,
     pub armed: bool,
+    pub(crate) used_rng: bool,
     pub captured: Option<CapturedSelect>,
     pub auto_deck_hold_init_len: Option<usize>,
 }
@@ -602,6 +644,7 @@ impl EndgameCaptureSelect {
             choices: Vec::new(),
             cursor: 0,
             armed: false,
+            used_rng: false,
             captured: None,
             auto_deck_hold_init_len,
         }
@@ -643,6 +686,11 @@ impl SelectDriver for EndgameCaptureSelect {
     const HAS_HOOK: bool = true;
     const HAS_MOVE_TARGETS: bool = false;
     type SavedTargets = ();
+
+    #[inline(always)]
+    fn on_rng_draw(&mut self) {
+        self.used_rng = true;
+    }
 
     #[inline(always)]
     fn has_active_hook(&self) -> bool {
@@ -708,6 +756,7 @@ pub struct SilentHostedSelect {
     pub rem_cursor: usize,
     pub facts: crate::search::HostedPicks,
     pub last_error: Option<String>,
+    pending: Option<PendingPrompt>,
 }
 
 impl SilentHostedSelect {
@@ -718,6 +767,7 @@ impl SilentHostedSelect {
             rem_cursor: 0,
             facts: crate::search::HostedPicks::default(),
             last_error: None,
+            pending: None,
         }
     }
 
@@ -746,6 +796,15 @@ pub enum WireSelectMode {
 }
 
 impl WireSelectMode {
+    pub(crate) fn take_pending_prompt(&mut self) -> Option<PendingPrompt> {
+        match self {
+            Self::Auto => None,
+            Self::Explicit(e) => e.pending.take(),
+            Self::History(h) => h.explicit.pending.take(),
+            Self::SilentHosted(sh) => sh.pending.take(),
+        }
+    }
+
     pub fn as_history_mut(&mut self) -> &mut HistoryReplaySelect {
         if !matches!(self, Self::History(_)) {
             *self = Self::History(HistoryReplaySelect::default());
@@ -797,6 +856,10 @@ impl SelectDriver for WireSelectMode {
             Self::History(h) => h.is_recorded_history(),
             _ => false,
         }
+    }
+
+    fn native_history_cursor(&self) -> Option<i32> {
+        self.as_history().map(|h| h.history_cursor)
     }
 
     #[inline]
@@ -881,23 +944,7 @@ impl SelectDriver for WireSelectMode {
                     sh.facts.ranked_hold = true;
                     pick_auto_deck_hold(cands, lo, hi, sh.deck_len)
                 } else {
-                    let options: Vec<Cell> = cands
-                        .iter()
-                        .map(|c| {
-                            let id = form_ids
-                                .get(c.form_idx as usize)
-                                .map_or("", |s| s.as_ref());
-                            data!({
-                                "id": id,
-                                "upgradeCount": c.up as i32,
-                                "customizeCount": c.cust_count as i32,
-                            })
-                        })
-                        .collect();
-                    sh.last_error = Some(format!(
-                        "SELECT_REQUIRED {}",
-                        data!({"ordinal": sh.facts.prompts, "candidates": options, "min": min, "max": max})
-                    ));
+                    sh.pending = Some(PendingPrompt::capture(sh.facts.prompts, min, max, cands, form_ids));
                     return Err(FastErr::SelectRequired);
                 };
                 sh.facts.prompts += 1;
@@ -933,7 +980,7 @@ impl SelectDriver for WireSelectMode {
             Self::Auto => None,
             Self::History(h) => h.take_error(),
             Self::Explicit(e) => e.take_error(),
-            Self::SilentHosted(sh) => sh.last_error.take(),
+            Self::SilentHosted(sh) => sh.last_error.take().or_else(|| sh.pending.take().map(PendingPrompt::format_forms)),
         }
     }
 }

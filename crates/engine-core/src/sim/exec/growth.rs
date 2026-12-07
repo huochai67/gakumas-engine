@@ -6,25 +6,6 @@ use crate::sim::state::*;
 
 impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     #[inline]
-    pub(super) fn effect_is_lesson_value(op: EffectOp) -> bool {
-        matches!(
-            op,
-            EffectOp::ExamLesson
-                | EffectOp::ExamLessonFix
-                | EffectOp::ExamLessonDependBlock
-                | EffectOp::ExamLessonDependExamReview
-                | EffectOp::ExamLessonDependExamCardPlayAggressive
-                | EffectOp::ExamLessonDependParameterBuff
-                | EffectOp::ExamLessonDependStamina
-                | EffectOp::ExamMultipleLessonBuffLesson
-                | EffectOp::ExamLessonAddMultipleParameterBuff
-                | EffectOp::ExamLessonDependPlayCardCountSum
-                | EffectOp::ExamMultipleEnthusiasticLesson
-                | EffectOp::ExamLessonFullPowerPoint
-        )
-    }
-
-    #[inline]
     pub(super) fn card_accepts_grow(&self, c: u16, kind: GrowKind) -> bool {
         let fc = self.card_ref(c);
         let fm = self.fm();
@@ -42,32 +23,24 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             | GrowKind::LessonReduce
             | GrowKind::LessonCountAdd
             | GrowKind::LessonCountReduce => {
-                let accepts_op = |op: EffectOp| match kind {
-                    GrowKind::BlockAdd | GrowKind::BlockReduce => op == EffectOp::ExamBlock,
-                    _ => Self::effect_is_lesson_value(op),
+                let own = match kind {
+                    GrowKind::BlockAdd | GrowKind::BlockReduce => form.flags & FORM_HAS_BLOCK != 0,
+                    GrowKind::LessonCountAdd | GrowKind::LessonCountReduce => form.status_bits & FORM_ACCEPTS_LESSON_COUNT != 0,
+                    _ => form.status_bits & FORM_ACCEPTS_LESSON_VALUE != 0,
                 };
-                if matches!(kind, GrowKind::BlockAdd | GrowKind::BlockReduce)
-                    && (form.flags & FORM_HAS_BLOCK) != 0
-                {
-                    return true;
-                }
-                let start = form.plays_start as usize;
-                let end = start + form.plays_len as usize;
-                for link in &fm.play_links[start..end] {
-                    if link.effect_idx != NONE16 {
-                        let (eff, _) = self.get_effect(link.effect_idx);
-                        if accepts_op(eff.op) {
-                            return true;
-                        }
-                    }
-                }
+                if own { return true; }
                 if fc.custom_plays_len > 0 {
                     let rs = fc.custom_plays_start as usize;
                     let re = rs + fc.custom_plays_len as usize;
                     for rule in &self.round.custom_play_rules[rs..re] {
                         if rule.kind == 0 && rule.effect_idx != NONE16 {
-                            let (eff, _) = self.get_effect(rule.effect_idx);
-                            if accepts_op(eff.op) {
+                            let ei = rule.effect_idx as usize;
+                            let accepts = match kind {
+                                GrowKind::BlockAdd | GrowKind::BlockReduce => fm.effects[ei].op == EffectOp::ExamBlock,
+                                GrowKind::LessonCountAdd | GrowKind::LessonCountReduce => fm.effect_meta[ei].lesson_count_target,
+                                _ => fm.effects[ei].op.is_lesson_source(),
+                            };
+                            if accepts {
                                 return true;
                             }
                         }
@@ -80,11 +53,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub(crate) fn apply_grow_to_card(&mut self, c: u16, gid: u16) -> FR {
+        self.grant_grow(c, gid, false)
+    }
+
+    pub(super) fn grant_grow(&mut self, c: u16, gid: u16, self_grant: bool) -> FR {
         let g = self.fm().grows[gid as usize];
-        let needs_block_target = matches!(g.kind, GrowKind::BlockAdd | GrowKind::BlockReduce);
-        // Engine records runtime dynamic_ids (checked by pools.rs) when hosted_audition is true.
-        // Lesson/count/cost grants label even cards with no applicable operand; Block grants require a target.
-        if self.round.hosted_audition && !needs_block_target {
+        let accepts = self_grant || self.card_accepts_grow(c, g.kind);
+        // The label is granted immediately. Only the owned operand waits until the
+        // playing card finishes. External block grants require an actual target.
+        if self.round.hosted_audition && (accepts || !matches!(g.kind, GrowKind::BlockAdd | GrowKind::BlockReduce)) {
             if O::ENABLED {
                 self.observer.on_grow_granted(c, gid);
             }
@@ -92,17 +69,18 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.record_dyn_search_grow(c, gid, g);
             }
         }
-        if !self.card_accepts_grow(c, g.kind) {
+        if !accepts {
             return Ok(());
         }
-        if self.round.hosted_audition && needs_block_target {
-            if O::ENABLED {
-                self.observer.on_grow_granted(c, gid);
-            }
-            if g.groups_len > 0 || g.play_effect_idx != NONE16 {
-                self.record_dyn_search_grow(c, gid, g);
-            }
+        if self.playing_card() == c {
+            self.push_pending_grow(c, gid, self_grant);
+            return Ok(());
         }
+        self.apply_granted_operand(c, gid, self_grant)
+    }
+
+    pub(super) fn apply_granted_operand(&mut self, c: u16, gid: u16, self_grant: bool) -> FR {
+        let g = self.fm().grows[gid as usize];
         {
             let cm = self.card_mut(c);
             let cnt = (cm.added_grow_count & GROW_COUNT_MASK)
@@ -111,16 +89,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             cm.added_grow_count = (cm.added_grow_count & GROW_CUSTOM_LESSON_UNAPPLIED) | cnt;
         }
         if O::ENABLED {
-            self.observer.on_grow_applied(c, gid);
+            self.observer.on_grow_applied(c, gid, self_grant);
         }
         match g.kind {
             GrowKind::LessonAdd => {
                 let cm = self.card_mut(c);
-                cm.lesson_val_add = cm.lesson_val_add.saturating_add(g.value as i16);
+                cm.granted_lesson_value = cm.granted_lesson_value.saturating_add(g.value as i16);
             }
             GrowKind::LessonCountAdd => {
                 let cm = self.card_mut(c);
-                cm.lesson_hit_add = cm.lesson_hit_add.saturating_add(g.value as i8);
+                cm.granted_lesson_hits = cm.granted_lesson_hits.saturating_add(g.value as i8);
             }
             GrowKind::LessonReduce
             | GrowKind::LessonCountReduce
@@ -192,7 +170,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             GrowKind::LessonBuffAdd => self.card_mut(c).conc_add += g.value as i16,
             GrowKind::FullPowerPointAdd => self.card_mut(c).fpp_add += g.value as i16,
             GrowKind::LessonDependAggressiveAdd => self.card_mut(c).dep_aggr_add += g.value as i16,
-            GrowKind::PlayMovePositionChange => self.card_mut(c).play_move_override = g.move_pos,
+            GrowKind::Duration(target, sign) => {
+                let old = self.card_ref(c).duration_profile;
+                let profile = std::sync::Arc::make_mut(&mut self.round)
+                    .extend_duration(old, target.modifier(sign, g.value));
+                self.card_mut(c).duration_profile = profile;
+            }
             GrowKind::InitialAdd => {
                 self.card_mut(c).flags |= CARD_INITIAL_GROW | CARD_HAS_SEARCH_GROW;
             }

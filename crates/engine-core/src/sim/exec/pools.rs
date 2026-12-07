@@ -106,7 +106,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
     #[inline(always)]
     pub(super) fn can_roll_arrival_support_upgrades(&self) -> bool {
-        self.st.active_enchant == NONE8
+        self.st.active_enchant == NONE16
             && !self.st.in_turn_start
             && !self.st.in_gimmick
             && (!self.st.in_scheduled || self.st.scheduled_src != 1)
@@ -268,7 +268,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let prev_ae = self.st.active_enchant;
         let prev_sc = self.st.in_scheduled;
         let prev_ss = self.st.scheduled_src;
-        self.st.active_enchant = NONE8;
+        self.st.active_enchant = NONE16;
         self.st.in_scheduled = false;
         self.st.scheduled_src = 0;
         let mut res = Ok(());
@@ -291,6 +291,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
     #[inline(always)]
     pub(super) fn revert_support_upgrades(&mut self, c: u16) {
+        if O::ENABLED {
+            self.observer.on_support_revert(c);
+        }
         let card = self.card_ref(c);
         if (card.flags & CARD_HAS_SUPPORT) == 0
             && card.support_len == 0
@@ -611,7 +614,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 for k in 0..hn {
                     let c8 = tmp[k];
                     self.revert_support_upgrades(c8 as u16);
-                    self.st.cards[c8 as usize].flags &= !CARD_HOLD_RELEASE;
+                    self.card_mut(c8 as u16).flags &= !CARD_HOLD_RELEASE;
                 }
                 let gn = self.st.grave_len as usize;
                 self.st.grave[gn..gn + hn].copy_from_slice(&tmp[..hn]);

@@ -109,7 +109,7 @@ fn bench_rollout_fast(roots: &[FastEngine], threads: usize, dur_ms: u64) -> (f64
             handles.push(sc.spawn(move || {
                 let mut prng = (tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let mut work = roots[0].clone();
-                let mut acts = [0i32; 28];
+                let mut acts = Vec::with_capacity(28);
                 let mut steps = 0u64;
                 let mut rollouts = 0u64;
                 let mut idx = tid % roots.len();
@@ -120,7 +120,9 @@ fn bench_rollout_fast(roots: &[FastEngine], threads: usize, dur_ms: u64) -> (f64
                         rollouts += 1;
                         let mut depth = 0usize;
                         while !work.is_finished() && depth < 120 {
-                            let (n_act, _) = work.legal_actions(&mut acts, None);
+                            acts.clear();
+                            work.legal_actions(|a| acts.push(a), None);
+                            let n_act = acts.len();
                             if n_act == 0 {
                                 break;
                             }

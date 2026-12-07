@@ -44,11 +44,10 @@ pub(crate) struct OverflowState {
     pub future_deck: Vec<Vec<u16>>,
     /// Overflow transient queues.
     pub extra_phase_queue: Vec<u16>,
-    pub saved_phase_queues: Vec<Vec<u16>>,
     pub extra_pending_arrivals: Vec<u16>,
     pub extra_deferred_after: Vec<(u16, u16)>,
     pub extra_force_plays: Vec<(u16, u8)>,
-    pub extra_pending_grows: Vec<(u16, u16)>,
+    pub extra_pending_grows: Vec<(u16, u16, bool)>,
     /// Runtime dynamic play rules added via `ExamAddGrowEffect` (`EffectAdd`/`EffectChange`/`PlayEffectTriggerChange`).
     pub dyn_play_rules: Vec<(u16, FastCustomRule)>,
     /// Runtime dynamic search grow IDs added to a card handle (`(card_handle, grow_idx)`).
@@ -81,7 +80,6 @@ impl Default for OverflowState {
             extra_gimmick_turn_fired: Vec::new(),
             future_deck: Vec::new(),
             extra_phase_queue: Vec::new(),
-            saved_phase_queues: Vec::new(),
             extra_pending_arrivals: Vec::new(),
             extra_deferred_after: Vec::new(),
             extra_force_plays: Vec::new(),

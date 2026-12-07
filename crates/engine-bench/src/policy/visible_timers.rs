@@ -105,6 +105,8 @@ pub(super) fn reconcile(board: &mut Engine, obs: &Value, catalog: &TimerCatalog)
 }
 
 fn reconcile_rows(board: &mut Engine, catalog: &TimerCatalog, expected: &mut [Row<'_>]) -> bool {
+    if board.scheduled.is_empty() { return false; }
+    let board = &mut **board;
     let master = &board.master;
     // Reserve exact matches first: an earlier, wrongly timed duplicate must
     // not consume the slot for a later timer that already has the right turn.

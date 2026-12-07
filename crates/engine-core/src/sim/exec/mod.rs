@@ -33,6 +33,48 @@ pub(super) fn rnd(x: f64) -> i32 {
 pub(super) fn nz(x: i32, fallback: i32) -> i32 {
     if x == 0 { fallback } else { x }
 }
+
+#[inline]
+pub(crate) fn stance_base_permil(s: &crate::config::Settings, ty: i32, step: i32) -> i32 {
+    match (ty, step) {
+        (1, 2..) => s.concentration_lesson_value_multiple_permil2,
+        (1, _) => s.concentration_lesson_value_multiple_permil1,
+        (2, 2..) => s.preservation_lesson_value_multiple_permil2,
+        (2, _) => s.preservation_lesson_value_multiple_permil1,
+        (3, _) => s.full_power_lesson_value_multiple_permil,
+        (4, _) => s.over_preservation_lesson_value_multiple_permil,
+        _ => 1000,
+    }
+}
+
+/// Native display value (permil), rounded after each multiplicative stage.
+pub(crate) fn parameter_display_permil(
+    s: &crate::config::Settings, ty: i32, step: i32,
+    has: impl Fn(crate::status::Kind) -> bool, val: impl Fn(crate::status::Kind) -> i32,
+    turns: impl Fn(crate::status::Kind) -> i32,
+) -> f32 {
+    use crate::status::Kind as K;
+    let mut buff = 1000;
+    if has(K::parameterBuff) {
+        buff = s.parameter_buff_permil;
+        if has(K::parameterBuffPerTurn) {
+            buff += turns(K::parameterBuff) * s.parameter_buff_multiple_per_turn_permil;
+        }
+    }
+    let mut lesson = 1000 + val(K::lessonParameterMultiple) - val(K::lessonMultipleDown);
+    if has(K::pride) {
+        let per = nz(s.lesson_value_multiple_depend_review_or_aggressive_multiple_permil, 20);
+        let cap = nz(s.lesson_value_multiple_depend_review_or_aggressive_max_permil, 500);
+        lesson += (val(K::review).min(val(K::enthusiastic)) * per).min(cap);
+    }
+    let stance = stance_base_permil(s, ty, step) + match ty {
+        1 => val(K::concentrationLessonAdditive),
+        3 => val(K::fullPowerLessonAdditive),
+        _ => 0,
+    };
+    let m = rnd(f64::from(buff) * f64::from(lesson) / 1000.0);
+    rnd(f64::from(m) * f64::from(stance) / 1000.0) as f32
+}
 #[inline(always)]
 pub(super) fn gain_f(v: i32, rate: i32) -> i32 {
     (v as f32 * p(rate)).ceil() as i32
@@ -196,30 +238,26 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // RNG (exact match with model::next_rand)
     // ------------------------------------------------------------------
     #[inline(always)]
-    pub(super) fn next_rand(&mut self, bound: u32) -> u32 {
+    fn draw_rng_word(&mut self) -> u32 {
         if O::ENABLED {
             self.observer.on_rng_draw();
         }
-        let mut s = self.st.rng;
-        let result = ((s as u64 * bound as u64) >> 32) as u32;
+        self.selector.on_rng_draw();
+        let word = self.st.rng;
+        let mut s = word;
         s ^= s << 13;
         s ^= s >> 17;
         s ^= s << 5;
         self.st.rng = s;
-        result
+        word
+    }
+    #[inline(always)]
+    pub(super) fn next_rand(&mut self, bound: u32) -> u32 {
+        ((self.draw_rng_word() as u64 * bound as u64) >> 32) as u32
     }
     #[inline(always)]
     pub(super) fn next_key(&mut self) -> u32 {
-        if O::ENABLED {
-            self.observer.on_rng_draw();
-        }
-        let r = self.st.rng ^ 0x8000_0000;
-        let mut s = self.st.rng;
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        self.st.rng = s;
-        r
+        self.draw_rng_word() ^ 0x8000_0000
     }
 
     // ------------------------------------------------------------------

@@ -79,8 +79,8 @@ impl ObservedEncores {
             rule.per_turn_limit = g.limit;
             en.registered_turn = g.granted;
             if g.spent > 0 {
-                let prior = if en.fired_turn == now.turn { en.fired_this_turn } else { 0 };
-                en.fired_turn = now.turn;
+                let prior = if en.fired_turn == g.turn { en.fired_this_turn } else { 0 };
+                en.fired_turn = g.turn;
                 en.fired_this_turn = prior.max(g.spent);
             }
             bound += usize::from(c.is_some());

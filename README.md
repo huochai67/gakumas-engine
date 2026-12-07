@@ -83,6 +83,9 @@ cargo test --release --workspace
 
 # 多线程严格回放审计（支持 .gkc 归档或原始目录）
 .\target\release\gakumas.exe audit data\corpus.gkc -m data\master.gkmp -j 24 --report data\audit.jsonl
+
+# 用迁移前的动作、菜单、状态和牌序验收当前内核（需要本地实机归档和 HIF 题集）
+cargo test --release -p engine-bench --test fast_differential fast_diff_full_571_corpus_and_hif_6_archetypes -- --ignored --exact
 ```
 
 ### 3. 开放信息求解与吞吐基准
@@ -125,9 +128,9 @@ cargo test --release --workspace
 
 ## 引擎架构与性能实测
 
-全仓库采用单一规则内核 **`SimCore<O: SimObserver, S: SelectDriver>`**（`crates/engine-core/src/sim/`），以编译期零成本泛型参数区分热路径与审计/交互模式（`FastEngine = SimCore<NoopObserver, AutoSelect>`、`FastState = 6,672 B` 常驻 L1 缓存、冷溢出态 `Option<Box<OverflowState>>` 零容量上限），并通过 `wire.rs`（`WireOverlay` + `WireSelectMode`）对外提供无损 JSON/线协议 `Engine` 兼容门面，仓库内不再保留任何第二份规则执行器。
+规则执行集中在 **`SimCore<O, S>`**（`crates/engine-core/src/sim/`）。搜索使用 `FastEngine = SimCore<NoopObserver, AutoSelect>`；常见棋盘使用内联存储，越过内联容量后使用 `OverflowState`。`Engine` 和 C ABI 保留同一份命令边界状态与无损线协议投影；`ge_state`、`ge_command` 不从开局重新播放动作。
 
-测试环境：Intel Core i7-13700HX（16C / 24T）、Windows x64、Rust release 构建。
+严格审计和六流派热核基准在 Windows x64、16 核 / 24 线程、Rust release 下测得。规则回归使用迁移前 `015c753` 生成的逐步轨迹作独立对照；指标口径见[验收门禁](docs/notes/simcore-unification-plan.md)。
 
 ### 语料存储与严格审计（实机采集样本池）
 
@@ -135,19 +138,19 @@ cargo test --release --workspace
 |---|---|
 | 规则包 `.gkmp` | **0.25 MiB**（冷加载 ~50–79 ms） |
 | 全量 22,845 条无损归档（`examcapture-full.gkc`） | 原始 **91,466.26 MiB（~89.3 GiB）→ 715.59 MiB（127.8×）**，索引冷开 **51.3 ms** |
-| 全量 22,845 条严格审计（`-j 24`） | **`22,845 / 22,845 clean EXACT`**，耗时 **179.32 s（127.4 cap/s）** |
-| 571 条精简归档（`.gkc --compact`） | **11.47 MiB / 1 文件**，严格审计 **2.24 s（254.6 cap/s，`571/571 clean EXACT`）** |
+| 全量 22,845 条严格审计（`-j 24`） | **`22,845 / 22,845 clean EXACT`**，**54.18 s，421.7 cap/s** |
+| 571 条精简归档（`.gkc --compact`，`-j 24`） | **`571 / 571 clean EXACT`**，**0.65 s，881.2 cap/s**（11.47 MiB） |
 | 571 条纯净开局包 `.gko` | **0.64 MiB**（3.46 s 提取，0 跳过） |
 
 ### `SimCore` 核心吞吐基准（`scripts/bench_simcore.ps1`，6 大流派 HIF 本战下半场）
 
 | 基准项 | 1T | 24T / 16T | 备注 |
 |---|---:|---:|---|
-| 纯 Rollout（`FastEngine`） | **1.46 M act/s** | **19.51 M act/s**（24T） | `FastState = 6,672 B`，均值活跃拷贝 `2.56 KiB` |
-| GNRPA（500 ms/局均值） | **1.61 M act/s** | **19.53 M act/s**（24T） | 零堆分配策略表 |
-| 尾局精确 DFS（末 2 回合） | — | **13.30 M nodes/s**（16T） | 128-bit 语义 `ExactTt`，4/6 完证 |
+| 纯 Rollout（`FastEngine`） | **1.49 M act/s** | **20.69 M act/s**（24T） | `FastState = 7,112 B`，平均活跃拷贝 `2.72 KiB` |
+| GNRPA（500 ms/局均值） | **1.64 M act/s** | **20.54 M act/s**（24T） | 常规菜单复用内联缓冲，超出内联容量仍枚举全部动作 |
+| 尾局精确 DFS（末 2 回合） | — | **13.08 M nodes/s**（16T） | 128-bit 语义 `ExactTt`，4/6 完证 |
 
-### 多线程仿真吞吐（`gakumas bench`，8 开局，53,600 动作/轮）
+### 迁移阶段多线程仿真吞吐（`gakumas bench` 历史值，8 开局，53,600 动作/轮）
 
 | 线程数 | `fork+step` (act/s) | `fork+line` (act/s) |
 |---:|---:|---:|

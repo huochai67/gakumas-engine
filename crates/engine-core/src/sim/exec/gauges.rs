@@ -119,21 +119,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         (self.round.settings.hand_limit - self.hand_len() as i32).max(0) as usize
     }
 
-    #[inline]
-    pub(super) fn recompute_layer_mask(&mut self) {
-        let mut m = 0u64;
-        for i in 0..self.st.n_layers as usize {
-            m |= 1u64 << self.st.layers[i].kind;
-        }
-        if let Some(ov) = self.overflow.as_deref() {
-            for l in &ov.extra_layers {
-                m |= 1u64 << l.kind;
-            }
-        }
-        self.st.layer_mask = m;
-    }
-
     pub(crate) fn push_layer(&mut self, layer: FastLayer) -> FR {
+        if O::ENABLED && self.observer.wire_statuses().is_some() {
+            let item = self.is_item_grant_now() && layer.flags & LAYER_TICK_ON_GRANT != 0;
+            let early = self.start_grant();
+            self.observer.wire_statuses().unwrap().add_layer(layer, &self.master, item, early);
+        }
         let n = self.st.n_layers as usize;
         if n < MAX_LAYERS && self.overflow.as_deref().is_none_or(|o| o.extra_layers.is_empty()) {
             self.st.layers[n] = layer;
@@ -152,13 +143,65 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             || self.st.turn_start_stance_trans
     }
 
+    #[inline(always)]
+    pub(super) fn write_scalar(&mut self, k: StatusKind, value: i32) {
+        match k {
+            StatusKind::review => self.st.review = value,
+            StatusKind::concentration => self.st.concentration = value,
+            StatusKind::enthusiastic => self.st.aggressive = value,
+            _ => unreachable!("not a scalar counter"),
+        }
+        if O::ENABLED {
+            let grant = self.st.turn - i32::from(self.start_grant());
+            if let Some(rows) = self.observer.wire_statuses() { rows.counter(k, value, grant); }
+        }
+    }
+
+    /// Stable compaction also keeps the overflow suffix contiguous with the
+    /// inline prefix. Report logical layer removals, not physical array shifts.
+    #[inline]
+    pub(super) fn retain_layers(&mut self, mut keep: impl FnMut(&mut FastLayer) -> bool) {
+        let mut w = 0;
+        let mut mask = 0;
+        for r in 0..self.st.n_layers as usize {
+            let mut l = self.st.layers[r];
+            if keep(&mut l) {
+                mask |= 1u64 << l.kind;
+                self.st.layers[w] = l;
+                w += 1;
+            } else if let Some(rows) = self.observer.wire_statuses() {
+                rows.remove_layer(w);
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            let mut i = w;
+            ov.extra_layers.retain_mut(|l| {
+                if keep(l) {
+                    mask |= 1u64 << l.kind;
+                    i += 1;
+                    true
+                } else {
+                    if let Some(rows) = self.observer.wire_statuses() { rows.remove_layer(i); }
+                    false
+                }
+            });
+            let fill = (MAX_LAYERS - w).min(ov.extra_layers.len());
+            if fill != 0 {
+                self.st.layers[w..w + fill].copy_from_slice(&ov.extra_layers[..fill]);
+                ov.extra_layers.drain(..fill);
+                w += fill;
+            }
+        }
+        self.st.n_layers = w as u8;
+        self.st.layer_mask = mask;
+    }
+
     pub(super) fn reduce_layer_turns(&mut self, k: StatusKind, amount: i32) {
         let mut left = amount.max(0);
         if left <= 0 || !self.has_layer(k) {
             return;
         }
         let ku = k as u8;
-        let mut changed = false;
         if let Some(ov) = self.overflow.as_deref_mut() {
             for l in ov.extra_layers.iter_mut().rev() {
                 if left <= 0 { break; }
@@ -167,11 +210,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     l.turns -= take as i16;
                     left -= take;
                 }
-            }
-            let before = ov.extra_layers.len();
-            ov.extra_layers.retain(|l| l.turns > 0);
-            if ov.extra_layers.len() != before {
-                changed = true;
             }
         }
         for i in (0..self.st.n_layers as usize).rev() {
@@ -185,20 +223,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 left -= take;
             }
         }
-        let mut w = 0usize;
-        for r in 0..self.st.n_layers as usize {
-            if self.st.layers[r].turns > 0 {
-                self.st.layers[w] = self.st.layers[r];
-                w += 1;
-            }
-        }
-        if w != self.st.n_layers as usize {
-            self.st.n_layers = w as u8;
-            changed = true;
-        }
-        if changed {
-            self.recompute_layer_mask();
-        }
+        self.retain_layers(|l| l.turns > 0);
     }
 
     pub(super) fn set_layer_turns(&mut self, k: StatusKind, turns: i32) {
@@ -207,18 +232,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         let ku = k as u8;
         if turns <= 0 {
-            let mut w = 0usize;
-            for r in 0..self.st.n_layers as usize {
-                if self.st.layers[r].kind != ku {
-                    self.st.layers[w] = self.st.layers[r];
-                    w += 1;
-                }
-            }
-            self.st.n_layers = w as u8;
-            if let Some(ov) = self.overflow.as_deref_mut() {
-                ov.extra_layers.retain(|l| l.kind != ku);
-            }
-            self.st.layer_mask &= !k.bit();
+            self.retain_layers(|l| l.kind != ku);
         } else {
             for i in 0..self.st.n_layers as usize {
                 if self.st.layers[i].kind == ku {
@@ -251,12 +265,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 if stock != 0 {
                     let rem = stock - 1;
                     if rem == 0 {
-                        let n = self.st.n_layers as usize;
-                        for j in i..n - 1 {
-                            self.st.layers[j] = self.st.layers[j + 1];
-                        }
-                        self.st.n_layers = (n - 1) as u8;
-                        self.recompute_layer_mask();
+                        self.remove_layer_at(i);
                     } else {
                         l.uses = rem;
                         l.flags |= LAYER_USES_TRUTHY;
@@ -277,8 +286,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     if stock != 0 {
                         let rem = stock - 1;
                         if rem == 0 {
-                            ov.extra_layers.remove(i);
-                            self.recompute_layer_mask();
+                            self.remove_layer_at(self.st.n_layers as usize + i);
                         } else {
                             l.uses = rem;
                             l.flags |= LAYER_USES_TRUTHY;
@@ -291,34 +299,27 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         false
     }
 
+    fn remove_layer_at(&mut self, index: usize) {
+        let mut i = 0;
+        self.retain_layers(|_| {
+            let keep = i != index;
+            i += 1;
+            keep
+        });
+    }
+
     pub(super) fn recover_debuffs(&mut self, amount: i32) {
-        let mut removed = 0;
-        if let Some(ov) = self.overflow.as_deref_mut() {
-            let mut i = ov.extra_layers.len();
-            while i > 0 && removed < amount {
-                i -= 1;
-                let k: StatusKind = unsafe { std::mem::transmute(ov.extra_layers[i].kind) };
-                if k.is_debuff() {
-                    ov.extra_layers.remove(i);
-                    removed += 1;
-                }
-            }
-        }
-        let mut i = self.st.n_layers as usize;
-        while i > 0 && removed < amount {
-            i -= 1;
-            let k: StatusKind = unsafe { std::mem::transmute(self.st.layers[i].kind) };
-            if k.is_debuff() {
-                let n = self.st.n_layers as usize;
-                for j in i..n - 1 {
-                    self.st.layers[j] = self.st.layers[j + 1];
-                }
-                self.st.n_layers = (n - 1) as u8;
-                removed += 1;
-            }
-        }
-        if removed > 0 {
-            self.recompute_layer_mask();
+        if amount <= 0 { return; }
+        let debuff = |l: &FastLayer| StatusKind::from_u8(l.kind).unwrap().is_debuff();
+        let first = (0..self.layer_count()).rev().filter(|&i| debuff(self.layer_ref(i)))
+            .take(amount as usize).last();
+        if let Some(first) = first {
+            let mut i = 0;
+            self.retain_layers(|l| {
+                let keep = i < first || !debuff(l);
+                i += 1;
+                keep
+            });
         }
     }
 
@@ -341,7 +342,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return true;
         }
         let ae = self.st.active_enchant;
-        ae != NONE8
+        ae != NONE16
             && (self.enchant_ref(ae as usize).flags & ENC_FROM_ITEM) != 0
             && self.playing_card() == NONE16
             && !self.st.resolving_play_triggers
@@ -352,6 +353,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if add == 0 {
             return;
         }
+        if O::ENABLED && self.observer.wire_enabled() {
+            O::log_playable_value(self, add);
+        }
         if add > 0 && self.st.base_plays_spent >= self.st.play_per_turn {
             self.st.base_plays_spent = (self.st.base_plays_spent - 1).max(0);
             add -= 1;
@@ -359,17 +363,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if add == 0 {
             return;
         }
+        let early = self.st.turn_start_stance_trans || self.st.in_turn_start ||
+            self.st.in_turn_start_seq || self.st.in_turn_boundary || turn_start_grant;
+        if let Some(rows) = self.observer.wire_statuses() { rows.add_playable(add, self.st.turn, early); }
         if self.st.playable_add > 0 {
             self.st.playable_add += add as i16;
             return;
         }
         self.st.playable_add = add as i16;
         self.st.playable_add_grant = self.st.turn as i16;
-        let early = self.st.turn_start_stance_trans
-            || self.st.in_turn_start
-            || self.st.in_turn_start_seq
-            || self.st.in_turn_boundary
-            || turn_start_grant;
         self.st.playable_add_tick = early;
     }
 
@@ -521,10 +523,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if self.st.playable_add > 0 && (self.st.playable_add_tick || self.st.playable_add_grant != turn) {
             self.st.playable_add = 0;
         }
-        let mut w = 0usize;
-        let mut mask = 0u64;
-        for r in 0..self.st.n_layers as usize {
-            let mut l = self.st.layers[r];
+        if let Some(rows) = self.observer.wire_statuses() { rows.tick(self.st.turn); }
+        self.retain_layers(|l| {
             if (l.flags & LAYER_TICK_ON_GRANT) != 0 || l.grant_turn != turn {
                 l.turns -= 1;
             }
@@ -532,31 +532,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 l.kind = StatusKind::metamorphoseAfter as u8;
                 l.turns = 999;
             }
-            if l.turns > 0 {
-                mask |= 1u64 << l.kind;
-                self.st.layers[w] = l;
-                w += 1;
-            }
-        }
-        self.st.n_layers = w as u8;
-        if let Some(ov) = self.overflow.as_deref_mut() {
-            ov.extra_layers.retain_mut(|l| {
-                if (l.flags & LAYER_TICK_ON_GRANT) != 0 || l.grant_turn != turn {
-                    l.turns -= 1;
-                }
-                if l.kind == StatusKind::metamorphoseBefore as u8 && l.turns <= 0 {
-                    l.kind = StatusKind::metamorphoseAfter as u8;
-                    l.turns = 999;
-                }
-                if l.turns > 0 {
-                    mask |= 1u64 << l.kind;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        self.st.layer_mask = mask;
+            l.turns > 0
+        });
     }
 
     pub(super) fn extend_layer_turns(&mut self, kind: StatusKind, add: i32) {
@@ -595,16 +572,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
     #[inline]
     pub(super) fn stance_base_permil(&self) -> i32 {
-        let s = &self.round.settings;
-        match (self.st.stance_ty, self.st.stance_step) {
-            (1, 2..) => s.concentration_lesson_value_multiple_permil2,
-            (1, _) => s.concentration_lesson_value_multiple_permil1,
-            (2, 2..) => s.preservation_lesson_value_multiple_permil2,
-            (2, _) => s.preservation_lesson_value_multiple_permil1,
-            (3, _) => s.full_power_lesson_value_multiple_permil,
-            (4, _) => s.over_preservation_lesson_value_multiple_permil,
-            _ => 1000,
-        }
+        super::stance_base_permil(&self.round.settings, self.st.stance_ty.into(), self.st.stance_step.into())
     }
 
     #[inline]
@@ -640,9 +608,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         } else {
             1.0
         };
-        let src = self.st.effect_source_card;
-        let value_add = if src != NONE8 && src == self.st.playing && !self.st.non_lesson_source {
-            self.st.cards[src as usize].lesson_val_add as i32
+        let src = self.effect_source();
+        let value_add = if src != NONE16 && src == self.playing_card() && !self.st.non_lesson_source {
+            let card = self.card_ref(src);
+            i32::from(card.lesson_val_add) + i32::from(card.granted_lesson_value)
         } else {
             0
         };
@@ -795,7 +764,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if next > 0 && old <= 0 {
             self.st.review_grant_turn = (self.st.turn - i32::from(self.start_grant())) as i16;
         }
-        self.st.review = next;
+        self.write_scalar(StatusKind::review, next);
         if add > 0 {
             self.fire_watch(WatchKind::Review, add)?;
         }
@@ -817,7 +786,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             )
             .max(0)
         };
-        self.st.concentration = (self.st.concentration + add).max(0);
+        self.write_scalar(StatusKind::concentration, (self.st.concentration + add).max(0));
         if add > 0 {
             self.fire_watch(WatchKind::LessonBuff, add)?;
         }
@@ -833,9 +802,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let flat = v as f32 + self.layer_val(StatusKind::aggressiveAddFix) as f32;
             ceil_f32(flat * self.layer_mult(StatusKind::aggressiveAddMultiple, false))
         };
-        self.st.aggressive = (self.st.aggressive + add).max(0);
+        self.write_scalar(StatusKind::enthusiastic, (self.st.aggressive + add).max(0));
         self.note_batch_aggressive(v, add);
-        if self.st.active_enchant == NONE8 {
+        if self.st.active_enchant == NONE16 {
             self.st.aggressive_pending = true;
         }
         Ok(())

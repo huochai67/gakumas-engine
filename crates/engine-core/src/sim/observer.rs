@@ -1,12 +1,17 @@
 //! Zero-cost `SimObserver` trait (`NoopObserver` for hot search/rollouts, `AuditObserver` for strict audit & replay).
 use super::exec::FastErr;
+use super::select::SelectDriver;
+use super::state::SimCore;
 use crate::{arr, b, data, n, s, Cell};
 use std::sync::Arc;
 
 /// Per-card audit identity metadata (lives ONLY in `AuditObserver`, never in `FastState`).
 #[derive(Clone, Default, Debug)]
 pub struct AuditCardMeta {
-    pub guid: Option<Arc<str>>,
+    pub guid: Cell,
+    /// Creation form and whether the native card came from CreateId (vs. a copy).
+    pub generated: Option<(u16, bool)>,
+    pub(crate) support_reverted: bool,
     pub fixed_deck_order: i32,
     pub uid: u32,
     pub entry_grows: Vec<Arc<str>>,
@@ -64,6 +69,7 @@ pub struct AuditFrame {
     pub played_forced: bool,
     /// `[hand, deck, grave, lost, hold]`
     pub pools: [Vec<AuditCardSnap>; 5],
+    pub(crate) wire: Option<Cell>,
 }
 
 impl AuditFrame {
@@ -113,6 +119,15 @@ pub struct AuditProbe {
     pub played_forced: bool,
     pub after: AuditFrame,
     pub effect_states: Vec<Option<AuditFrame>>,
+    wire: Option<Cell>,
+}
+
+impl AuditProbe {
+    /// Only wire-facade plays request a lossless frame. A corpus frame cannot
+    /// be converted afterwards: it deliberately omits physical wire residuals.
+    pub(crate) fn to_wire_cell(&self) -> Cell {
+        self.wire.as_ref().expect("wire audit not enabled").clone()
+    }
 }
 
 /// Pre-parsed entry from `opts["nativeCreatedCards"]`, shared across forks via `Arc`.
@@ -120,7 +135,7 @@ pub struct AuditProbe {
 pub struct NativeCreatedEntry {
     pub id: Arc<str>,
     pub upgrade_count: i32,
-    pub guid: Option<Arc<str>>,
+    pub guid: Cell,
     pub first_seq: Cell,
 }
 
@@ -131,7 +146,7 @@ impl NativeCreatedEntry {
             .map(|row| Self {
                 id: Arc::from(s(&row["id"])),
                 upgrade_count: n(&row["upgradeCount"]),
-                guid: b(&row["guid"]).then(|| Arc::from(s(&row["guid"]))),
+                guid: row["guid"].clone(),
                 first_seq: row["firstSeq"].clone(),
             })
             .collect()
@@ -144,6 +159,22 @@ pub struct AuditPlayGuard {
     pub ordinal: usize,
     pub prev_post_pop: Option<AuditFrame>,
     pub prev_effect_states: Option<Vec<Option<AuditFrame>>>,
+    wire_before: Option<(Cell, Cell)>, // compact snapshot and resolved costs
+    log_at: usize,
+}
+
+/// Native row order and residuals for a wire session. Layer slots refer to the
+/// compact kernel's ordered layers; the values of those layers still live there.
+#[derive(Clone)]
+pub struct WireStatuses {
+    pub(crate) rows: crate::StatusList,
+    pub(crate) layers: Vec<usize>,
+}
+
+impl std::fmt::Debug for WireStatuses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireStatuses").field("rows", &self.rows.len()).field("layers", &self.layers).finish()
+    }
 }
 
 /// Zero-cost simulation observer trait.
@@ -153,6 +184,24 @@ pub trait SimObserver: Clone + Default {
     const ENABLED: bool = false;
     type PlayGuard: Default;
     type EffectPre;
+
+    #[inline(always)]
+    fn probes_enabled(&self) -> bool { Self::ENABLED }
+
+    #[inline(always)]
+    fn wire_enabled(&self) -> bool { false }
+
+    #[inline(always)]
+    fn wire_statuses(&mut self) -> Option<&mut WireStatuses> { None }
+
+    #[inline(always)]
+    fn wire_snapshot<S: SelectDriver>(_sim: &SimCore<Self, S>, _full: bool) -> Option<Cell> { None }
+
+    #[inline(always)]
+    fn on_effect_id(&mut self, _id: &str) {}
+
+    #[inline(always)]
+    fn log_playable_value<S: SelectDriver>(_sim: &mut SimCore<Self, S>, _add: i32) {}
 
     #[inline(always)]
     fn init_opening(
@@ -174,6 +223,12 @@ pub trait SimObserver: Clone + Default {
 
     #[inline(always)]
     fn on_card_alloc(&mut self, _card: u16) {}
+
+    #[inline(always)]
+    fn on_generated_card(&mut self, _card: u16, _form: u16, _by_id: bool) {}
+
+    #[inline(always)]
+    fn on_support_revert(&mut self, _card: u16) {}
 
     #[inline(always)]
     fn on_card_dup(&mut self, _src: u16, _dst: u16) {}
@@ -230,7 +285,7 @@ pub trait SimObserver: Clone + Default {
     }
 
     #[inline(always)]
-    fn on_play_begin(&mut self, _turn: i32, _limit_border: i32) -> Self::PlayGuard {
+    fn on_play_begin(&mut self, _turn: i32, _limit_border: i32, _wire_before: Option<(Cell, Cell)>) -> Self::PlayGuard {
         Self::PlayGuard::default()
     }
 
@@ -264,6 +319,7 @@ pub trait SimObserver: Clone + Default {
         _forced: bool,
         _guard: Self::PlayGuard,
         _hit_limit: bool,
+        _wire_after: Option<Cell>,
     ) -> Result<(), FastErr> {
         Ok(())
     }
@@ -310,10 +366,13 @@ pub trait SimObserver: Clone + Default {
     fn on_rng_draw(&mut self) {}
 
     #[inline(always)]
-    fn on_grow_applied(&mut self, _card: u16, _gid: u16) {}
+    fn on_grow_applied(&mut self, _card: u16, _gid: u16, _self_grant: bool) {}
 
     #[inline(always)]
     fn on_grow_granted(&mut self, _card: u16, _gid: u16) {}
+
+    #[inline(always)]
+    fn on_unsupported_consumable(&mut self, _drink: bool, _id: &str, _ty: &str) {}
 }
 
 /// Zero-sized no-op observer used by `FastEngine` and all hot search/rollout engines.
@@ -327,6 +386,15 @@ impl SimObserver for NoopObserver {
 
     #[inline(always)]
     fn on_effect_pre<F: FnOnce() -> AuditFrame>(&mut self, _limit_border: i32, _snap: F) -> () {}
+}
+
+#[derive(Clone)]
+struct WireAuditSeed(crate::Engine);
+
+impl std::fmt::Debug for WireAuditSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireAuditSeed").field("turn", &self.0.turn).finish_non_exhaustive()
+    }
 }
 
 /// Full strict-audit observer capturing per-card GUID/fixedDeckOrder metadata, native created-card
@@ -344,12 +412,19 @@ pub struct AuditObserver {
     pub played: Vec<(i32, u16, bool)>,
     pub played_detail: Vec<crate::Played>,
     pub probes: Vec<AuditProbe>,
+    pub audit_log: Vec<Cell>,
+    wire_seed: Option<WireAuditSeed>,
+    pub(crate) statuses: Option<WireStatuses>,
+    skip_probes: bool,
+    pub(crate) current_effect_id: String,
     pub unsupported: Vec<String>,
+    pub(crate) unsupported_items: Vec<Cell>,
+    pub(crate) unsupported_drinks: Vec<Cell>,
     pub last_error: Option<String>,
     pub setup_dynamic_grows_from_initial: bool,
     pub deck_audit: u8,
     pub in_support_upgrade_roll: bool,
-    pub applied_grows: Vec<(u16, u16)>,
+    pub applied_grows: Vec<(u16, u16, bool)>,
     pub granted_grows: Vec<(u16, u16)>,
     pub dup_sources: Vec<(u16, u16)>,
 
@@ -360,6 +435,22 @@ pub struct AuditObserver {
 }
 
 impl AuditObserver {
+    pub(crate) fn enable_wire_audit(&mut self, projection: &Arc<crate::model::WireOverlay>) {
+        // Retain only the shared, lossless projection. Never recursively retain
+        // the executing sim or previous command's observer through Engine::sim.
+        self.wire_seed = Some(WireAuditSeed(crate::Engine {
+            projection: Arc::clone(projection),
+            sim: None,
+        }));
+        self.skip_probes = false;
+        self.current_effect_id.clone_from(&projection.x.current_effect_id);
+    }
+
+    pub(crate) fn disable_probes(&mut self) {
+        self.wire_seed = None;
+        self.skip_probes = true;
+    }
+
     pub fn ensure_meta(&mut self, card: u16) -> &mut AuditCardMeta {
         let idx = card as usize;
         if self.card_meta.len() <= idx {
@@ -373,11 +464,14 @@ impl AuditObserver {
     }
 
     pub fn guid_of(&self, card: u16) -> Option<&str> {
-        self.card_meta.get(card as usize)?.guid.as_deref()
+        self.card_meta.get(card as usize)?.guid.as_str()
     }
 
     pub fn guid_arc_of(&self, card: u16) -> Option<Arc<str>> {
-        self.card_meta.get(card as usize)?.guid.clone()
+        match &self.card_meta.get(card as usize)?.guid {
+            Cell::String(id) => Some(Arc::clone(id)),
+            _ => None,
+        }
     }
 
     pub fn fixed_deck_order_of(&self, card: u16) -> i32 {
@@ -394,7 +488,7 @@ impl AuditObserver {
         dynamic_grow_ids: Vec<Arc<str>>,
     ) {
         let m = self.ensure_meta(card);
-        m.guid = guid;
+        m.guid = guid.map_or(Cell::Null, Cell::String);
         m.fixed_deck_order = fixed_deck_order;
         m.dynamic_grow_ids = dynamic_grow_ids;
     }
@@ -431,6 +525,55 @@ impl SimObserver for AuditObserver {
     type PlayGuard = AuditPlayGuard;
     type EffectPre = Option<AuditFrame>;
 
+    fn probes_enabled(&self) -> bool { !self.skip_probes }
+
+    fn wire_enabled(&self) -> bool { self.wire_seed.is_some() }
+
+    #[inline(always)]
+    fn wire_statuses(&mut self) -> Option<&mut WireStatuses> { self.statuses.as_mut() }
+
+    fn wire_snapshot<S: SelectDriver>(sim: &SimCore<Self, S>, full: bool) -> Option<Cell> {
+        sim.observer.wire_seed.as_ref().map(|seed| {
+            crate::wire::project_audit_snapshot(sim, &seed.0, full)
+        })
+    }
+
+    fn on_unsupported_consumable(&mut self, drink: bool, id: &str, ty: &str) {
+        if drink {
+            self.unsupported_drinks.push(data!({"drink":id,"type":ty}));
+        } else {
+            self.unsupported_items.push(data!({"item":id,"type":ty}));
+        }
+    }
+
+    fn on_effect_id(&mut self, id: &str) {
+        self.current_effect_id.clear();
+        self.current_effect_id.push_str(id);
+    }
+
+    fn log_playable_value<S: SelectDriver>(sim: &mut SimCore<Self, S>, add: i32) {
+        use super::master::NONE16;
+        use super::state::ENC_CARD_PROVIDED;
+        let slot = sim.st.active_enchant;
+        let (src, trigger) = if slot == NONE16 {
+            ("", None)
+        } else {
+            let ench = sim.enchant_ref(slot as usize);
+            let seed = &sim.observer.wire_seed.as_ref().unwrap().0;
+            let tid = if (slot as usize) < seed.enchantments.len() && !seed.enchantments[slot as usize].is_null() {
+                seed.enchantments[slot as usize].rule().trigger_id.as_ref()
+            } else {
+                let id = &sim.fm().enchant_ids[ench.def_idx as usize];
+                s(&sim.master.enchant(id)["produceExamTriggerId"])
+            };
+            (if ench.flags & ENC_CARD_PROVIDED != 0 { "card" } else { "item" }, Some(tid))
+        };
+        let row = data!(["playable-value-add", add, sim.st.turn,
+            sim.observer.current_effect_id.as_str(), src, trigger,
+            if sim.st.in_turn_start { "ts" } else { "" }]);
+        sim.observer.audit_log.push(row);
+    }
+
     fn init_opening(
         &mut self,
         native_created: &Cell,
@@ -455,7 +598,15 @@ impl SimObserver for AuditObserver {
 
     fn on_card_alloc(&mut self, card: u16) {
         self.ensure_meta(card);
+    }
+
+    fn on_generated_card(&mut self, card: u16, form: u16, by_id: bool) {
+        self.ensure_meta(card).generated = Some((form, by_id));
         self.stamp_card(card);
+    }
+
+    fn on_support_revert(&mut self, card: u16) {
+        self.ensure_meta(card).support_reverted = true;
     }
 
     fn on_card_dup(&mut self, src: u16, dst: u16) {
@@ -466,12 +617,11 @@ impl SimObserver for AuditObserver {
             .unwrap_or_default();
         let m = self.ensure_meta(dst);
         // Matches Card::duplicate(): clears uid & guid, preserves fixed_deck_order.
-        m.guid = None;
+        m.guid = Cell::Null;
         m.uid = 0;
         m.fixed_deck_order = fdo;
         m.dynamic_grow_ids = dyn_ids;
         m.entry_grows = entry_grows;
-        self.stamp_card(dst);
         self.dup_sources.push((src, dst));
     }
 
@@ -499,7 +649,9 @@ impl SimObserver for AuditObserver {
         let guid = entry.guid.clone();
         self.native_created_cursor += 1;
         self.native_created_used += 1;
-        self.ensure_meta(card).guid = guid;
+        if b(&guid) {
+            self.ensure_meta(card).guid = guid;
+        }
         Ok(())
     }
 
@@ -551,9 +703,9 @@ impl SimObserver for AuditObserver {
                         continue;
                     }
                     if let Some(entry) = self.native_created_cards.get(next) {
-                        if let Some(g) = &entry.guid {
-                            let g = Arc::clone(g);
-                            self.ensure_meta(c).guid = Some(g);
+                        if b(&entry.guid) {
+                            let guid = entry.guid.clone();
+                            self.ensure_meta(c).guid = guid;
                         }
                     }
                     next += 1;
@@ -598,7 +750,7 @@ impl SimObserver for AuditObserver {
             .count()
     }
 
-    fn on_play_begin(&mut self, turn: i32, limit_border: i32) -> AuditPlayGuard {
+    fn on_play_begin(&mut self, turn: i32, limit_border: i32, wire_before: Option<(Cell, Cell)>) -> AuditPlayGuard {
         let ordinal = self.current_turn_ordinal(turn);
         let prev_post_pop = self.active_post_pop.take();
         let prev_effect_states = self.active_effect_states.take();
@@ -609,6 +761,8 @@ impl SimObserver for AuditObserver {
             ordinal,
             prev_post_pop,
             prev_effect_states,
+            wire_before,
+            log_at: self.audit_log.len(),
         }
     }
 
@@ -658,6 +812,7 @@ impl SimObserver for AuditObserver {
         forced: bool,
         guard: AuditPlayGuard,
         hit_limit: bool,
+        wire_after: Option<Cell>,
     ) -> Result<(), FastErr> {
         let mut post_pop = self.active_post_pop.take();
         if hit_limit && post_pop.is_none() {
@@ -674,6 +829,19 @@ impl SimObserver for AuditObserver {
             return Err(FastErr::Illegal);
         };
         let played_guid = self.guid_arc_of(card);
+        let wire = guard.wire_before.map(|(before, stats)| {
+            let guid = &self.card_meta[card as usize].guid;
+            let states = effect_states.iter().map(|pre| {
+                pre.as_ref().map_or(Cell::Null, |f| f.wire.as_ref().unwrap().clone())
+            }).collect();
+            data!({
+                "turn": turn, "ordinal": guard.ordinal, "playedGuid": guid, "stats": stats,
+                "before": before, "after": after.wire.as_ref().unwrap(),
+                "afterEffects": wire_after.unwrap(),
+                "effects": Cell::array(self.audit_log[guard.log_at..].to_vec()),
+                "effectStates": Cell::array(states)
+            })
+        });
         self.probes.push(AuditProbe {
             turn,
             ordinal: guard.ordinal,
@@ -681,6 +849,7 @@ impl SimObserver for AuditObserver {
             played_guid,
             played_forced: forced,
             after,
+            wire,
             effect_states,
         });
         Ok(())
@@ -701,9 +870,7 @@ impl SimObserver for AuditObserver {
     }
 
     fn card_audit_info(&self, card: u16) -> (Option<Arc<str>>, i32) {
-        self.card_meta
-            .get(card as usize)
-            .map_or((None, 0), |m| (m.guid.clone(), m.fixed_deck_order))
+        (self.guid_arc_of(card), self.fixed_deck_order_of(card))
     }
 
     fn played_tail_info(&self, turn: i32) -> (usize, bool) {
@@ -749,8 +916,8 @@ impl SimObserver for AuditObserver {
     }
 
     #[inline]
-    fn on_grow_applied(&mut self, card: u16, gid: u16) {
-        self.applied_grows.push((card, gid));
+    fn on_grow_applied(&mut self, card: u16, gid: u16, self_grant: bool) {
+        self.applied_grows.push((card, gid, self_grant));
     }
 
     #[inline]
@@ -758,3 +925,7 @@ impl SimObserver for AuditObserver {
         self.granted_grows.push((card, gid));
     }
 }
+
+#[cfg(test)]
+#[path = "audit_probe_tests.rs"]
+mod tests;

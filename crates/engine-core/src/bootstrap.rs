@@ -245,15 +245,16 @@ impl Engine {
             ));
         }
         if skip {
+            let turn = e.turn;
             for ench in &mut e.enchantments {
                 if ench.rule().phase.as_ref() == "ProduceExamPhaseType_StartPlay"
                     && ench.rule().play_search_id.is_empty()
                 {
-                    ench.last_start_play_turn = Some(e.turn);
+                    ench.last_start_play_turn = Some(turn);
                 }
             }
         } else {
-            if e.turn == 1 {
+            if e.turn == 1 && !e.config.turn_gimmicks.is_empty() {
                 e.apply_turn_gimmicks("turnStart", e.turn, None)?;
             }
             if !has_initial_state && !e.pools.hand.is_empty() && !e.config.support_cards.is_empty()
@@ -282,6 +283,9 @@ impl Engine {
             }
             e.stamp_cards();
         }
+        // A lossless wire board can be observed even if its rules cannot be
+        // imported. Forks share the prepared core (or the precise import error).
+        e.prepare_wire_sim();
         Ok(e)
     }
 

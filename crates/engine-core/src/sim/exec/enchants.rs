@@ -42,7 +42,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     #[inline(always)]
     pub(super) fn push_phase_queue(&mut self, i: usize) {
         let qn = self.st.phase_queue_len as usize;
-        if qn < MAX_ENCHANTS && i < NONE8 as usize && self.overflow.as_deref().is_none_or(|o| o.extra_phase_queue.is_empty()) {
+        if qn < MAX_ENCHANTS && i < MAX_ENCHANTS && self.overflow.as_deref().is_none_or(|o| o.extra_phase_queue.is_empty()) {
             self.st.phase_queue[qn] = i as u8;
             self.st.phase_queue_len = (qn + 1) as u8;
         } else {
@@ -51,47 +51,22 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     #[inline(always)]
-    pub(super) fn take_phase_queue_copy(&mut self, buf: &mut [u8; MAX_ENCHANTS]) -> (usize, bool) {
+    pub(super) fn take_phase_queue_copy(&mut self, buf: &mut [u8; MAX_ENCHANTS]) -> (usize, Vec<u16>) {
         let qn = self.st.phase_queue_len as usize;
         if qn > 0 {
             buf[..qn].copy_from_slice(&self.st.phase_queue[..qn]);
             self.st.phase_queue_len = 0;
         }
-        if self.overflow.is_none() {
-            return (qn, false);
-        }
-        self.take_phase_queue_ov_tail(qn)
+        // Multiple batches may be pending at once and need not fire in LIFO order.
+        let tail = self.overflow.as_deref_mut().map_or_else(Vec::new, |ov| std::mem::take(&mut ov.extra_phase_queue));
+        (qn, tail)
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn take_phase_queue_ov_tail(&mut self, qn: usize) -> (usize, bool) {
-        let ov = self.overflow.as_deref_mut().unwrap();
-        if ov.extra_phase_queue.is_empty() {
-            return (qn, false);
-        }
-        let tail = std::mem::take(&mut ov.extra_phase_queue);
-        ov.saved_phase_queues.push(tail);
-        (qn, true)
-    }
-
-    pub(super) fn activate_queued_batch(&mut self, buf: &[u8], has_ov: bool, spend: bool) -> FR {
-        if !has_ov {
+    pub(super) fn activate_queued_batch(&mut self, buf: &[u8], tail: &[u16], spend: bool) -> FR {
+        if tail.is_empty() {
             return self.activate_batch_u8(buf, spend);
         }
-        self.activate_queued_batch_ov(buf, spend)
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn activate_queued_batch_ov(&mut self, buf: &[u8], spend: bool) -> FR {
-        let tail = self.overflow.as_deref_mut().unwrap().saved_phase_queues.pop().unwrap_or_default();
-        let mut all = Vec::with_capacity(buf.len() + tail.len());
-        for &b in buf {
-            all.push(b as u16);
-        }
-        all.extend_from_slice(&tail);
-        self.activate_batch(&all, spend)
+        self.activate_batch_wide(buf, tail, spend)
     }
 
     #[inline(always)]
@@ -109,16 +84,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     #[inline]
-    pub(super) fn push_pending_grow(&mut self, card: u16, gid: u16) {
+    pub(super) fn push_pending_grow(&mut self, card: u16, gid: u16, self_grant: bool) {
         let pn = self.st.pending_grows_len as usize;
         if pn < self.st.pending_grows.len()
             && card < NONE8 as u16
             && self.overflow.as_deref().is_none_or(|o| o.extra_pending_grows.is_empty())
         {
-            self.st.pending_grows[pn] = (card as u8, gid);
+            self.st.pending_grows[pn] = (card as u8, gid, self_grant);
             self.st.pending_grows_len = (pn + 1) as u8;
         } else {
-            self.ensure_overflow().extra_pending_grows.push((card, gid));
+            self.ensure_overflow().extra_pending_grows.push((card, gid, self_grant));
         }
     }
 
@@ -156,29 +131,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         }
         if def.clauses_len > 0 {
-            let s = def.clauses_start as usize;
-            let gate = evt.has_gate.then_some(&evt.gate);
-            if def.clauses_len == 1 {
-                let cl = if (e.flags & ENC_IS_OPENING) != 0 {
-                    self.round.opening_enchant_clauses[s]
-                } else {
-                    self.fm().clauses[s]
-                };
-                if !self.check_clauses(&[cl], gate, false)? {
-                    return Ok(false);
-                }
-            } else {
-                let mut buf = [FastClause { kind: ClauseKind::Unknown, need: 0, negated: false, less: false, search_idx: NONE16 }; 8];
-                let len = (def.clauses_len as usize).min(8);
-                if (e.flags & ENC_IS_OPENING) != 0 {
-                    buf[..len].copy_from_slice(&self.round.opening_enchant_clauses[s..s + len]);
-                } else {
-                    buf[..len].copy_from_slice(&self.fm().clauses[s..s + len]);
-                }
-                if !self.check_clauses(&buf[..len], gate, false)? {
-                    return Ok(false);
-                }
-            }
+            let start = def.clauses_start as usize;
+            let opening = (e.flags & ENC_IS_OPENING) != 0;
+            return self.check_clause_span(start..start + def.clauses_len as usize,
+                |core, k| if opening { core.round.opening_enchant_clauses[k] } else { core.fm().clauses[k] },
+                evt.has_gate.then_some(&evt.gate), false);
         }
         Ok(true)
     }
@@ -202,45 +159,28 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if def.effects_len == 0 && def.grows_len == 0 {
             return Ok(());
         }
-        let mut effs = [0u16; 16];
-        let len = (def.effects_len as usize).min(16);
-        let s = def.effects_start as usize;
-        if len > 0 {
-            if (e.flags & ENC_IS_OPENING) != 0 {
-                effs[..len].copy_from_slice(&self.round.opening_enchant_effects[s..s + len]);
-            } else {
-                effs[..len].copy_from_slice(&self.fm().enchant_effects[s..s + len]);
-            }
-        }
+        let opening = (e.flags & ENC_IS_OPENING) != 0;
         let prev = self.st.active_enchant;
-        self.st.active_enchant = i.min(NONE8 as usize - 1) as u8;
+        self.st.active_enchant = i as u16;
         let card = self.enchant_owner(i);
         let res = (|| -> FR {
-            for k in 0..len {
+            let start = def.effects_start as usize;
+            for k in start..start + def.effects_len as usize {
                 if (self.enchant_ref(i).flags & ENC_DEAD) != 0 {
                     break;
                 }
-                self.apply_effect_idx(effs[k], card)?;
+                let effect = if opening { self.round.opening_enchant_effects[k] } else { self.fm().enchant_effects[k] };
+                self.apply_effect_idx(effect, card)?;
             }
             Ok(())
         })();
         self.st.active_enchant = prev;
         res?;
         if card != NONE16 && (self.enchant_ref(i).flags & ENC_DEAD) == 0 && def.grows_len > 0 {
-            let mut gids = [0u16; 8];
-            let gl = (def.grows_len as usize).min(8);
-            let gs = def.grows_start as usize;
-            if (e.flags & ENC_IS_OPENING) != 0 {
-                gids[..gl].copy_from_slice(&self.round.opening_enchant_grows[gs..gs + gl]);
-            } else {
-                gids[..gl].copy_from_slice(&self.fm().enchant_grows[gs..gs + gl]);
-            }
-            for k in 0..gl {
-                if self.playing_card() == card {
-                    self.push_pending_grow(card, gids[k]);
-                } else {
-                    self.apply_grow_to_card(card, gids[k])?;
-                }
+            let start = def.grows_start as usize;
+            for k in start..start + def.grows_len as usize {
+                let grow = if opening { self.round.opening_enchant_grows[k] } else { self.fm().enchant_grows[k] };
+                self.grant_grow(card, grow, true)?;
             }
         }
         self.check_score_limit()
@@ -250,7 +190,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     pub(super) fn fire_phase_slot_matches(&mut self, ph: PhaseKind, evt: PhaseEvt, boundary: bool, i: usize) -> FR<bool> {
         let e = *self.enchant_ref(i);
         if (e.flags & ENC_DEAD) != 0 { return Ok(false); }
-        if ph == PhaseKind::ExamCardMoveLost && self.st.active_enchant != NONE8 {
+        if ph == PhaseKind::ExamCardMoveLost && self.st.active_enchant != NONE16 {
             return Ok(false);
         }
         let owner = self.enchant_owner(i);
@@ -396,13 +336,18 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub(super) fn activate_batch(&mut self, batch: &[u16], spend: bool) -> FR {
-        if batch.is_empty() {
+        self.activate_batch_wide(&[], batch, spend)
+    }
+
+    #[cold]
+    fn activate_batch_wide(&mut self, prefix: &[u8], batch: &[u16], spend: bool) -> FR {
+        if prefix.is_empty() && batch.is_empty() {
             return Ok(());
         }
         let prev_def = self.st.defer_score_limit;
         self.st.defer_score_limit = true;
         let mut err = Ok(());
-        for &i_u16 in batch {
+        for i_u16 in prefix.iter().map(|&i| u16::from(i)).chain(batch.iter().copied()) {
             let i = i_u16 as usize;
             if spend {
                 let em = self.enchant_mut(i);
@@ -432,7 +377,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if !self.has_phase_enchants(ph) {
             return Ok(());
         }
-        if ph == PhaseKind::ExamAggressiveUpInterval && (self.st.in_gimmick || self.st.scheduled_src != 0) {
+        if ph == PhaseKind::ExamAggressiveUpInterval && (self.st.in_gimmick || matches!(self.st.scheduled_src, 1 | 2)) {
             return Ok(());
         }
         let has_extra = self.overflow.is_some()
@@ -643,7 +588,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub(super) fn fire_stance_enchants(&mut self, ty: i8, prev: i8, entry: bool) -> FR {
-        if self.st.active_enchant != NONE8 || self.st.scheduled_src == 1 {
+        if self.st.active_enchant != NONE16 || self.st.scheduled_src == 1 {
             return Ok(());
         }
         let typed = match ty {
@@ -722,9 +667,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     pub(super) fn fire_watch(&mut self, watch: WatchKind, amount: i32) -> FR {
         if (self.st.watch_present & (1u8 << (watch as u8))) == 0
             || self.st.in_status_change
-            || self.st.active_enchant != NONE8
+            || self.st.active_enchant != NONE16
             || self.st.in_gimmick
-            || self.st.scheduled_src != 0
+            || matches!(self.st.scheduled_src, 1 | 2)
         {
             return Ok(());
         }

@@ -1,6 +1,7 @@
 //! High-throughput `.gkc` Zstd capture archive, ProduceHistory protobuf decoder,
 //! clean opening extractor, and pure-Rust strict native audit engine.
 pub mod audit;
+mod audit_json;
 pub mod capture;
 pub mod history;
 pub mod pack;

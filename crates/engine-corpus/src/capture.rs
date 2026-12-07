@@ -1,4 +1,5 @@
 //! Capture parsing, strict evidence validation, opening extraction, and replay preparation.
+use crate::audit_json::CheckpointFields;
 use crate::history::{decode_history_actions, HistoryAction};
 use crate::pack::CaptureBundle;
 use engine_core::{arr, b, data, n, refs, s, Cell, Master, R};
@@ -80,6 +81,12 @@ pub struct MoveTarget {
 }
 
 pub fn parse_events_jsonl(bytes: &[u8]) -> R<Vec<Value>> {
+    parse_lines(bytes, serde_json::from_str)
+}
+
+pub(crate) fn parse_lines<'a>(
+    bytes: &'a [u8], mut parse: impl FnMut(&'a str) -> serde_json::Result<Value>,
+) -> R<Vec<Value>> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("events.jsonl utf-8: {e}"))?;
     let mut events = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -87,7 +94,7 @@ pub fn parse_events_jsonl(bytes: &[u8]) -> R<Vec<Value>> {
         if trimmed.is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(trimmed)
+        let v = parse(trimmed)
             .map_err(|e| format!("events.jsonl line {}: {e}", idx + 1))?;
         events.push(v);
     }
@@ -120,12 +127,24 @@ fn u32_field(v: &Value, key: &str) -> u32 {
 }
 
 pub fn exams_of(events: &[Value]) -> Vec<ExamRecord> {
+    collect_exams(events, Value::clone)
+}
+
+pub(crate) fn take_exams(events: Vec<Value>) -> Vec<ExamRecord> {
+    collect_exams(events, |event| event)
+}
+
+fn collect_exams<E, I>(events: E, own: impl Fn(I) -> Value) -> Vec<ExamRecord>
+where
+    E: AsRef<[Value]> + IntoIterator<Item = I>,
+    I: std::borrow::Borrow<Value>,
+{
     let mut rows: Vec<ExamRecord> = Vec::new();
     let mut key_to_idx: HashMap<String, usize> = HashMap::new();
     let mut by_exam_id: HashMap<String, usize> = HashMap::new();
     let mut by_seq_id: HashMap<String, Option<usize>> = HashMap::new();
 
-    for ev in events {
+    for ev in events.as_ref() {
         if str_field(ev, "kind") != "examInput" {
             continue;
         }
@@ -163,7 +182,7 @@ pub fn exams_of(events: &[Value]) -> Vec<ExamRecord> {
         }
     }
 
-    for ev in events {
+    for ev in events.as_ref() {
         if str_field(ev, "kind") != "setUpExam" {
             continue;
         }
@@ -235,11 +254,12 @@ pub fn exams_of(events: &[Value]) -> Vec<ExamRecord> {
         by_i.or(by_s)
     };
 
-    for ev in events {
+    for event in events {
+        let ev = event.borrow();
         match str_field(ev, "kind") {
             "examCheckpoint" => {
                 if let Some(idx) = native_row(ev, &by_exam_id, &by_seq_id) {
-                    rows[idx].checkpoints.push(ev.clone());
+                    rows[idx].checkpoints.push(own(event));
                 }
             }
             "battleResults" => {
@@ -291,7 +311,7 @@ pub fn exams_of(events: &[Value]) -> Vec<ExamRecord> {
             "battleLog" => {
                 if explicit_identity(ev) {
                     if let Some(idx) = native_row(ev, &by_exam_id, &by_seq_id) {
-                        rows[idx].logs.push(ev.clone());
+                        rows[idx].logs.push(own(event));
                     }
                 }
             }
@@ -379,6 +399,9 @@ fn replay_equivalent_key(row: &ExamRecord) -> Option<String> {
 }
 
 fn link_native_replay_results(rows: &mut [ExamRecord]) {
+    if rows.len() < 2 {
+        return;
+    }
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, row) in rows.iter().enumerate() {
         if let Some(k) = replay_equivalent_key(row) {
@@ -437,7 +460,14 @@ fn log_richness(log: &Value) -> (usize, usize, usize, usize) {
 }
 
 pub fn collapse_battle_logs(logs: &[Value]) -> Vec<Value> {
-    let mut groups: HashMap<String, (usize, Value, (usize, usize, usize, usize))> = HashMap::new();
+    selected_battle_logs(logs).into_iter().cloned().collect()
+}
+
+pub(crate) fn selected_battle_logs(logs: &[Value]) -> Vec<&Value> {
+    if logs.len() < 2 {
+        return logs.iter().collect();
+    }
+    let mut groups: HashMap<String, (usize, &Value, (usize, usize, usize, usize))> = HashMap::new();
     for (idx, log) in logs.iter().enumerate() {
         let key = if let Some(s) = opt_str(log, "sequenceId") {
             format!("sequence:{s}")
@@ -449,13 +479,13 @@ pub fn collapse_battle_logs(logs: &[Value]) -> Vec<Value> {
         let rich = log_richness(log);
         match groups.get(&key) {
             None => {
-                groups.insert(key, (idx, log.clone(), rich));
+                groups.insert(key, (idx, log, rich));
             }
             Some((_, prev, prev_rich)) => {
                 let replace = rich > *prev_rich
                     || (rich == *prev_rich && i32_field(log, "seq") > i32_field(prev, "seq"));
                 if replace {
-                    groups.insert(key, (idx, log.clone(), rich));
+                    groups.insert(key, (idx, log, rich));
                 }
             }
         }
@@ -703,11 +733,17 @@ pub fn initial_used_support_cards(exam: &ExamRecord, sequence_id: &str) -> Vec<S
 }
 
 pub fn native_created_identity_input(exam: &ExamRecord, sequence_id: &str) -> R<Vec<Value>> {
-    let mut source: HashSet<String> = HashSet::new();
+    native_created_with(exam, sequence_id, &CheckpointFields::PLAIN)
+}
+
+pub(crate) fn native_created_with(
+    exam: &ExamRecord, sequence_id: &str, fields: &CheckpointFields,
+) -> R<Vec<Value>> {
+    let mut source = HashSet::new();
     if let Some(deck) = exam.exam.get("deck").and_then(Value::as_array) {
         for c in deck {
             if let Some(g) = opt_str(c, "guid") {
-                source.insert(g.to_owned());
+                source.insert(g);
             }
         }
     }
@@ -725,25 +761,32 @@ pub fn native_created_identity_input(exam: &ExamRecord, sequence_id: &str) -> R<
     let start_seq = start.and_then(|c| opt_i64(c, "seq")).unwrap_or(-1);
     if let Some(st) = start {
         for pool in POOLS {
-            if let Some(cards) = st.get(pool).and_then(Value::as_array) {
+            if let Some(cards) = fields.get(st, pool).and_then(Value::as_array) {
                 for c in cards {
                     if let Some(g) = opt_str(c, "guid") {
-                        source.insert(g.to_owned());
+                        source.insert(g);
                     }
                 }
             }
         }
     }
 
-    let mut seen: HashMap<String, (String, Value)> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
+    let mut seen = HashMap::new();
+    let mut created = Vec::new();
+    let mut previous: [Option<&Value>; POOLS.len()] = [None; POOLS.len()];
     for cp in cps {
         let seq = opt_i64(cp, "seq").unwrap_or(-1);
         if seq <= start_seq {
             continue;
         }
-        for pool in POOLS {
-            let Some(cards) = cp.get(pool).and_then(Value::as_array) else {
+        for (i, pool) in POOLS.iter().enumerate() {
+            let Some(value) = fields.get(cp, pool) else { continue };
+            // Membership and identity were already checked at this pool's first observation.
+            if previous[i].is_some_and(|prior| std::ptr::eq(prior, value)) {
+                continue;
+            }
+            previous[i] = Some(value);
+            let Some(cards) = value.as_array() else {
                 continue;
             };
             for c in cards {
@@ -753,8 +796,8 @@ pub fn native_created_identity_input(exam: &ExamRecord, sequence_id: &str) -> R<
                 if source.contains(guid) {
                     continue;
                 }
-                let id = str_field(c, "id").to_owned();
-                if let Some((prev_id, _)) = seen.get(guid) {
+                let id = str_field(c, "id");
+                if let Some(prev_id) = seen.get(guid) {
                     if *prev_id != id {
                         return Err(format!(
                             "native-created identity conflict on GUID {guid}: {prev_id} vs {id}"
@@ -762,24 +805,26 @@ pub fn native_created_identity_input(exam: &ExamRecord, sequence_id: &str) -> R<
                     }
                     continue;
                 }
-                let entry = serde_json::json!({
+                created.push(serde_json::json!({
                     "id": id,
                     "upgradeCount": i32_field(c, "upgradeCount"),
                     "guid": guid,
                     "firstSeq": opt_i64(cp, "seq"),
-                });
-                order.push(guid.to_owned());
-                seen.insert(guid.to_owned(), (id, entry));
+                }));
+                seen.insert(guid, id);
             }
         }
     }
-    Ok(order
-        .into_iter()
-        .filter_map(|g| seen.remove(&g).map(|(_, v)| v))
-        .collect())
+    Ok(created)
 }
 
 pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Value>> {
+    replay_start_with(exam, sequence_id, &CheckpointFields::PLAIN)
+}
+
+pub(crate) fn replay_start_with(
+    exam: &ExamRecord, sequence_id: &str, fields: &CheckpointFields,
+) -> R<Option<Value>> {
     let Some(cp) = exam.checkpoints.iter().find(|c| {
         str_field(c, "sequenceId") == sequence_id
             && str_field(c, "statePhase") == "MainStart"
@@ -787,7 +832,7 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
     }) else {
         return Ok(None);
     };
-    if POOLS.iter().any(|p| !cp.get(*p).is_some_and(Value::is_array)) {
+    if POOLS.iter().any(|p| !fields.get(cp, p).is_some_and(Value::is_array)) {
         return Ok(None);
     }
     let cp_seq = i32_field(cp, "seq");
@@ -813,10 +858,10 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
         })
         .copied();
     let initial_cards: Option<Vec<Value>> = initial.and_then(|init| {
-        if POOLS.iter().all(|p| init.get(*p).is_some_and(Value::is_array)) {
+        if POOLS.iter().all(|p| fields.get(init, p).is_some_and(Value::is_array)) {
             let mut all = Vec::new();
             for p in POOLS {
-                if let Some(a) = init.get(p).and_then(Value::as_array) {
+                if let Some(a) = fields.get(init, p).and_then(Value::as_array) {
                     all.extend(a.iter().cloned());
                 }
             }
@@ -859,7 +904,7 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
     let mut support_upgrades: HashMap<String, SupportLayer> = HashMap::new();
     for i in 0..opening.len() {
         let before = opening[i];
-        if let Some(hand) = before.get("hand").and_then(Value::as_array) {
+        if let Some(hand) = fields.get(before, "hand").and_then(Value::as_array) {
             support_upgrades.retain(|guid, layer| {
                 if let Some(cur) = hand.iter().find(|c| str_field(c, "guid") == guid) {
                     let up = i32_field(cur, "upgradeCount");
@@ -891,10 +936,10 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
         if support_ids_val.is_empty() {
             continue;
         }
-        let Some(b_hand) = before.get("hand").and_then(Value::as_array) else {
+        let Some(b_hand) = fields.get(before, "hand").and_then(Value::as_array) else {
             continue;
         };
-        let Some(a_hand) = after.get("hand").and_then(Value::as_array) else {
+        let Some(a_hand) = fields.get(after, "hand").and_then(Value::as_array) else {
             continue;
         };
         let s_ids: Vec<String> = support_ids_val
@@ -975,7 +1020,7 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
     }
 
     let map_pool = |pool_name: &str| -> Vec<Value> {
-        cp.get(pool_name)
+        fields.get(cp, pool_name)
             .and_then(Value::as_array)
             .map(|xs| {
                 xs.iter()
@@ -1028,7 +1073,7 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
         {
             continue;
         }
-        let Some(statuses) = before.get("statusEffects").and_then(Value::as_array) else {
+        let Some(statuses) = fields.get(before, "statusEffects").and_then(Value::as_array) else {
             continue;
         };
         for (field, phase) in [
@@ -1056,7 +1101,7 @@ pub fn replay_start_state(exam: &ExamRecord, sequence_id: &str) -> R<Option<Valu
         }
     }
 
-    let status_effects = cp.get("statusEffects").and_then(Value::as_array).map(|arr| {
+    let status_effects = fields.get(cp, "statusEffects").and_then(Value::as_array).map(|arr| {
         Value::Array(
             arr.iter()
                 .map(|st| {
@@ -1672,6 +1717,12 @@ pub fn check_replay_evidence(
     log: &Value,
     post_pop: &HashMap<String, Value>,
 ) -> Vec<String> {
+    check_evidence_with(exam, log, post_pop, &CheckpointFields::PLAIN)
+}
+
+pub(crate) fn check_evidence_with(
+    exam: &ExamRecord, log: &Value, post_pop: &HashMap<String, Value>, fields: &CheckpointFields,
+) -> Vec<String> {
     let mut missing = Vec::new();
     let seq_id = str_field(log, "sequenceId");
     if !exam.identity_native || exam.exam_id.is_none() {
@@ -1702,7 +1753,7 @@ pub fn check_replay_evidence(
             }
         }
         for p in POOLS {
-            if !st.get(p).is_some_and(Value::is_array) {
+            if !fields.get(st, p).is_some_and(Value::is_array) {
                 missing.push(format!("MainStart.{p}"));
             }
         }

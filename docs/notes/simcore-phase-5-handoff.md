@@ -8,7 +8,7 @@
 
 ## 1. Summary of Changes
 
-Phase 5 completes the Option C `SimCore` unification, deleting all duplicate legacy rule executors, promoting `sim/` with domain-split execution modules, optimizing the `FastEngine` rollout hot path, and signing off every Section 6 Definition of Done gate:
+Phase 5 retired the duplicate executors and split `sim/` by domain. The matrix below records the historical measurements; it is not a sign-off against the current tree or a paired pre-migration baseline.
 
 1. **Retired All 6 Duplicate Legacy Rule Executors (~8,729 LOC Deleted)**:
    - Deleted `crates/engine-core/src/{turn,effects,enchants,gauges,pools,growth}.rs` and legacy TLS select hooks (`SILENT_REPLAY`, `implicit_hosted_pick`, `sample_select_live`, `is_deck_hold_select`, `pick_online_auto_deck_hold`, `select_effect_tag`, `select_candidate_code`, `select_stop_code`) in `search.rs`, legacy `endgame::capture` in `search/endgame.rs`, and unused legacy selector fields in `model.rs`.
@@ -37,7 +37,7 @@ Phase 5 completes the Option C `SimCore` unification, deleting all duplicate leg
 
 ---
 
-## 2. Final Section 6 Definition of Done Verification Matrix
+## 2. Historical Phase 5 measurements
 
 All measurements taken on the 16C/24T reference machine (Intel Core i7-13700HX, Windows x64, `--release`).
 
@@ -45,17 +45,32 @@ All measurements taken on the 16C/24T reference machine (Intel Core i7-13700HX, 
 |---|---|---|---|---|
 | **1** | Workspace release build & unit tests | 100% pass, **0 warnings** | **152/152 PASS** (`engine-core` 88, `engine-bench` 53, `engine-corpus` 6, `engine-cli` 5), **0 compiler warnings** | **PASS** |
 | **2a** | Strict audit (`data/review-compact.gkc`, 24T) | **571/571 clean EXACT**, ≥ 250 cap/s | **571/571 clean EXACT** (`2.27 s`, **251.5 cap/s**) | **PASS** |
-| **2b** | Strict audit (`data/examcapture-full.gkc`, 24T) | **22,845/22,845 clean EXACT** | **22,845/22,845 clean EXACT** (`179.32 s`, **127.4 cap/s**, +8.8% vs pre-unification 117.1 cap/s) | **PASS** |
+| **2b** | Strict audit (`data/examcapture-full.gkc`, 24T) | **22,845/22,845 clean EXACT**, ≥ 250 cap/s | **22,845/22,845 clean EXACT** (`179.32 s`, **127.4 cap/s**) | Fidelity **PASS**; throughput **FAIL** |
 | **3a** | `FastState` L1 guardrail | `<= 7,168 B` | **`6,672 B`** (mean 6-archetype HIF active copy **`2.56 KiB`**) | **PASS** |
 | **3b** | Pure Rollout 1T / 24T (`FastEngine`, 6 HIF 2nd half) | ≥ **1.30 M** / ≥ **18.0 M** act/s | **1.47 M act/s (1T)** / **19.60 M act/s (24T)** (+13.4% / +8.9% above target) | **PASS** |
 | **3c** | GNRPA 1T / 24T (500 ms avg, 6 HIF archetypes) | ≥ **1.20 M** / ≥ **16.0 M** act/s | **1.61 M act/s (1T)** / **19.57 M act/s (24T)** (+34.0% / +22.3% above target) | **PASS** |
 | **3d** | Endgame Exact DFS (16T, last 2 turns) | ≥ **4.50 M** nodes/s | **13.35 M nodes/s**, 4/6 proven (**2.97×** target) | **PASS** |
 | **3e** | CLI `gakumas bench` (8 openings, 24T `fork+line`) | — | **2.97 M (1T) / 15.02 M (24T) act/s** (**15.2×** vs pre-unification 985K act/s) | **PASS** |
-| **4a** | Dev-60 `seedlock-fast` (`-b 500 -j 24`, full 60 eps) | ≥ baseline, 0 errors/illegal | **60/60 finished, 0 err/illegal**, **1.80B rollouts**, mean **`1,038,864`** vs `756,062` (+37.4%), `geo_vs_base = 1.2964 ± 0.0529` (**54W/2T/4L**), `geo_vs_oracle = 2.1442 ± 0.1487` (**59W/0T/1L**) | **PASS** |
-| **4b** | Dev-60 `ismcts` (`gknet-v3`, `-b 300 -j 24`, full 60 eps) | ≥ baseline, 0 errors/illegal | **60/60 finished, 0 err/illegal**, **794.8M rollouts**, mean **`467,710`** vs `406,252` (+15.1%), `geo_vs_base = 1.0368 ± 0.0509` (30W/1T/29L), `geo_vs_oracle = 1.0605 ± 0.0675` (**35W/0T/25L**) | **PASS** |
-| **4c** | Dev-60 `nn` (`gknet-v2` & `gknet-v3`, full 60 eps) | ≥ baseline, 0 errors/illegal | `gknet-v2`: **60/60**, mean **`274,797`** vs `274,414` (52/60 exact ties, `p50=0.3ms`); `gknet-v3`: **60/60**, mean **`299,853`**, `geo_vs_oracle = 0.6918 ± 0.0425`, `p50=0.4ms` | **PASS** |
+| **4a** | Dev-60 `seedlock-fast` (`-b 500 -j 24`) | ≥ pre-migration `geo_vs_oracle`, 0 errors/illegal | 60/60 finished, `geo_vs_oracle = 2.1442`. Historical comparison used an earlier solver version. | Not a paired pre-migration check |
+| **4b** | Dev-60 `ismcts` (`gknet-v3`, `-b 300 -j 24`) | ≥ pre-migration `geo_vs_oracle`, 0 errors/illegal | 60/60 finished, `geo_vs_oracle = 1.0605`. Historical comparison used an earlier solver version. | Not a paired pre-migration check |
+| **4c** | Dev-60 `nn` (`gknet-v2` and `gknet-v3`) | ≥ pre-migration `geo_vs_oracle` | `dc947d8`: **0.6834 / 0.6918** (v2/v3); `015c753`, same cases, models and oracle: **0.6878 / 0.7007**. | Historical **FAIL** |
 | **4d** | `gkbench trace-check` (PLAN1 / PLAN2 / PLAN3) | 0 failures, 0 `SELECT_REQUIRED` | **PASS** on `AS-23D5RE8A#0` (`24,064`, 21 steps), `AS-K46XXQEY#0` (`3,717,195`, 33 steps), `AS-4JS37VD8#0` (`3,128,299`, 39 steps, 3 interactive Selects verified) | **PASS** |
 | **5** | Single source of truth | Only `SimCore` executor retained | All 6 legacy rule executors deleted; 100% of audit, search, NN, FFI, CLI, and `Engine` wire sessions run on `SimCore<O, S>` | **PASS** |
+
+### Acceptance against the pre-migration engine (`015c753`)
+
+`cargo test --release --workspace`: 188 passed, 0 failed, 2 ignored by default, no compiler warnings. Running `fast_differential` with `--include-ignored` also passed: 571 captures and 24 HIF boards matched the independent legacy menus, selections, scores, RNG and ordered physical piles across 10,223 actions.
+
+`gkbench trace-check` matched all 60 historical traces (1,896 steps, 30 Selects). `gkbench replay-check` matched score, block and stamina on all 84 commands from three public hosted replays, with no command errors. Both strict archives were `clean EXACT`; throughput and state size are reported in the [benchmark table](../../README.md#引擎架构与性能实测).
+
+Paired `bench/dev60.json` by `(id, slot, seed)`, using the same master, model and `oracle-core.jsonl` (SHA-256 `e56f12003a77be2b846b8280761ff2708ba227430bec5084270c57fe421a3f03`). All four runs finished 60/60 with zero errors or illegal actions. Timed searches can vary between runs.
+
+| Mode | `015c753` geo vs oracle | Corrected geo vs oracle | Paired W/T/L |
+|---|---:|---:|---:|
+| `seedlock-fast`, 500 ms, 24T | 2.0296 | 2.1340 | 38/6/16 |
+| `ismcts`, GKNet v3, 300 ms, 24T | 1.0447 | 1.0857 | 34/1/25 |
+| `nn`, GKNet v2 | 0.6878 | 0.6878 | 0/60/0 |
+| `nn`, GKNet v3 | 0.7007 | 0.7007 | 0/60/0 |
 
 ---
 
@@ -66,4 +81,4 @@ All measurements taken on the 16C/24T reference machine (Intel Core i7-13700HX, 
 - **Phase 2 (`a393f66`)**: `SimCore<O, S>`, `SimObserver`, `SelectDriver`, direct JSON bootstrap, and 22,845/22,845 strict audit on `SimCore`.
 - **Phase 3 (`a6f9d46`)**: Search solvers (`endgame`, `ismcts`, `strata`, `route`, `chokudai`, `waypoints`, `drink_timing`, `belief`), `GKNet` dense lookup, `engine-ffi`, and `gakumas bench` migrated to `SimCore`.
 - **Phase 4 (`59f3427`)**: `WireOverlay` and `SimCore`-backed `Engine` execution facade (`wire.rs`).
-- **Phase 5 (this commit)**: Legacy rule executors deleted, `fast/` promoted to `sim/` with 9-file `sim/exec/` split, hot-path rollout optimization, documentation updated, and full Section 6 DoD verified.
+- **Phase 5**: Legacy rule executors deleted, `fast/` promoted to `sim/` with a domain-split `sim/exec/`, hot-path optimization and historical benchmark results.
