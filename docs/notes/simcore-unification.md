@@ -1,6 +1,6 @@
 # `SimCore<O, S>` 单内核统一：终版架构总结与验收报告
 
-> **状态**：**已完成并全部通过 DoD 验收**（实施计划见 [simcore-unification-plan.md](simcore-unification-plan.md)）  
+> **状态**：**已完成并全部通过 DoD 验收**（发布版本：**`v0.5.0`**，实施计划见 [simcore-unification-plan.md](simcore-unification-plan.md)）  
 > **最终交付提交**：`b16b477`..`bda3ae2`（黄金对照基线：`015c753`）  
 > **参考环境**：Windows x64、16C / 24T Intel CPU、Rust `--release`（`lto = "thin"`, `codegen-units = 1`, `-C target-cpu=native`）
 
