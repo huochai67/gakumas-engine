@@ -1,5 +1,7 @@
 # 方案 C 实施方案：单内核 `SimCore<O>` + 零成本 `Observer` 外壳统一架构
 
+> **文档状态（历史实施蓝图）**：本方案已于提交 `b16b477`..`bda3ae2`（Phase 0–5 + 终版加固）全部实施完成并通过 DoD 验收。下文保留立项时的基线盘点与设计规划，终版架构、模块布局与验收实测请直接查阅 [simcore-unification.md](simcore-unification.md)。
+
 > 目标：在不损失 **22,845 局全量实机严格回放审计保真度** 且不回退 **`FastEngine`（18.6M act/s / 24T）L1 级吞吐** 的前提下，彻底消除 `Engine`（~15.7k 行）与 `FastEngine`（~8.5k 行）两套平行规则实现，让 `seedlock-fast`、`ismcts`、`endgame`、`GKNet` 与 `engine-ffi` 全链路共享唯一规则真相内核。
 
 ---

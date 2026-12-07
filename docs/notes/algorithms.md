@@ -104,3 +104,11 @@
 - **线上 Hosted Formal Core-120 × 2（240 局，`sees=screen`, `-b 300 -j 24`）**：
   - **`652,021` Mean / `0.454` Geo（总榜 `#4`，`240/240`, `0/0` Err/Ov，本地 `p50 = 364.6 ms` / `max = 530.9 ms`）**；
   - 同题同种 240 局较原主力 `public-tree`（`615,067`）提升 **`+36,954 (+6.01%)`、`Geo = 1.0260×`、`124W-112L-4T`**（其中 `full_power` **`+22.0% / Geo 1.216×`**、`review` **`+19.8%`**、`stance` **`+9.1% / Geo 1.056×`**），较 `nn-hybrid` 提升 **`+77,212 (+13.43%)`、`Geo = 1.0706×`、`143W-95L-2T`**；全工作区 **294 项单元测试零警告通过**，`review.gkc` **571/571 EXACT PASS**。
+
+### `v0.4.0` – `SimCore<O, S>` 单内核统一与搜索加速（`490aaf2` → `bda3ae2`）
+- **仓库收口与边界加固（`v0.4.0` `490aaf2`、`v0.4.1` `f0083e3`）**：精简收敛至 `seedlock-fast`、`ismcts`、`nn` 三条路线与 `engine-ffi` 动态库，修复支付回调手牌移除、搜索与归档边界问题。
+- **`SimCore<O, S>` 单内核统一（`015c753` → `b16b477..bda3ae2`）**：将 `seedlock-fast`、`ismcts`、`endgame`、`GKNet`、`engine-ffi` 与严格审计全面统一到单一零分配内核 `crates/engine-core/src/sim/`，退役全部 6 个旧规则执行器（详情与验收见 [simcore-unification.md](simcore-unification.md)）。
+- **配对 Dev-60 纯引擎收益（`015c753` 旧 `Engine` vs `bda3ae2` `SimCore`，相同求解器、预算与 `oracle-core.jsonl`，`-j 24`）**：
+  - **`seedlock-fast`（`-b 500`）**：`geo_vs_oracle` 由 `2.0296` 提升至 **`2.1340`（`+5.14%`，配对 `38W-16L-6T`）**，算术均分 `978.7k → ~1,038.9k`（`+6.15%`），60 局总 Rollout 算力 `208.5M → ~1.80B`（**~8.6×**）；
+  - **`ismcts` + `GKNet-v3`（`-b 300`）**：`geo_vs_oracle` 由 `1.0447` 提升至 **`1.0857`（`+3.92%`，配对 `34W-25L-1T`）**；
+  - **`nn`（`GKNet-v2` / `GKNet-v3`）**：`0.6878` / `0.7007`（**60/60 逐局完全一致**，`p50 = 0.4 ms`）。

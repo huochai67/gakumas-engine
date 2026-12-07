@@ -44,7 +44,7 @@ flowchart LR
 
 ### 1.2 阶段 1：预锁开局与选项价值保护（`belief::choose`）
 
-在 PRNG 种子尚未唯一确认前（通常是 T1，大池题目为 T1–T2），程序通过多世界配对采样在 `1,000 ms` 内为公开根动作定价（[policy.rs](file:///E:/code/gakumas-engine/crates/engine-bench/src/policy.rs), [search.rs](file:///E:/code/gakumas-engine/crates/engine-core/src/search.rs)）：
+在 PRNG 种子尚未唯一确认前（通常是 T1，大池题目为 T1–T2），程序通过多世界配对采样在 `1,000 ms` 内为公开根动作定价（[policy.rs](../../crates/engine-bench/src/policy.rs), [search.rs](../../crates/engine-core/src/search.rs)）：
 
 - **Master 驱动的 `belief_confirm_mult` 选项价值保护**：
   - 不硬编码任何饮料 ID，遍历 `Master::consumable_effect_views` 自动分类：
@@ -57,7 +57,7 @@ flowchart LR
 
 ### 1.3 阶段 2：100% 声音（Sound）的 Proven-Strip 预过滤与零分配锁种
 
-面对首回合后仍有 **65 万 ~ 377 万** 候选种子的高难度开局（如 `AS-9CXZJCME`、`AS-G9JK36BF`、`AS-QTGKN7AK`、`AS-AXME8QK2`），我们通过两级引擎协同机制实现极速锁种（[seedlock.rs](file:///E:/code/gakumas-engine/crates/engine-bench/src/seedlock.rs), [context.rs](file:///E:/code/gakumas-engine/crates/engine-core/src/context.rs)）：
+面对首回合后仍有 **65 万 ~ 377 万** 候选种子的高难度开局（如 `AS-9CXZJCME`、`AS-G9JK36BF`、`AS-QTGKN7AK`、`AS-AXME8QK2`），我们通过两级引擎协同机制实现极速锁种（[seedlock.rs](../../crates/engine-bench/src/seedlock.rs), [context.rs](../../crates/engine-core/src/context.rs)）：
 
 1. **1 字节 `Context::deck_audit` + Proven-Strip 预过滤**：
    - 引擎零开销记录每步是否发生非牌顶摸牌、额外随机消耗或抽牌后手牌变动；只要历史全部为纯顶抽，即可从 `obs` 新增手牌数学严格推导初始洗牌队列切片，用纯算术模拟 Fisher-Yates 下标过滤（`AS-9CXZJCME` `377 万 → 1,592` 仅 `19.6 ms`，从失锁变为 **T2 锁种**）。
@@ -69,7 +69,7 @@ flowchart LR
 
 ### 1.4 阶段 3 & 4：正交双岛 `12 + 12`（无偏 vs 延迟饮料）+ 深层 L3/L4 + L2 饮料日历（`route.rs`）
 
-锁种后问题转化为完全确定性、高耦合的 35–65 步组合优化问题。纯单岛搜索极易在早盘落入「T2 把所有饮料一口气喝光、换取随机 rollout 短期虚高」的局部陷阱（`PLAN3` 指针/全力与部分 `review` 局尤为严重）。为此我们在 [route.rs](file:///E:/code/gakumas-engine/crates/engine-core/src/search/route.rs) 中构建了 **正交双岛 `12 + 12` 混合专家架构**：
+锁种后问题转化为完全确定性、高耦合的 35–65 步组合优化问题。纯单岛搜索极易在早盘落入「T2 把所有饮料一口气喝光、换取随机 rollout 短期虚高」的局部陷阱（`PLAN3` 指针/全力与部分 `review` 局尤为严重）。为此我们在 [route.rs](../../crates/engine-core/src/search/route.rs) 中构建了 **正交双岛 `12 + 12` 混合专家架构**：
 
 1. **双岛正交分工（`GROUPS = 2`，各自维护独立 `elite` 与 `global_best_scores`，最终按严格重放终端分择优）**：
    - **Island 0（主岛 / 热修岛，12 线程）**：
@@ -88,7 +88,7 @@ flowchart LR
    - `local_ti == 1, 9`：**跨回合泛化 GNRPA + 多窗 LNS `repair`**；
    - `local_ti == 5`：**`turn_race` 回合边界 6-Root 赛跑道**；
    - `local_ti == 6, 7`：**2× `waypoints` 路标重接道**。
-3. **不可逆早期饮料的局内 `1.2 s` 复核（[seedlock.rs](file:///E:/code/gakumas-engine/crates/engine-bench/src/seedlock.rs)）**：
+3. **不可逆早期饮料的局内 `1.2 s` 复核（[seedlock.rs](../../crates/engine-bench/src/seedlock.rs)）**：
    - 常规同回合后续步骤以 `0 ms` 复用缓存（保持本地 `p50 = 0.9 ms`）；
    - 但若同回合下一步缓存动作是**不可逆的早中期喝饮料（`action < -1 && rem_turns >= 4`）**，则**拒绝盲目 `1 ms` 执行**，而是触发一次 `~1.2 s` 的双岛复核（Island 0 精修喝饮料线，Island 1 禁用该饮料并用延迟饮料偏置挑战），直接杜绝了 `v8` 在 `AS-WNK6ARRZ#1` / `AS-BZXB28YJ#1` 等局中 1ms 连续烧光饮料导致崩盘数百万分的痛点！
 
@@ -96,7 +96,7 @@ flowchart LR
 
 ### 1.5 阶段 5：零分配并行对称剪枝尾局精确求解（`endgame::solve`）
 
-在考试末段（`rem <= 3`），[endgame.rs](file:///E:/code/gakumas-engine/crates/engine-core/src/search/endgame.rs) 启动 24 线程并行精确 DFS：
+在考试末段（`rem <= 3`），[endgame.rs](../../crates/engine-core/src/search/endgame.rs) 启动 24 线程并行精确 DFS：
 
 - **可复用棋盘池 `Walk::boards` + `clone_from`**：消除每个 DFS 节点的 `Engine` 堆分配；
 - **等价手牌/饮料对称剪枝（`Card::is_equivalent_for_play`）** + **深度 2–3 前沿任务切分** + 每线程 `detach_for_thread()`；
@@ -106,7 +106,7 @@ flowchart LR
 
 ### 1.6 纯算法耗时预算管家 & 代理 RTT 免疫（`policy.rs` & `hosted.rs`）
 
-在 `v7` 线上评测中，因出口切换至高延迟代理（单步 RTT `438 ms`，单局纯网络等待 `15.2 s`），旧版「用 `30s` 墙钟减去网络时间」的公式把 `v7` 饿死到仅剩 `11.4 s` 计算时间。我们在 [policy.rs](file:///E:/code/gakumas-engine/crates/engine-bench/src/policy.rs) 与 [hosted.rs](file:///E:/code/gakumas-engine/crates/engine-bench/src/hosted.rs) 中进行了彻底重构：
+在 `v7` 线上评测中，因出口切换至高延迟代理（单步 RTT `438 ms`，单局纯网络等待 `15.2 s`），旧版「用 `30s` 墙钟减去网络时间」的公式把 `v7` 饿死到仅剩 `11.4 s` 计算时间。我们在 [policy.rs](../../crates/engine-bench/src/policy.rs) 与 [hosted.rs](../../crates/engine-bench/src/hosted.rs) 中进行了彻底重构：
 
 1. **纯计算时间会计（`used_ms = (wall_ms - wire_total_ms).max(compute_ms)`）**：
    - 在 `ObsTracker` 中累加真实网络往返 `wire_total_ms`（含 `open_request_ms` 与每步 `step_request_ms`）以及精确的 `decide_action` 耗时 `compute_ms`；
@@ -115,7 +115,7 @@ flowchart LR
 2. **精确前重后精分配（`pre_tail = turns_left - 3`）**：
    - 首锁授予 **`7,500 ms`**（`first_lock_spent` 防重锚二次首锁）；
    - 局中按 `pre_tail = turns_left - 3` 精确平摊至 `rem == 3` 之前（`T2–T5` 权重 `1.25×` 最高 `3.2 s`，`T6+` 权重 `1.08×` 最高 `2.4 s`），并恒定保留 `2,300 ms` 尾局精确 DFS 储备（`rem == 2` 上限 `1,800 ms`，若未穷举仍为 `rem == 1` 留足 `≥ 500 ms`）。
-3. **Hosted 客户端自动代理支持**：[hosted.rs](file:///E:/code/gakumas-engine/crates/engine-bench/src/hosted.rs) 自动识别 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` 环境变量配置 `ureq::Proxy`。
+3. **Hosted 客户端自动代理支持**：[hosted.rs](../../crates/engine-bench/src/hosted.rs) 自动识别 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` 环境变量配置 `ureq::Proxy`。
 
 ---
 

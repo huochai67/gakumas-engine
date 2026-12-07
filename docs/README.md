@@ -1,13 +1,17 @@
 # 文档索引
 
-## 一、算法路线与版本日志（`docs/notes/`）
+## 一、引擎架构与演进（`docs/notes/`）
 
-- [notes/algorithms.md](notes/algorithms.md)：主线五大固化算法路线、署名归属（Astra / Neon）、标准复现命令、本地 Dev-60 五路线评测对照与 `v0 → v26+` 版本迭代日志。
-- [notes/seedlock-fast-v10.md](notes/seedlock-fast-v10.md)：**`v0.3.0` 发布版（`seedlock-fast v10.0` / 线上 `gakumas-engine-seedlock-v9`）**完整技术交接文档——正交双岛延迟饮料 L3/L4、L2 饮料日历、早期饮料局内复核、纯算法耗时预算管家、三代 100% 逐比特无损引擎优化、淘汰实验复盘与本地/线上全版本对照（完整中间研究提交归档于 `archive/seed-lock-v10`）。
-- [notes/fast-engine-review-563441d.md](notes/fast-engine-review-563441d.md)：`563441d` 的 FastEngine 与 GNRPA 静态审核：克隆安全、路线重放、规则偏差及修复验收。
-- [notes/simcore-unification-plan.md](notes/simcore-unification-plan.md)：`SimCore<O, S>` 单内核架构、六阶段路线和验收门禁。各阶段历史记录：[Phase 0](notes/simcore-phase-0-handoff.md) / [Phase 1](notes/simcore-phase-1-handoff.md) / [Phase 2](notes/simcore-phase-2-handoff.md) / [Phase 3](notes/simcore-phase-3-handoff.md) / [Phase 4](notes/simcore-phase-4-handoff.md) / [Phase 5](notes/simcore-phase-5-handoff.md)。[复现命令与性能实测](../README.md#引擎架构与性能实测)。
+- [notes/simcore-unification.md](notes/simcore-unification.md)：**`SimCore<O, S>` 单内核统一终版总结与验收报告**——模块布局、冷热分离（`FastState` + `OverflowState` + `WireOverlay`）、Phase 0–5 提交链路、DoD 全量验收矩阵、`SimCore::step()` vs `Engine::step()` 与 C++ `GKMSMainWheel` 吞吐对比，以及配对 Dev-60 收益。
+- [notes/simcore-unification-plan.md](notes/simcore-unification-plan.md)：方案 C 立项蓝图（历史设计规划与六阶段验收门禁定义；已于 `b16b477..bda3ae2` 全部实施完成）。
+- [notes/fast-engine-review-563441d.md](notes/fast-engine-review-563441d.md)：针对早期提交 `563441d` 的 FastEngine 与 GNRPA 历史静态代码审查（所列 R1–R12 已在 `894edf1` / `015c753` 修复，现归档留存）。
 
-## 二、游戏底层机制与规则审计参考（`docs/reference/`）
+## 二、求解算法与版本日志（`docs/notes/`）
+
+- [notes/algorithms.md](notes/algorithms.md)：主线保留求解路线（`seedlock-fast` / `ismcts` / `nn`）、署名归属（Astra / Neon）、标准复现命令、历史五路线对照与 `v0 → SimCore` 完整版本迭代日志。
+- [notes/seedlock-fast-v10.md](notes/seedlock-fast-v10.md)：`seedlock-fast v10.0`（`v0.3.0` / 线上 `gakumas-engine-seedlock-v9`）完整技术交接文档——正交双岛延迟饮料 L3/L4、L2 饮料日历、早期饮料局内复核、纯算法耗时预算管家、三代逐比特无损优化与淘汰实验复盘（完整中间研究提交归档于 `archive/seed-lock-v10`）。
+
+## 三、游戏底层机制与规则审计参考（`docs/reference/`）
 
 以下文档记录仿真引擎底层数值、PRNG、回合状态机与效果执行语义的核对依据：
 

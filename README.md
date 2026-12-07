@@ -14,12 +14,14 @@ gakumas-engine/
 │   └── gakumas_engine.h        # C ABI 头文件 (ge_*)
 ├── docs/
 │   ├── README.md               # 文档索引
-│   ├── notes/                  # 固化算法路线与版本迭代日志
+│   ├── notes/                  # 引擎架构总结、求解算法路线与版本迭代日志
 │   └── reference/              # 游戏底层机制与规则审计参考
 ├── bench/
 │   └── dev60.json              # Dev-60 固定用例与种子清单（60 局，不含外部题干数据）
 ├── scripts/
-│   └── gkbench_watch.py        # 评测查询、成绩对比与回放辅助脚本
+│   ├── bench_simcore.ps1       # SimCore 六流派核心基准一键脚本
+│   ├── gkbench_watch.py        # 评测查询、成绩对比与回放辅助脚本
+│   └── train_gknet.py          # GKNet 训练与导出脚本
 └── crates/
     ├── engine-core/            # 单内核 SimCore<O, S> 考试状态机（sim/ + wire 兼容门面）、MasterPack (.gkmp)、GKNet 推理、Seedlock/ISMCTS/GNRPA/Exact-DFS 求解器
     ├── engine-corpus/          # .gkc Zstd 语料容器、ProduceHistory protobuf 解码、开局提取与严格审计（直连 SimCore<AuditObserver, HistoryReplaySelect>）
@@ -128,36 +130,37 @@ cargo test --release -p engine-bench --test fast_differential fast_diff_full_571
 
 ## 引擎架构与性能实测
 
-规则执行集中在 **`SimCore<O, S>`**（`crates/engine-core/src/sim/`）。搜索使用 `FastEngine = SimCore<NoopObserver, AutoSelect>`；常见棋盘使用内联存储，越过内联容量后使用 `OverflowState`。`Engine` 和 C ABI 保留同一份命令边界状态与无损线协议投影；`ge_state`、`ge_command` 不从开局重新播放动作。
+规则执行集中在单一内核 **`SimCore<O, S>`**（`crates/engine-core/src/sim/`）。搜索使用 `FastEngine = SimCore<NoopObserver, AutoSelect>`；常见棋盘使用内联存储（`FastState = 7,112 B <= 7,168 B` 静态护栏），越过内联容量后自动切入冷态 `OverflowState`。`Engine`（`wire.rs`）和 C ABI 保留同一份命令边界状态与无损 `WireOverlay` 线协议投影，`ge_state` / `ge_command` 不从开局重新播放动作。
 
-严格审计和六流派热核基准在 Windows x64、16 核 / 24 线程、Rust release 下测得。规则回归使用迁移前 `015c753` 生成的逐步轨迹作独立对照；指标口径见[验收门禁](docs/notes/simcore-unification-plan.md)。
+以下数据在 Windows x64、16 核 / 24 线程、Rust `--release` 下测得；规则回归以迁移前 `015c753` 生成的独立逐步轨迹作对照。完整验收矩阵与对标数据见 [SimCore 统一总结报告](docs/notes/simcore-unification.md)。
 
 ### 语料存储与严格审计（实机采集样本池）
 
 | 样本池 / 指标 | 实测结果 |
 |---|---|
-| 规则包 `.gkmp` | **0.25 MiB**（冷加载 ~50–79 ms） |
+| 规则包 `.gkmp` | **0.25 MiB**（冷加载 ~50–81 ms） |
 | 全量 22,845 条无损归档（`examcapture-full.gkc`） | 原始 **91,466.26 MiB（~89.3 GiB）→ 715.59 MiB（127.8×）**，索引冷开 **51.3 ms** |
-| 全量 22,845 条严格审计（`-j 24`） | **`22,845 / 22,845 clean EXACT`**，**54.18 s，421.7 cap/s** |
-| 571 条精简归档（`.gkc --compact`，`-j 24`） | **`571 / 571 clean EXACT`**，**0.65 s，881.2 cap/s**（11.47 MiB） |
+| 全量 22,845 条严格审计（`-j 24`） | **`22,845 / 22,845 clean EXACT`**，**54.37 s，420.2 cap/s**（较迁移前提速 **3.59×**） |
+| 571 条精简归档（`.gkc --compact`，`-j 24`） | **`571 / 571 clean EXACT`**，**0.66 s，863.8 cap/s**（11.47 MiB） |
 | 571 条纯净开局包 `.gko` | **0.64 MiB**（3.46 s 提取，0 跳过） |
 
-### `SimCore` 核心吞吐基准（`scripts/bench_simcore.ps1`，6 大流派 HIF 本战下半场）
+### `SimCore` 核心吞吐基准（6 大流派 HIF）
 
 | 基准项 | 1T | 24T / 16T | 备注 |
 |---|---:|---:|---|
-| 纯 Rollout（`FastEngine`） | **1.49 M act/s** | **20.69 M act/s**（24T） | `FastState = 7,112 B`，平均活跃拷贝 `2.72 KiB` |
-| GNRPA（500 ms/局均值） | **1.64 M act/s** | **20.54 M act/s**（24T） | 常规菜单复用内联缓冲，超出内联容量仍枚举全部动作 |
-| 尾局精确 DFS（末 2 回合） | — | **13.08 M nodes/s**（16T） | 128-bit 语义 `ExactTt`，4/6 完证 |
+| `SimCore::step()` 全程 `reset+line`（HIF `main2`） | **2.50 M act/s**（399 ns） | **25.16 M act/s**（24T） | 较迁移前 `Engine` **18.3× (1T) / 15.7× (24T)**；`Engine` 门面亦提速至 **283k / 2.70M** |
+| 纯 Rollout（`FastEngine`，HIF 下半场） | **1.49 M act/s** | **20.62 M act/s**（24T） | `FastState = 7,112 B`，平均活跃拷贝 **2.72 KiB**（`scripts/bench_simcore.ps1`） |
+| GNRPA（500 ms/局均值，HIF 下半场） | **1.65 M act/s** | **20.14 M act/s**（24T） | 常规菜单复用内联缓冲，超出内联容量自动溢出枚举全部动作 |
+| 尾局精确 DFS（末 2 回合） | — | **12.70 M nodes/s**（16T） | 128-bit 语义 `ExactTt`，4/6 完证 |
+| CLI `gakumas bench`（8 开局，`fork+step` / `fork+line`） | **2.65 M / 2.94 M** | **14.28 M / 15.46 M**（24T） | 端到端命令行基准（`data\review.gkc`） |
 
-### 迁移阶段多线程仿真吞吐（`gakumas bench` 历史值，8 开局，53,600 动作/轮）
+### Dev-60 配对算法增益（`015c753` 旧 `Engine` vs `SimCore`，相同求解器与 `oracle-core.jsonl`）
 
-| 线程数 | `fork+step` (act/s) | `fork+line` (act/s) |
-|---:|---:|---:|
-| 1 | 2,658,743 | 2,969,315 |
-| 6 | 8,051,433 | 7,938,271 |
-| 12 | 13,710,544 | 11,686,216 |
-| 24 | **14,464,984** | **15,018,633** |
+| 路线 | 迁移前 `geo_vs_oracle` | 统一后 `geo_vs_oracle` | 提升 / 配对战绩 |
+|---|---:|---:|---|
+| `seedlock-fast`（`-b 500 -j 24`） | `2.0296` | **`2.1340`** | **`+5.14%`**（`38W-16L-6T`，算力 ~8.6×） |
+| `ismcts` + `GKNet-v3`（`-b 300 -j 24`） | `1.0447` | **`1.0857`** | **`+3.92%`**（`34W-25L-1T`） |
+| `nn`（`GKNet-v2` / `GKNet-v3`） | `0.6878` / `0.7007` | **`0.6878` / `0.7007`** | **60/60 逐局完全一致**（`p50 = 0.4 ms`） |
 
 ---
 
