@@ -1757,13 +1757,15 @@ fn nrpa_portfolio_rec_fast<const CTX: u8>(
     }
 }
 
-fn search_nrpa_portfolio_lane(
+#[allow(clippy::too_many_arguments)]
+fn search_nrpa_portfolio_fast_opt(
     root: &LiveSim,
-    legal: &[i32],
+    root_filter: Option<&[i32]>,
     deadline: Instant,
     prng_seed: u32,
     cfg: NrpaLaneCfg,
     warm_policy: Option<&PolicyMap>,
+    warm_fast: Option<&PortfolioFastPolicy>,
     global_best_score: &std::sync::atomic::AtomicI32,
     mut on_best: impl FnMut(&BestLine),
 ) -> (BestLine, SearchStats) {
@@ -1772,26 +1774,33 @@ fn search_nrpa_portfolio_lane(
     let max_level = cfg.level;
     let lv = max_level as usize;
     let mut arena = NrpaFastArena::new(root, max_level);
-    if let Some(wp) = warm_policy {
+    if let Some(wf) = warm_fast {
+        arena.policies[lv + 1].copy_from(wf);
+    } else if let Some(wp) = warm_policy {
         arena.policies[lv + 1].load_from_map(wp);
     }
-    let mut global_best = BestLine::empty(legal.first().copied().unwrap_or(-1));
+    let mut global_best = BestLine::empty(root_filter.and_then(|f| f.first().copied()).unwrap_or(-1));
     let mut round = 0usize;
     while Instant::now() < deadline || round == 0 {
         match cfg.ctx_mode {
             0 => nrpa_portfolio_rec_fast::<0>(
                 max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
-                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, root_filter, &mut stats,
                 global_best_score, &mut on_best, &mut arena,
             ),
             1 => nrpa_portfolio_rec_fast::<1>(
                 max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
-                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, root_filter, &mut stats,
                 global_best_score, &mut on_best, &mut arena,
             ),
-            _ => nrpa_portfolio_rec_fast::<2>(
+            2 => nrpa_portfolio_rec_fast::<2>(
                 max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
-                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, root_filter, &mut stats,
+                global_best_score, &mut on_best, &mut arena,
+            ),
+            _ => nrpa_portfolio_rec_fast::<4>(
+                max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, root_filter, &mut stats,
                 global_best_score, &mut on_best, &mut arena,
             ),
         }
@@ -1802,13 +1811,33 @@ fn search_nrpa_portfolio_lane(
         if Instant::now() >= deadline {
             break;
         }
-        // Alternate fresh cold restarts and soft-warmed restarts from this lane's best
-        arena.policies[lv + 1].clear();
+        // Alternate fresh cold (or donor-warmed) restarts and soft-warmed restarts from this lane's best
         if round % 2 == 1 && !global_best.seq.is_empty() {
+            arena.policies[lv + 1].clear();
             adapt_fast(&mut arena.policies[lv + 1], &global_best.seq, cfg.alpha * 0.6);
+        } else if let Some(wf) = warm_fast {
+            arena.policies[lv + 1].copy_from(wf);
+        } else {
+            arena.policies[lv + 1].clear();
         }
     }
     (global_best, stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_nrpa_portfolio_lane(
+    root: &LiveSim,
+    legal: &[i32],
+    deadline: Instant,
+    prng_seed: u32,
+    cfg: NrpaLaneCfg,
+    warm_policy: Option<&PolicyMap>,
+    global_best_score: &std::sync::atomic::AtomicI32,
+    on_best: impl FnMut(&BestLine),
+) -> (BestLine, SearchStats) {
+    search_nrpa_portfolio_fast_opt(
+        root, Some(legal), deadline, prng_seed, cfg, warm_policy, None, global_best_score, on_best,
+    )
 }
 
 fn search_world_gnrpa_cfg<const PHASE: bool>(

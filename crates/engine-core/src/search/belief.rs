@@ -75,7 +75,8 @@ fn discover(child: &LiveSim, mut tape: u32, inner: usize, until: Instant) -> Dis
         return Discovery { marks: [rank.score; DEPTHS], rank, suffix: Default::default(), stats };
     }
     let mut marks = [i32::MIN; DEPTHS];
-    let mut policy = PolicyMap::default();
+    let mut policy = PortfolioFastPolicy::new_boxed();
+    let mut scratch = FastPlayoutScratch::new(child);
     let segment = inner.clamp(8, 24);
     let mut champion = BestLine::empty(-1);
     let mut local = BestLine::empty(-1);
@@ -86,13 +87,18 @@ fn discover(child: &LiveSim, mut tape: u32, inner: usize, until: Instant) -> Dis
         if Instant::now() >= until { break; }
         if visit > 1 && (visit - 1) % segment == 0 {
             if local.rank > champion.rank { std::mem::swap(&mut local, &mut champion); }
-            local = BestLine::empty(-1);
+            local.rank = LineRank::MIN;
+            local.commands.clear();
+            local.seq.options.clear();
+            local.seq.ends.clear();
             policy.clear();
-            if ((visit - 1) / segment) % 2 == 1 { adapt(&mut policy, &champion.seq, 1.0); }
+            if ((visit - 1) / segment) % 2 == 1 && !champion.seq.is_empty() {
+                adapt_fast(&mut policy, &champion.seq, 1.0);
+            }
         }
         // Variable line lengths must not advance the next trial's common tape.
         let mut rng = sample_u32(&mut tape);
-        let line = if let Some(d) = dates.as_mut().filter(|_| ((visit - 1) / segment) % 2 == 0) {
+        let res = if let Some(d) = dates.as_mut().filter(|_| ((visit - 1) / segment) % 2 == 0) {
             if (visit - 1) % segment == 0 {
                 d.spread(&mut calendar_rng);
                 if ((visit - 1) / segment / 2 + first_family) % 2 == 0 {
@@ -101,14 +107,21 @@ fn discover(child: &LiveSim, mut tape: u32, inner: usize, until: Instant) -> Dis
                     let _ = d.bundle(child, &[], &mut (rng ^ 0x9e37_79b9));
                 }
             }
-            playout_with_bias::<true>(child, &policy, &mut rng, None, 1.0, &mut stats, |b, a| d.bias(b, a))
-        } else { playout_with_temp::<true>(child, &policy, &mut rng, None, 1.0, &mut stats) };
+            playout_fast_with_extra::<4>(child, &policy, &mut rng, None, 1.0, |b, a| d.bias(b, a), &mut stats, &mut scratch)
+        } else {
+            playout_portfolio_fast::<4>(child, &policy, &mut rng, None, 1.0, 0.0, &mut stats, &mut scratch)
+        };
         // Live choices are drawn within the prompt's bounds. The engine's strict
         // queue additionally forbids repeated indexes in a multi-pick.
-        if line.rank > local.rank && line.commands.iter().flat_map(|c| &c.selects)
-            .all(|p| p.windows(2).all(|w| w[0] < w[1])) { local = line; }
+        if let Some((rank, first_act)) = res {
+            if rank > local.rank && scratch.commands.iter().flat_map(|c| &c.selects)
+                .all(|p| p.windows(2).all(|w| w[0] < w[1]))
+            {
+                local.copy_from_scratch(rank, first_act, &scratch);
+            }
+        }
         if visit.is_power_of_two() { marks[visit.trailing_zeros() as usize] = local.rank.max(champion.rank).score; }
-        if !local.seq.is_empty() { adapt(&mut policy, &local.seq, 1.0); }
+        if !local.seq.is_empty() { adapt_fast(&mut policy, &local.seq, 1.0); }
     }
     if local.rank > champion.rank { champion = local; }
     Discovery { marks, rank: champion.rank, suffix: champion.seq, stats }
@@ -122,7 +135,7 @@ fn matched_depth(row: &[Option<Discovery>]) -> Option<usize> {
 struct Price { score: i32, warm: SearchStats, route_rollouts: u64 }
 
 #[allow(clippy::too_many_arguments)]
-fn confirm(child: &mut LiveSim, seed: u32, shared: Option<&PolicyMap>, deadline: Instant,
+fn confirm(child: &mut LiveSim, seed: u32, shared: Option<&PortfolioFastPolicy>, deadline: Instant,
     level: u8, inner: usize, nn: Option<&NnGuidance<'_>>, hold: Option<usize>) -> Option<Price> {
     if child.is_finished() {
         return Some(Price { score: child.score_of(), warm: SearchStats { rollouts: 0, steps: 1 }, route_rollouts: 0 });
@@ -131,8 +144,19 @@ fn confirm(child: &mut LiveSim, seed: u32, shared: Option<&PolicyMap>, deadline:
     if now >= deadline { return None; }
     let mut legal = Vec::with_capacity(12);
     legal_actions_into_sim(child, &mut legal);
-    let (line, mut warm) = search_world_gnrpa_cfg::<true>(child, seed, now + (deadline - now) / 3,
-        1, inner.clamp(6, 16), 1.0, None, shared);
+    let cfg = NrpaLaneCfg {
+        level: 1,
+        n_iter: inner.clamp(6, 16),
+        stab: 1,
+        alpha: 1.0,
+        ctx_mode: 4, // phase context (move_context_sim::<true>)
+        bias_scale: 1.0,
+        drink_hold_bias: 0.0,
+    };
+    let dummy = std::sync::atomic::AtomicI32::new(i32::MAX);
+    let (line, mut warm) = search_nrpa_portfolio_fast_opt(
+        child, None, now + (deadline - now) / 3, seed, cfg, None, shared, &dummy, |_| {},
+    );
     warm.steps += 1;
     let ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
     if ms > 0 {
@@ -223,8 +247,8 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
             // One transferable hypothesis per training world. Do not blur incompatible combos
             // into a single mean policy. Every finalist receives the same donor on each new deal.
             let best = row.iter_mut().flatten().max_by_key(|x| x.rank).unwrap();
-            let mut policy = PolicyMap::default();
-            for _ in 0..2 { adapt(&mut policy, &best.suffix, 1.0); }
+            let mut policy = PortfolioFastPolicy::new_boxed();
+            for _ in 0..2 { adapt_fast(&mut policy, &best.suffix, 1.0); }
             donors.push(Some(policy));
         }
     }
@@ -267,7 +291,7 @@ pub(super) fn choose(worlds: &[Engine], seeds: &[u32], arms: &[i32], ms: u64, th
         let cells = batch(&world_sims[confirm_start..confirm_start+n], &menu, threads, end, hold, |b,w,a,until| {
             let mut child = after(b, a, select_tape)?;
             let index = if cross { 1 - w } else { w % donors.len().max(1) };
-            let donor = donors.get(index).and_then(Option::as_ref);
+            let donor = donors.get(index).and_then(|d| d.as_deref());
             let tape = seeds[confirm_start+w] ^ if cross { 0x75a2_98ef } else { 0 };
             confirm(&mut child, tape, donor, until, level, inner, nn, hold)
         });

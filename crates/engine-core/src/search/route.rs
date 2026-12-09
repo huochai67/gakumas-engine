@@ -589,15 +589,26 @@ pub(super) fn eval_action_fast_sim(
         } else {
             (level.clamp(1, 2), inner_iter.clamp(8, 20))
         };
-        let (line, st) = search_world_gnrpa_cfg::<true>(
+        let cfg = NrpaLaneCfg {
+            level: eff_level,
+            n_iter: eff_inner,
+            stab: 1,
+            alpha: 1.0,
+            ctx_mode: 4, // phase context (move_context_sim::<true>)
+            bias_scale: 1.0,
+            drink_hold_bias: 0.0,
+        };
+        let dummy = std::sync::atomic::AtomicI32::new(i32::MAX);
+        let (line, st) = search_nrpa_portfolio_fast_opt(
             &child,
-            sample_u32(&mut rng),
-            deadline,
-            eff_level,
-            eff_inner,
-            1.0,
             None,
+            deadline,
+            sample_u32(&mut rng),
+            cfg,
             warm.as_ref(),
+            None,
+            &dummy,
+            |_| {},
         );
         rollouts += st.rollouts;
         steps += st.steps;
@@ -1178,8 +1189,16 @@ fn improve_lanes<const GROUPS: usize>(
             } else {
                 let teacher_prior = if lane_idx % 4 == 1 && !island_has_init { local.as_deref().map(Guide::prior) } else { None };
                 let warm = if lane_idx % 4 == 1 { teacher_prior.as_ref().or(island_prior) } else { None };
-                search_world_gnrpa_cfg::<false>(base, tape, end, level.clamp(1, 2), inner.clamp(4, 32),
-                    [0.8, 1.0, 1.2][ti % 3], Some(legal), warm)
+                let cfg = NrpaLaneCfg {
+                    level: level.clamp(1, 2),
+                    n_iter: inner.clamp(4, 24),
+                    stab: 1,
+                    alpha: [0.8, 1.0, 1.2][ti % 3],
+                    ctx_mode: 0,
+                    bias_scale: 1.0,
+                    drink_hold_bias: 0.0,
+                };
+                search_nrpa_portfolio_lane(base, legal, end, tape, cfg, warm, best_score_ref, |_| {})
             };
             rollouts += stats.rollouts;
             if local.as_ref().is_none_or(|g| fresh.rank > g.rank) {
