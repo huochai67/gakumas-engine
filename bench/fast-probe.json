@@ -1,0 +1,100 @@
+[
+  {
+    "id": "AS-9CXZJCME",
+    "slot": 0,
+    "seed": 810043663,
+    "plan": "PLAN3",
+    "stage": "hif.main1"
+  },
+  {
+    "id": "AS-9CXZJCME",
+    "slot": 1,
+    "seed": 168886518,
+    "plan": "PLAN3",
+    "stage": "hif.main1"
+  },
+  {
+    "id": "AS-4JS37VD8",
+    "slot": 0,
+    "seed": 2023721759,
+    "plan": "PLAN3",
+    "stage": "hif.main2"
+  },
+  {
+    "id": "AS-QV6QCSN9",
+    "slot": 1,
+    "seed": 1495492985,
+    "plan": "PLAN3",
+    "stage": "hif.main2"
+  },
+  {
+    "id": "AS-WA3NCQXP",
+    "slot": 1,
+    "seed": 1823494052,
+    "plan": "PLAN3",
+    "stage": "hif.sel3"
+  },
+  {
+    "id": "AS-K46XXQEY",
+    "slot": 0,
+    "seed": 1693560862,
+    "plan": "PLAN2",
+    "stage": "hif.sel3"
+  },
+  {
+    "id": "AS-K46XXQEY",
+    "slot": 1,
+    "seed": 748258426,
+    "plan": "PLAN2",
+    "stage": "hif.sel3"
+  },
+  {
+    "id": "AS-EFSSB2R6",
+    "slot": 0,
+    "seed": 193040380,
+    "plan": "PLAN2",
+    "stage": "hif.main2"
+  },
+  {
+    "id": "AS-93WKA9BK",
+    "slot": 0,
+    "seed": 1055879939,
+    "plan": "PLAN2",
+    "stage": "hif.sel3"
+  },
+  {
+    "id": "AS-CG59PVWZ",
+    "slot": 0,
+    "seed": 1362571633,
+    "plan": "PLAN2",
+    "stage": "hif.sel2"
+  },
+  {
+    "id": "AS-357NNR8Y",
+    "slot": 1,
+    "seed": 496073874,
+    "plan": "PLAN1",
+    "stage": "hif.main2"
+  },
+  {
+    "id": "AS-P8ZJTXNA",
+    "slot": 0,
+    "seed": 87298310,
+    "plan": "PLAN1",
+    "stage": "hif.main2"
+  },
+  {
+    "id": "AS-VBZG5R3W",
+    "slot": 0,
+    "seed": 1024831318,
+    "plan": "PLAN1",
+    "stage": "hif.sel3"
+  },
+  {
+    "id": "AS-6HSQ9JWD",
+    "slot": 0,
+    "seed": 1466112497,
+    "plan": "PLAN1",
+    "stage": "hif.sel2"
+  }
+]

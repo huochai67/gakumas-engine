@@ -112,3 +112,13 @@
   - **`seedlock-fast`（`-b 500`）**：`geo_vs_oracle` 由 `2.0296` 提升至 **`2.1340`（`+5.14%`，配对 `38W-16L-6T`）**，算术均分 `978.7k → ~1,038.9k`（`+6.15%`），60 局总 Rollout 算力 `208.5M → ~1.80B`（**~8.6×**）；
   - **`ismcts` + `GKNet-v3`（`-b 300`）**：`geo_vs_oracle` 由 `1.0447` 提升至 **`1.0857`（`+3.92%`，配对 `34W-25L-1T`）**；
   - **`nn`（`GKNet-v2` / `GKNet-v3`）**：`0.6878` / `0.7007`（**60/60 逐局完全一致**，`p50 = 0.4 ms`）。
+
+### `Seedlock-Fast Next`：零分配全栈、精确分层尾局与在线 Cholesky 价值预筛（线上 `gakumas-engine-seedlock-v11-simcore`，Run ID `9c7fdab07e5d`）
+- **核心架构升级（`ab93652..4320f0d`，完整规划与配对消融见 [seedlock-fast-next-experiments.md](seedlock-fast-next-experiments.md) 与 [seedlock-fast-next-log.md](seedlock-fast-next-log.md)）**：
+  - **Endgame 2.0（`endgame.rs`）**：解封 500M 步上限，引入 Hybrid Turn-Boundary 精确分层 DAG、2M 槽无锁 2-Way 128-bit 共享 TT 与饮料优先排序，`rem <= 2` 精确完证提速 **25×–125×**；
+  - **全链路 100% 零分配搜索（`search.rs`, `route.rs`, `chokudai.rs`, `drink_timing.rs`, `waypoints.rs`, `belief.rs`）**：24 核全车道与 3 阶段预锁 `belief`（保留跨世界 `warm_fast` donor、`DEPTHS=14`、`worlds=32` 及爆发/加出牌/额外回合饮料 `0.86` 预锁保护）全面迁至稀疏 2048 槽 `PortfolioFastPolicy` + `FastPlayoutScratch`；
+  - **裸 `SimCore` 开局候选池预筛（`seedlock.rs`）**：非顶抽/插牌扩库大池锁种直连裸核预筛，消除数百万候选池失锁；
+  - **零 NN 在线 15 维 Cholesky Ridge 价值函数（`chokudai.rs`）**：完全不依赖外部权重，在局内实时以本局 rollout 拟合 15×15 正规方程 $\hat{V}_{\text{game}}(s_t)$，以同等 rollout 成本预筛 `+55%` 回合子节点并保留 4 槽新颖生态位。
+- **本地与线上实测验收**：
+  - **合并 90 局（`Dev-60` + 零重叠 `Gen-30`，vs 干净全速 `v0.5.0`）**：`geo_vs_oracle` **`2.2326 → 2.3057 (+3.28%)`**（其中零重叠 `Gen-30` **`+8.81%`**）、`mean` **`+5.95%`**、配对 **`49W-13T-28L` (+21)**、`90/90` 锁种；
+  - **线上 Hosted Formal Core-120 × 2（240 局，`sees=seed`, `-b 500 -j 24`, 直连）**：**Mean = `1,553,935.6`**（较 `v10-chokudai` **`+85,933 / +5.85%`**，配对 **`125W-41T-74L`**，相对 Geo **`1.0440× (+4.40%)`**），总 Rollout 达 **`83.58 亿`**（`10.69×` vs `v10-chokudai`），**`240/240` 完赛、`0/0` Err/Ov**，纯计算均时 **`23.92 s`**（最大 `28.02 s`），本地单步 `p50 = 0.9 ms`。

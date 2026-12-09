@@ -8,7 +8,9 @@
 
 ## 二、求解算法与版本日志（`docs/notes/`）
 
-- [notes/algorithms.md](notes/algorithms.md)：主线保留求解路线（`seedlock-fast` / `ismcts` / `nn`）、署名归属（Astra / Neon）、标准复现命令、历史五路线对照与 `v0 → SimCore` 完整版本迭代日志。
+- [notes/algorithms.md](notes/algorithms.md)：主线保留求解路线（`seedlock-fast` / `ismcts` / `nn`）、署名归属（Astra / Neon）、标准复现命令、历史五路线对照与 `v0 → Seedlock-Fast Next` 完整版本迭代日志。
+- [notes/seedlock-fast-next-experiments.md](notes/seedlock-fast-next-experiments.md)：基于 `SimCore v0.5.0` 算力跃升的 `Seedlock-Fast Next` 9 路线实验需求文档与验收红线。
+- [notes/seedlock-fast-next-log.md](notes/seedlock-fast-next-log.md)：`Seedlock-Fast Next` 完整配对消融日志（`Dev-60` / 零重叠 `Gen-30` / 线上 Hosted Core-120 × 2 `v11-simcore` `1,553,935.6` Mean 与 9 项淘汰实验复盘）。
 - [notes/seedlock-fast-v10.md](notes/seedlock-fast-v10.md)：`seedlock-fast v10.0`（`v0.3.0` / 线上 `gakumas-engine-seedlock-v9`）完整技术交接文档——正交双岛延迟饮料 L3/L4、L2 饮料日历、早期饮料局内复核、纯算法耗时预算管家、三代逐比特无损优化与淘汰实验复盘（完整中间研究提交归档于 `archive/seed-lock-v10`）。
 
 ## 三、游戏底层机制与规则审计参考（`docs/reference/`）
