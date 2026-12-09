@@ -814,6 +814,34 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
     }
 
+    /// Fisher-Yates shuffle the deck using exact audition PRNG (`next_rand` multiply-high xorshift32)
+    /// and store the resulting RNG word in `self.st.rng`. Used by `seedlock` bare-metal candidate scanning.
+    #[inline]
+    pub fn shuffle_deck_with_rng(&mut self, mut rng: u32) {
+        #[inline(always)]
+        fn next_rand(state: &mut u32, bound: u32) -> usize {
+            let r = ((*state as u64 * bound as u64) >> 32) as usize;
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            r
+        }
+        if let Some(pools) = self.overflow.as_deref_mut().and_then(|o| o.pools.as_mut()) {
+            let n = pools.deck.len();
+            for i in (1..n).rev() {
+                let j = next_rand(&mut rng, (i + 1) as u32);
+                pools.deck.swap(i, j);
+            }
+        } else {
+            let n = self.st.deck_len as usize;
+            for i in (1..n).rev() {
+                let j = next_rand(&mut rng, (i + 1) as u32);
+                self.st.deck.swap(i, j);
+            }
+        }
+        self.st.rng = rng;
+    }
+
     /// Replace deck ordering (same length), clear `future_deck`, and set `rng`.
     /// Used by `DrawStrata::world_sim` for zero-Engine-clone stratified world sampling.
     pub fn set_deck_order_and_rng(&mut self, deck: &[u16], rng: u32) {

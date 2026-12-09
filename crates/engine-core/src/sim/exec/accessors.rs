@@ -132,7 +132,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Some(self.hand_card_at(slot))
     }
     #[inline(always)]
-    pub(crate) fn hand_card_info(&self, slot: usize) -> Option<(u16, u64, i8, i8, u8)> {
+    pub fn hand_card_info(&self, slot: usize) -> Option<(u16, u64, i8, i8, u8)> {
         let h = self.hand_card_handle_opt(slot)?;
         let fc = self.card_ref(h);
         let f = self.fm().forms[fc.form_idx as usize];
