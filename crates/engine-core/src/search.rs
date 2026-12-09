@@ -600,6 +600,43 @@ impl PortfolioFastPolicy {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_max(&mut self, raw_key: u64, val: f32) {
+        let key = raw_key | 1;
+        let clamped = val.clamp(-12.0, 12.0);
+        let mut i = Self::hash_slot(key);
+        loop {
+            let k = unsafe { *self.keys.get_unchecked(i) };
+            if k == key {
+                unsafe {
+                    let v = self.vals.get_unchecked_mut(i);
+                    if clamped > *v {
+                        *v = clamped;
+                    }
+                }
+                return;
+            }
+            if k == 0 {
+                let n = self.len;
+                if n < FAST_POL_MAX_LEN {
+                    unsafe {
+                        *self.keys.get_unchecked_mut(i) = key;
+                        *self.vals.get_unchecked_mut(i) = clamped;
+                        *self.used.get_unchecked_mut(n) = i as u16;
+                    }
+                    self.len = n + 1;
+                }
+                return;
+            }
+            i = (i + 1) & FAST_POL_MASK;
+        }
+    }
+
     fn load_from_map(&mut self, map: &PolicyMap) {
         self.clear();
         for (&k, &v) in map {
@@ -1159,6 +1196,7 @@ impl NrpaBound for Instant {
     }
 }
 
+#[allow(dead_code)]
 fn nrpa_alpha<const PHASE: bool>(
     level: u8, policy: &PolicyMap, root: &LiveSim, prng: &mut u32, deadline: Instant,
     n_iter: usize, alpha: f32, root_filter: Option<&[i32]>, stats: &mut SearchStats,
@@ -1274,7 +1312,7 @@ struct NrpaLaneCfg {
     pub drink_hold_bias: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn playout_portfolio<const CTX: u8>(
     root: &LiveSim,
     policy: &PolicyMap,
@@ -1412,6 +1450,101 @@ impl BestLine {
         self.seq.options.clone_from(&scratch.seq.options);
         self.seq.ends.clone_from(&scratch.seq.ends);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn playout_fast_with_extra<const CTX: u8>(
+    root: &LiveSim,
+    policy: &PortfolioFastPolicy,
+    prng: &mut u32,
+    root_filter: Option<&[i32]>,
+    bias_scale: f32,
+    extra: impl Fn(&LiveSim, i32) -> f32,
+    stats: &mut SearchStats,
+    scratch: &mut FastPlayoutScratch,
+) -> Option<(LineRank, i32)> {
+    stats.rollouts += 1;
+    scratch.work.reset_state_from(root);
+    scratch.work.selector = live_selector(true);
+    scratch.actions.clear();
+    scratch.commands.clear();
+    scratch.seq.options.clear();
+    scratch.seq.ends.clear();
+
+    let init_seed = sample_u32(prng);
+    let seq_in = std::mem::take(&mut scratch.seq);
+    LIVE_SELECT.with(|slot| {
+        *slot.borrow_mut() = Some(LiveSelectCtx::new_fast(policy, init_seed, Some(seq_in)));
+    });
+    let _guard = LiveSelectGuard;
+
+    let mut first_action = -1;
+    let mut depth = 0usize;
+    let mut ok_terminal = true;
+
+    while !scratch.work.is_finished() && depth < 120 {
+        let filter = if depth == 0 { root_filter } else { None };
+        let has_card = action_menu(&mut scratch.work, &mut scratch.actions, filter);
+        let act = match scratch.actions.as_slice() {
+            [] => break,
+            [only] => {
+                sample_u32(prng);
+                *only
+            }
+            acts => LIVE_SELECT.with_borrow_mut(|slot| {
+                let ctx = slot.as_mut().unwrap();
+                let seq = ctx.seq.as_mut().unwrap();
+                let mctx = move_context_mode::<CTX>(&scratch.work);
+                let n = acts.len();
+                let mut stack_w = [0.0f32; 32];
+                let weights: &mut [f32] = if n <= 32 {
+                    &mut stack_w[..n]
+                } else {
+                    ctx.weights.resize(n, 0.0);
+                    &mut ctx.weights[..n]
+                };
+                let mut max_w = f32::NEG_INFINITY;
+                for (slot_w, &a) in weights.iter_mut().zip(acts.iter()) {
+                    let code = move_key_sim(&scratch.work, a, mctx);
+                    let mut bias = if bias_scale != 0.0 {
+                        move_bias_sim(&scratch.work, a, has_card) * bias_scale
+                    } else {
+                        0.0
+                    };
+                    bias += extra(&scratch.work, a);
+                    let w = policy.get(code) + bias;
+                    if w > max_w {
+                        max_w = w;
+                    }
+                    seq.options.push((code, bias));
+                    *slot_w = w;
+                }
+                let chosen = sample_logits(weights, max_w, prng);
+                seq.finish_menu(chosen);
+                acts[chosen]
+            }),
+        };
+        if depth == 0 {
+            first_action = act;
+        }
+        stats.steps += 1;
+        if scratch.work.step(act).is_err() {
+            ok_terminal = false;
+            break;
+        }
+        let selects = recorded_selects(&mut scratch.work);
+        scratch.commands.push(RecordedCommand { action: act, selects });
+        depth += 1;
+    }
+
+    if let Some(seq_out) = LIVE_SELECT.with_borrow_mut(|s| s.as_mut().and_then(|c| c.seq.take())) {
+        scratch.seq = seq_out;
+    }
+
+    if !ok_terminal || !scratch.work.is_finished() || scratch.work.unmodeled_len() != root.unmodeled_len() {
+        return None;
+    }
+    Some((LineRank::of_sim(&scratch.work), first_action))
 }
 
 #[allow(clippy::too_many_arguments)]

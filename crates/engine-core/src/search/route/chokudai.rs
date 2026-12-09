@@ -4,9 +4,9 @@
 use super::*;
 use std::hash::{BuildHasherDefault, Hasher};
 
-const NICHE_CAP: usize = 3;
+const NICHE_CAP: usize = 4;
 const MAX_DAG_ENTRIES: usize = 32_768;
-const MAX_NODES_PER_LAYER: usize = 256;
+const MAX_NODES_PER_LAYER: usize = 512;
 
 #[derive(Default)]
 struct PairHasher(u64);
@@ -195,14 +195,14 @@ impl TurnLayer {
 fn step_with_live_policy(
     parent: &LiveSim,
     action: i32,
-    policy: &PolicyMap,
+    policy: &PortfolioFastPolicy,
     rng: &mut u32,
 ) -> Option<(LiveSim, Vec<Vec<usize>>)> {
     let mut b = parent.clone();
     b.selector = live_selector(true);
     let init_seed = sample_u32(rng);
     LIVE_SELECT.with(|slot| {
-        *slot.borrow_mut() = Some(LiveSelectCtx::new(policy, init_seed, None));
+        *slot.borrow_mut() = Some(LiveSelectCtx::new_fast(policy, init_seed, None));
     });
     let _guard = LiveSelectGuard;
     if b.step(action).is_err() || b.unmodeled_len() != parent.unmodeled_len() {
@@ -218,7 +218,7 @@ fn step_with_live_policy(
 fn finish_turn_with_policy(
     start: &LiveSim,
     turn: i32,
-    policy: &PolicyMap,
+    policy: &PortfolioFastPolicy,
     rng: &mut u32,
     drink_hold_bias: f32,
     out_cmds: &mut Vec<RecordedCommand>,
@@ -227,7 +227,7 @@ fn finish_turn_with_policy(
     b.selector = live_selector(true);
     let init_seed = sample_u32(rng);
     LIVE_SELECT.with(|slot| {
-        *slot.borrow_mut() = Some(LiveSelectCtx::new(policy, init_seed, None));
+        *slot.borrow_mut() = Some(LiveSelectCtx::new_fast(policy, init_seed, None));
     });
     let _guard = LiveSelectGuard;
     let mut actions = Vec::with_capacity(12);
@@ -249,7 +249,7 @@ fn finish_turn_with_policy(
                 for i in 0..n {
                     let a = actions[i];
                     let code = move_key_sim(&b, a, mctx);
-                    let mut w = policy.get(&code).copied().unwrap_or(0.0)
+                    let mut w = policy.get(code)
                         + move_bias_sim(&b, a, has_card) * 0.25;
                     if a < -1 { w += d_bias; }
                     if w > max_w { max_w = w; }
@@ -273,7 +273,7 @@ fn finish_turn_with_policy(
 fn expand_one_turn(
     board: &LiveSim,
     root_filter: Option<&[i32]>,
-    policy: &PolicyMap,
+    policy: &PortfolioFastPolicy,
     rng: &mut u32,
     drink_hold_bias: f32,
     max_children: usize,
@@ -367,7 +367,9 @@ fn expand_one_turn(
 fn price_node(
     board: &LiveSim,
     prefix_len: usize,
-    policy: &mut PolicyMap,
+    policy: &mut PortfolioFastPolicy,
+    scratch: &mut FastPlayoutScratch,
+    best_buf: &mut BestLine,
     rng: &mut u32,
     drink_hold_bias: f32,
     n_eval: usize,
@@ -384,7 +386,7 @@ fn price_node(
     let rem = board.limit_turn() - board.turn();
     if rem <= 1 {
         let dfs_end = deadline.min(Instant::now() + Duration::from_millis(6));
-        let (tail, steps, proven) = endgame::fixed_before_sim(board, 2_000, dfs_end, None);
+        let (tail, steps, proven) = endgame::fixed_before_sim(board, 10_000, dfs_end, None);
         stats.steps += steps;
         if tail.rank != LineRank::MIN && prefix_len + tail.commands.len() <= 120 {
             if tail.rank > *local_best {
@@ -396,23 +398,27 @@ fn price_node(
             let mut best_rank = tail.rank;
             let mut best_cmds = Some(tail.commands);
             if Instant::now() < deadline {
-                let line = playout_portfolio::<1>(board, policy, rng, None, 0.0, 0.0, stats);
-                if line.rank > best_rank && prefix_len + line.commands.len() <= 120 {
-                    best_rank = line.rank;
-                    if !line.seq.is_empty() && line.rank > *local_best {
-                        *local_best = line.rank;
-                        adapt(policy, &line.seq, 0.85);
+                if let Some((rank, _)) = playout_portfolio_fast::<1>(
+                    board, policy, rng, None, 0.0, 0.0, stats, scratch,
+                ) {
+                    if rank > best_rank && prefix_len + scratch.commands.len() <= 120 {
+                        best_rank = rank;
+                        if !scratch.seq.is_empty() && rank > *local_best {
+                            *local_best = rank;
+                            adapt_fast(policy, &scratch.seq, 0.85);
+                        }
+                        best_cmds = Some(scratch.commands.clone());
                     }
-                    best_cmds = Some(line.commands);
                 }
             }
             return (best_rank, best_cmds, false);
         }
     }
 
-    let mut best_rank = LineRank::MIN;
-    let mut best_cmds: Option<Vec<RecordedCommand>> = None;
-    let mut best_seq: Option<PolicySequence> = None;
+    best_buf.rank = LineRank::MIN;
+    best_buf.commands.clear();
+    best_buf.seq.options.clear();
+    best_buf.seq.ends.clear();
 
     for i in 0..n_eval {
         if i > 0 && Instant::now() >= deadline {
@@ -423,41 +429,39 @@ fn price_node(
             1 => (0.35f32, 0.0f32),
             _ => (0.15f32, drink_hold_bias * 0.5),
         };
-        let line = playout_portfolio::<1>(board, policy, rng, None, bias_scale, dh, stats);
-        if line.rank > best_rank && prefix_len + line.commands.len() <= 120 {
-            best_rank = line.rank;
-            best_cmds = Some(line.commands);
-            best_seq = Some(line.seq);
-        }
-    }
-
-    if let Some(seq) = best_seq {
-        if !seq.is_empty() {
-            if best_rank > *local_best {
-                *local_best = best_rank;
-                adapt(policy, &seq, 0.90);
-            } else if best_rank.score > 0
-                && local_best.score > 0
-                && best_rank.score >= local_best.score - local_best.score / 10
-                && policy.len() < 4096
-            {
-                // Gentle reinforcement from strong alternative niches keeps continuation pricing sharp.
-                adapt(policy, &seq, 0.20);
+        if let Some((rank, first_act)) = playout_portfolio_fast::<1>(
+            board, policy, rng, None, bias_scale, dh, stats, scratch,
+        ) {
+            if rank > best_buf.rank && prefix_len + scratch.commands.len() <= 120 {
+                best_buf.copy_from_scratch(rank, first_act, scratch);
             }
         }
     }
+
+    let best_rank = best_buf.rank;
+    if best_rank != LineRank::MIN && !best_buf.seq.is_empty() {
+        if best_rank > *local_best {
+            *local_best = best_rank;
+            adapt_fast(policy, &best_buf.seq, 0.90);
+        } else if best_rank.score > 0
+            && local_best.score > 0
+            && best_rank.score >= local_best.score - local_best.score / 10
+            && policy.len() < 1200
+        {
+            // Gentle reinforcement from strong alternative niches keeps continuation pricing sharp.
+            adapt_fast(policy, &best_buf.seq, 0.20);
+        }
+    }
+    let best_cmds = (best_rank != LineRank::MIN).then(|| best_buf.commands.clone());
     (best_rank, best_cmds, false)
 }
 
 /// Seed `policy` (`ctx_mode == 1`) from an existing verified `Guide` so Chokudai immediately starts
 /// with warm late-game combo knowledge instead of cold random rollouts.
-fn seed_policy_from_guide(policy: &mut PolicyMap, g: &Guide, weight: f32) {
+fn seed_policy_from_guide(policy: &mut PortfolioFastPolicy, g: &Guide, weight: f32) {
     for (b, c) in g.before.iter().zip(&g.commands) {
         let code = move_key_sim(b, c.action, move_context_mode::<1>(b));
-        let e = policy.entry(code).or_insert(0.0);
-        if weight > *e {
-            *e = weight;
-        }
+        policy.set_max(code, weight);
     }
 }
 
@@ -480,7 +484,9 @@ pub(super) fn search(
     }
     let span = (limit_turn - start_turn + 1) as usize;
     let mut layers: Vec<TurnLayer> = (0..=span).map(|_| TurnLayer::default()).collect();
-    let mut policy: PolicyMap = PolicyMap::default();
+    let mut policy = PortfolioFastPolicy::new_boxed();
+    let mut scratch = FastPlayoutScratch::new(root);
+    let mut best_buf = BestLine::empty(-1);
     let mut stats = SearchStats { rollouts: 0, steps: 0 };
     let mut local_best = LineRank::MIN;
     let mut seen_elite_score = i32::MIN;
@@ -504,12 +510,15 @@ pub(super) fn search(
         let mut warm_best = BestLine::empty(-1);
         for _ in 0..8 {
             if Instant::now() >= deadline { break; }
-            let line = playout_portfolio::<1>(root, &policy, rng, Some(legal), 0.25, drink_hold_bias, &mut stats);
-            if line.rank > warm_best.rank {
-                warm_best = line;
+            if let Some((rank, first_act)) = playout_portfolio_fast::<1>(
+                root, &policy, rng, Some(legal), 0.25, drink_hold_bias, &mut stats, &mut scratch,
+            ) {
+                if rank > warm_best.rank {
+                    warm_best.copy_from_scratch(rank, first_act, &scratch);
+                }
             }
             if !warm_best.seq.is_empty() {
-                adapt(&mut policy, &warm_best.seq, 0.85);
+                adapt_fast(&mut policy, &warm_best.seq, 0.85);
             }
         }
         if warm_best.rank != LineRank::MIN && Instant::now() < deadline {
@@ -634,6 +643,8 @@ pub(super) fn search(
                         &next_board,
                         next_prefix_len,
                         &mut policy,
+                        &mut scratch,
+                        &mut best_buf,
                         rng,
                         drink_hold_bias,
                         n_eval,

@@ -639,15 +639,23 @@ fn timed_discovery(root: &LiveSim, legal: &[i32], blank: drink_timing::Timing, r
     elite: &std::sync::Mutex<Option<Arc<Guide>>>, deadline: Instant) -> u64 {
     let mut inherited = blank;
     let mut seen = LineRank::MIN;
-    let mut prior = PolicyMap::default();
-    let mut policy = PolicyMap::default();
+    let mut prior = PortfolioFastPolicy::new_boxed();
+    let mut policy = PortfolioFastPolicy::new_boxed();
+    let mut inner_pol = PortfolioFastPolicy::new_boxed();
+    let mut scratch = FastPlayoutScratch::new(root);
+    let mut best = BestLine::empty(-1);
+    let mut l1_best = BestLine::empty(-1);
+    let mut leaf_best = BestLine::empty(-1);
     let mut stats = SearchStats { rollouts: 0, steps: 0 };
     let mut generation = 0;
     while Instant::now() < deadline {
         let shared = elite.lock().unwrap().clone();
         if let Some(g) = shared.as_ref().filter(|g| g.rank > seen) {
             seen = g.rank;
-            prior = g.prior();
+            prior.clear();
+            for (b, cmd) in g.before.iter().zip(&g.commands) {
+                prior.set_max(move_code_sim(b, cmd.action), GUIDE_PICK_BIAS);
+            }
             inherited = blank;
             for (b, cmd) in g.before.iter().zip(&g.commands) { inherited.note(b, cmd.action); }
         }
@@ -664,37 +672,45 @@ fn timed_discovery(root: &LiveSim, legal: &[i32], blank: drink_timing::Timing, r
                 .take(120).position(|(b, c)| !dates.keep_prefix(b, c.action))).unwrap_or(0)
         } else { 0 };
         let setup = shared.as_ref().filter(|_| pivot != 0).map_or(root, |g| &g.before[pivot]);
-        if generation % 4 == 3 { policy.clear(); } else { policy.clone_from(&prior); }
-        let mut best = BestLine::empty(-1);
-        // Real Level-2 stabilized NRPA under the proposed drink calendar (~50-98 playouts per calendar)
-        // so deferred-drink plans can actually compete with deep L3/L4 early-drink basins!
+        if generation % 4 == 3 { policy.clear(); } else { policy.copy_from(&prior); }
+        best.rank = LineRank::MIN;
+        best.commands.clear();
+        best.seq.options.clear();
+        best.seq.ends.clear();
+        // Zero-alloc Level-2 stabilized NRPA under the proposed drink calendar (~50-98 playouts per calendar)
+        // so deferred-drink plans run 2-3x faster and compete directly with deep L3/L4 early-drink basins!
         let (outer, inner_n) = if joint { (5usize, 5usize) } else { (7usize, 7usize) };
-        let mut inner_pol = PolicyMap::default();
         for o in 0..outer {
             if o > 0 && Instant::now() >= deadline { break; }
-            inner_pol.clone_from(&policy);
-            let mut l1_best = BestLine::empty(-1);
+            inner_pol.copy_from(&policy);
+            l1_best.rank = LineRank::MIN;
             for ii in 0..inner_n {
                 if ii > 0 && Instant::now() >= deadline { break; }
-                let mut leaf_best = BestLine::empty(-1);
+                leaf_best.rank = LineRank::MIN;
                 for k in 0..2 {
                     if k > 0 && Instant::now() >= deadline { break; }
-                    let line = playout_with_bias::<false>(setup, &inner_pol, rng, (pivot == 0).then_some(legal), 1.0, &mut stats,
-                        |b, a| dates.bias(b, a));
-                    if line.rank > leaf_best.rank && pivot + line.commands.len() <= 120 { leaf_best = line; }
+                    if let Some((rank, first_act)) = playout_fast_with_extra::<0>(
+                        setup, &inner_pol, rng, (pivot == 0).then_some(legal), 1.0,
+                        |b, a| dates.bias(b, a), &mut stats, &mut scratch,
+                    ) {
+                        if rank > leaf_best.rank && pivot + scratch.commands.len() <= 120 {
+                            leaf_best.copy_from_scratch(rank, first_act, &scratch);
+                        }
+                    }
                 }
-                if leaf_best.rank > l1_best.rank { l1_best = leaf_best; }
-                if !l1_best.seq.is_empty() { adapt(&mut inner_pol, &l1_best.seq, 0.9); }
+                if leaf_best.rank > l1_best.rank { l1_best.copy_from_line(&leaf_best); }
+                if !l1_best.seq.is_empty() { adapt_fast(&mut inner_pol, &l1_best.seq, 0.9); }
             }
-            if l1_best.rank > best.rank { best = l1_best; }
-            if !best.seq.is_empty() { adapt(&mut policy, &best.seq, 0.95); }
+            if l1_best.rank > best.rank { best.copy_from_line(&l1_best); }
+            if !best.seq.is_empty() { adapt_fast(&mut policy, &best.seq, 0.95); }
         }
-        if joint { dates.refine(setup, &mut best, &mut policy, rng, &mut stats, 120 - pivot, deadline); }
+        if joint { dates.refine_fast(setup, &mut best, &mut policy, &mut scratch, rng, &mut stats, 120 - pivot, deadline); }
         if best.rank > seen && Instant::now() < deadline {
+            let mut cmds = best.commands.clone();
             let candidate = if pivot == 0 {
-                Guide::replay(root, legal, best.commands).filter(|g| g.rank == best.rank)
+                Guide::replay(root, legal, cmds).filter(|g| g.rank == best.rank)
             } else {
-                shared.as_ref().unwrap().splice(pivot, legal, &mut best.commands, best.rank)
+                shared.as_ref().unwrap().splice(pivot, legal, &mut cmds, best.rank)
             };
             if let Some(g) = candidate {
                 install(elite, g.rank, "drink-calendar", || Arc::new(g));
@@ -1127,10 +1143,24 @@ fn improve_lanes<const GROUPS: usize>(
             let remaining = deadline.saturating_duration_since(Instant::now());
             let end = Instant::now() + remaining / if lane_idx % 4 == 1 || island_has_init { 2 } else { 3 };
             let tape = sample_u32(&mut rng);
-            let (fresh, stats) = if use_v5 && lane_idx % 4 != 1 {
-                let cfg = v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold);
+            let (fresh, stats) = if use_v5 {
+                let teacher_prior = if lane_idx % 4 == 1 && !island_has_init { local.as_deref().map(Guide::prior) } else { None };
+                let warm = if lane_idx % 4 == 1 { teacher_prior.as_ref().or(island_prior) } else { None };
+                let cfg = if lane_idx % 4 == 1 {
+                    NrpaLaneCfg {
+                        level: level.clamp(1, 2),
+                        n_iter: inner.clamp(12, 20),
+                        stab: 2,
+                        alpha: [0.85, 1.00, 1.15][ti % 3],
+                        ctx_mode: 0,
+                        bias_scale: if warm.is_some() { 0.0 } else { 0.25 },
+                        drink_hold_bias: if warm.is_some() { 0.0 } else { island_disc_hold },
+                    }
+                } else {
+                    v5_discovery_cfg(ti, budget_ms, rem, island_disc_hold)
+                };
                 search_nrpa_portfolio_lane(
-                    base, legal, end, tape, cfg, None, best_score_ref,
+                    base, legal, end, tape, cfg, warm, best_score_ref,
                     |cand| {
                         if let Some(g) = Guide::replay(base, legal, cand.commands.clone())
                             .filter(|g| g.rank == cand.rank).map(Arc::new)
