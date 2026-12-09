@@ -60,7 +60,7 @@ fn batch<T: Send>(worlds: &[LiveSim], arms: &[i32], threads: usize, until: Insta
     slots
 }
 
-const DEPTHS: usize = 10; // estimates after exactly 1, 2, 4, ..., 512 trials
+const DEPTHS: usize = 14; // estimates after exactly 1, 2, 4, ..., 8192 trials
 struct Discovery {
     marks: [i32; DEPTHS],
     rank: LineRank,

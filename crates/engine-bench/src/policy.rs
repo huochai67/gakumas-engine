@@ -1485,7 +1485,11 @@ fn decide_action_inner(
     }
 
     if fast && !tracked.seed_tracker.is_locked() && step_budget_ms >= 20 {
-        let count = if cfg.worlds == 0 { cfg.threads.clamp(4, 24) } else { cfg.worlds.clamp(1, 32) };
+        let count = if cfg.worlds == 0 {
+            cfg.threads.clamp(4, 32)
+        } else {
+            cfg.worlds.clamp(1, 32)
+        };
         let until = Instant::now() + Duration::from_millis((step_budget_ms / 5).min(100));
         let proposals = tracked.seed_tracker.public_worlds(&base, count, *world_rng, until);
         if let [board] = proposals.as_slice() {

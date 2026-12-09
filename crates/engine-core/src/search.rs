@@ -466,13 +466,197 @@ fn sample_f32(rng: &mut u32) -> f32 {
     (sample_u32(rng) >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+#[inline(always)]
+fn fast_exp_neg(x: f32) -> f32 {
+    if x <= -16.0 {
+        return 0.0;
+    }
+    let t = x * 1.44269504_f32;
+    let k = t.floor() as i32;
+    let f = t - k as f32;
+    // Minimax cubic approximation to 2^f on [0, 1], exact at endpoints, max rel err < 5e-4.
+    let poly = 1.0 + f * (0.6930321 + f * (0.2413797 + f * 0.0655882));
+    f32::from_bits(((127 + k) as u32) << 23) * poly
+}
+
+const FAST_POL_CAP: usize = 2048;
+const FAST_POL_MASK: usize = FAST_POL_CAP - 1;
+const FAST_POL_MAX_LEN: usize = 1536;
+
+/// Zero-allocation open-addressing policy table with O(len) sparse clear & copy.
+pub(crate) struct PortfolioFastPolicy {
+    keys: [u64; FAST_POL_CAP],
+    vals: [f32; FAST_POL_CAP],
+    used: [u16; FAST_POL_MAX_LEN],
+    len: usize,
+}
+
+impl PortfolioFastPolicy {
+    pub(crate) fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // Safe zero-initialization: keys=0 (empty), vals=0.0, used=0, len=0.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        let n = self.len;
+        if n == 0 {
+            return;
+        }
+        if n <= 384 {
+            for idx in 0..n {
+                let slot = unsafe { *self.used.get_unchecked(idx) as usize };
+                unsafe { *self.keys.get_unchecked_mut(slot) = 0; }
+            }
+        } else {
+            self.keys.fill(0);
+        }
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        let m = other.len;
+        if m == 0 {
+            self.clear();
+            return;
+        }
+        if m <= 384 {
+            self.clear();
+            for idx in 0..m {
+                let slot = unsafe { *other.used.get_unchecked(idx) as usize };
+                unsafe {
+                    *self.keys.get_unchecked_mut(slot) = *other.keys.get_unchecked(slot);
+                    *self.vals.get_unchecked_mut(slot) = *other.vals.get_unchecked(slot);
+                    *self.used.get_unchecked_mut(idx) = slot as u16;
+                }
+            }
+            self.len = m;
+            return;
+        }
+        self.keys.copy_from_slice(&other.keys);
+        self.vals.copy_from_slice(&other.vals);
+        self.used[..m].copy_from_slice(&other.used[..m]);
+        self.len = m;
+    }
+
+    #[inline(always)]
+    fn hash_slot(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize & FAST_POL_MASK
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, raw_key: u64) -> f32 {
+        if self.len == 0 {
+            return 0.0;
+        }
+        let key = raw_key | 1;
+        let mut i = Self::hash_slot(key);
+        loop {
+            let k = unsafe { *self.keys.get_unchecked(i) };
+            if k == key {
+                return unsafe { *self.vals.get_unchecked(i) };
+            }
+            if k == 0 {
+                return 0.0;
+            }
+            i = (i + 1) & FAST_POL_MASK;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn add(&mut self, raw_key: u64, delta: f32) {
+        let key = raw_key | 1;
+        let mut i = Self::hash_slot(key);
+        loop {
+            let k = unsafe { *self.keys.get_unchecked(i) };
+            if k == key {
+                unsafe {
+                    let v = self.vals.get_unchecked_mut(i);
+                    *v = (*v + delta).clamp(-12.0, 12.0);
+                }
+                return;
+            }
+            if k == 0 {
+                let n = self.len;
+                if n < FAST_POL_MAX_LEN {
+                    unsafe {
+                        *self.keys.get_unchecked_mut(i) = key;
+                        *self.vals.get_unchecked_mut(i) = delta.clamp(-12.0, 12.0);
+                        *self.used.get_unchecked_mut(n) = i as u16;
+                    }
+                    self.len = n + 1;
+                }
+                return;
+            }
+            i = (i + 1) & FAST_POL_MASK;
+        }
+    }
+
+    fn load_from_map(&mut self, map: &PolicyMap) {
+        self.clear();
+        for (&k, &v) in map {
+            if v != 0.0 {
+                self.add(k, v);
+            }
+        }
+    }
+}
+
+fn adapt_fast(policy: &mut PortfolioFastPolicy, seq: &PolicySequence, alpha: f32) {
+    let mut stack_probs = [0.0f32; 32];
+    let mut heap_probs = Vec::new();
+    for (options, chosen) in seq.menus() {
+        let n = options.len();
+        let probs: &mut [f32] = if n <= 32 {
+            &mut stack_probs[..n]
+        } else {
+            heap_probs.resize(n, 0.0);
+            &mut heap_probs[..n]
+        };
+        let mut max_w = f32::NEG_INFINITY;
+        for (slot, &(code, bias)) in probs.iter_mut().zip(options.iter()) {
+            let w = policy.get(code) + bias;
+            if w > max_w {
+                max_w = w;
+            }
+            *slot = w;
+        }
+        let mut sum = 0.0f32;
+        for w in probs.iter_mut() {
+            let e = fast_exp_neg(*w - max_w);
+            *w = e;
+            sum += e;
+        }
+        if sum <= 0.0 {
+            continue;
+        }
+        let inv = 1.0 / sum;
+        for (i, (&(code, _), &prob)) in options.iter().zip(probs.iter()).enumerate() {
+            let delta = if i == chosen {
+                alpha * (1.0 - prob * inv)
+            } else {
+                -alpha * (prob * inv)
+            };
+            policy.add(code, delta);
+        }
+    }
+}
+
 // Called only for genuine menus. Keep the summation and subtraction order
 // identical for actions and Selects, including the last-index fallback.
 #[inline]
 fn sample_logits(weights: &mut [f32], max_w: f32, rng: &mut u32) -> usize {
     let mut total = 0.0;
     for w in weights.iter_mut() {
-        *w = (*w - max_w).clamp(-20.0, 0.0).exp();
+        *w = fast_exp_neg(*w - max_w);
         total += *w;
     }
     let mut pick = sample_f32(rng) * total;
@@ -483,8 +667,24 @@ fn sample_logits(weights: &mut [f32], max_w: f32, rng: &mut u32) -> usize {
     weights.len() - 1
 }
 
+#[derive(Clone, Copy)]
+enum PolicyRef {
+    Map(*const PolicyMap),
+    Fast(*const PortfolioFastPolicy),
+}
+
+impl PolicyRef {
+    #[inline(always)]
+    unsafe fn get(self, code: u64) -> f32 {
+        match self {
+            Self::Map(p) => (*p).get(&code).copied().unwrap_or(0.0),
+            Self::Fast(p) => (*p).get(code),
+        }
+    }
+}
+
 struct LiveSelectCtx {
-    policy_ptr: *const PolicyMap,
+    policy_ref: PolicyRef,
     prng: u32,
     seq: Option<PolicySequence>, // absent for callers that only consume replay picks
     weights: Vec<f32>,
@@ -502,13 +702,22 @@ thread_local! {
 
 impl LiveSelectCtx {
     fn new(policy: &PolicyMap, prng: u32, seq: Option<PolicySequence>) -> Self {
+        Self::from_ref(PolicyRef::Map(policy), prng, seq)
+    }
+
+    fn new_fast(policy: &PortfolioFastPolicy, prng: u32, seq: Option<PolicySequence>) -> Self {
+        Self::from_ref(PolicyRef::Fast(policy), prng, seq)
+    }
+
+    #[inline]
+    fn from_ref(policy_ref: PolicyRef, prng: u32, seq: Option<PolicySequence>) -> Self {
         let (mut weights, mut indexes, mut recorded) = LIVE_SELECT_POOL.with_borrow_mut(|p| {
             (std::mem::take(&mut p.0), std::mem::take(&mut p.1), std::mem::take(&mut p.2))
         });
         weights.clear();
         indexes.clear();
         recorded.clear();
-        Self { policy_ptr: policy, prng, seq, weights, indexes, recorded }
+        Self { policy_ref, prng, seq, weights, indexes, recorded }
     }
 }
 
@@ -596,9 +805,9 @@ fn sample_select_live_sim(
             return all;
         }
 
-        // SAFETY: policy_ptr points to the immutable `&PolicyMap` alive on the calling
+        // SAFETY: policy_ref points to the immutable policy alive on the calling
         // playout stack frame for the exact synchronous duration of `playout`.
-        let policy = unsafe { &*ctx.policy_ptr };
+        let policy_ref = ctx.policy_ref;
         let etag = meta.effect_tag;
         let destructive = meta.destructive;
 
@@ -625,7 +834,7 @@ fn sample_select_live_sim(
             indexes.clear();
             let mut max_w = f32::NEG_INFINITY;
             let mut offer = |index, code, bias| {
-                let w = policy.get(&code).copied().unwrap_or(0.0) + bias;
+                let w = unsafe { policy_ref.get(code) } + bias;
                 if w > max_w { max_w = w; }
                 if let Some(seq) = &mut ctx.seq { seq.options.push((code, bias)); }
                 weights.push(w);
@@ -911,7 +1120,7 @@ fn adapt_menus_with<'a>(policy: &mut PolicyMap, menus: impl Iterator<Item = (&'a
         }
         let mut sum = 0.0f32;
         for w in probs.iter_mut() {
-            let e = (*w - max_w).clamp(-20.0, 0.0).exp();
+            let e = fast_exp_neg(*w - max_w);
             *w = e;
             sum += e;
         }
@@ -1166,10 +1375,173 @@ fn playout_portfolio<const CTX: u8>(
     }
 }
 
+struct FastPlayoutScratch {
+    work: LiveSim,
+    actions: Vec<i32>,
+    commands: Vec<RecordedCommand>,
+    seq: PolicySequence,
+}
+
+impl FastPlayoutScratch {
+    fn new(root: &LiveSim) -> Self {
+        Self {
+            work: root.clone(),
+            actions: Vec::with_capacity(24),
+            commands: Vec::with_capacity(64),
+            seq: PolicySequence {
+                options: Vec::with_capacity(256),
+                ends: Vec::with_capacity(64),
+            },
+        }
+    }
+}
+
+impl BestLine {
+    fn copy_from_line(&mut self, other: &Self) {
+        self.rank = other.rank;
+        self.first_action = other.first_action;
+        self.commands.clone_from(&other.commands);
+        self.seq.options.clone_from(&other.seq.options);
+        self.seq.ends.clone_from(&other.seq.ends);
+    }
+
+    fn copy_from_scratch(&mut self, rank: LineRank, first_action: i32, scratch: &FastPlayoutScratch) {
+        self.rank = rank;
+        self.first_action = first_action;
+        self.commands.clone_from(&scratch.commands);
+        self.seq.options.clone_from(&scratch.seq.options);
+        self.seq.ends.clone_from(&scratch.seq.ends);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn nrpa_portfolio_rec<const CTX: u8>(
+fn playout_portfolio_fast<const CTX: u8>(
+    root: &LiveSim,
+    policy: &PortfolioFastPolicy,
+    prng: &mut u32,
+    root_filter: Option<&[i32]>,
+    bias_scale: f32,
+    drink_hold_bias: f32,
+    stats: &mut SearchStats,
+    scratch: &mut FastPlayoutScratch,
+) -> Option<(LineRank, i32)> {
+    stats.rollouts += 1;
+    scratch.work.reset_state_from(root);
+    scratch.work.selector = live_selector(true);
+    scratch.actions.clear();
+    scratch.commands.clear();
+    scratch.seq.options.clear();
+    scratch.seq.ends.clear();
+
+    let init_seed = sample_u32(prng);
+    let seq_in = std::mem::take(&mut scratch.seq);
+    LIVE_SELECT.with(|slot| {
+        *slot.borrow_mut() = Some(LiveSelectCtx::new_fast(policy, init_seed, Some(seq_in)));
+    });
+    let _guard = LiveSelectGuard;
+
+    let mut first_action = -1;
+    let mut depth = 0usize;
+    let mut ok_terminal = true;
+
+    while !scratch.work.is_finished() && depth < 120 {
+        let filter = if depth == 0 { root_filter } else { None };
+        let has_card = action_menu(&mut scratch.work, &mut scratch.actions, filter);
+        let act = match scratch.actions.as_slice() {
+            [] => break,
+            [only] => {
+                sample_u32(prng);
+                *only
+            }
+            acts => LIVE_SELECT.with_borrow_mut(|slot| {
+                let ctx = slot.as_mut().unwrap();
+                let seq = ctx.seq.as_mut().unwrap();
+                let mctx = move_context_mode::<CTX>(&scratch.work);
+                let n = acts.len();
+                let mut stack_w = [0.0f32; 32];
+                let weights: &mut [f32] = if n <= 32 {
+                    &mut stack_w[..n]
+                } else {
+                    ctx.weights.resize(n, 0.0);
+                    &mut ctx.weights[..n]
+                };
+                let mut max_w = f32::NEG_INFINITY;
+                if bias_scale == 0.0 && drink_hold_bias == 0.0 {
+                    for (slot_w, &a) in weights.iter_mut().zip(acts.iter()) {
+                        let code = move_key_sim(&scratch.work, a, mctx);
+                        let w = policy.get(code);
+                        if w > max_w { max_w = w; }
+                        seq.options.push((code, 0.0));
+                        *slot_w = w;
+                    }
+                } else {
+                    let rem = scratch.work.limit_turn() - scratch.work.turn();
+                    let d_bias = if drink_hold_bias != 0.0 {
+                        if rem > 4 { drink_hold_bias } else if rem <= 2 { 0.8 } else { 0.0 }
+                    } else { 0.0 };
+                    for (slot_w, &a) in weights.iter_mut().zip(acts.iter()) {
+                        let code = move_key_sim(&scratch.work, a, mctx);
+                        let mut bias = if bias_scale != 0.0 {
+                            move_bias_sim(&scratch.work, a, has_card) * bias_scale
+                        } else { 0.0 };
+                        if a < -1 && d_bias != 0.0 {
+                            bias += d_bias;
+                        }
+                        let w = policy.get(code) + bias;
+                        if w > max_w { max_w = w; }
+                        seq.options.push((code, bias));
+                        *slot_w = w;
+                    }
+                }
+                let chosen = sample_logits(weights, max_w, prng);
+                seq.finish_menu(chosen);
+                acts[chosen]
+            }),
+        };
+        if depth == 0 { first_action = act; }
+        stats.steps += 1;
+        if scratch.work.step(act).is_err() {
+            ok_terminal = false;
+            break;
+        }
+        let selects = recorded_selects(&mut scratch.work);
+        scratch.commands.push(RecordedCommand { action: act, selects });
+        depth += 1;
+    }
+
+    // Always reclaim `seq` buffer to preserve heap capacity across rollouts.
+    if let Some(seq_out) = LIVE_SELECT.with_borrow_mut(|s| s.as_mut().and_then(|c| c.seq.take())) {
+        scratch.seq = seq_out;
+    }
+
+    if !ok_terminal || !scratch.work.is_finished() || scratch.work.unmodeled_len() != root.unmodeled_len() {
+        return None;
+    }
+    Some((LineRank::of_sim(&scratch.work), first_action))
+}
+
+struct NrpaFastArena {
+    policies: Vec<Box<PortfolioFastPolicy>>,
+    level_bests: Vec<BestLine>,
+    scratch: FastPlayoutScratch,
+}
+
+impl NrpaFastArena {
+    fn new(root: &LiveSim, max_level: u8) -> Self {
+        let levels = max_level as usize;
+        let policies = (0..=levels + 1).map(|_| PortfolioFastPolicy::new_boxed()).collect();
+        let level_bests = (0..=levels).map(|_| BestLine::empty(-1)).collect();
+        Self {
+            policies,
+            level_bests,
+            scratch: FastPlayoutScratch::new(root),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nrpa_portfolio_rec_fast<const CTX: u8>(
     level: u8,
-    policy: &PolicyMap,
     root: &LiveSim,
     prng: &mut u32,
     deadline: Instant,
@@ -1182,34 +1554,52 @@ fn nrpa_portfolio_rec<const CTX: u8>(
     stats: &mut SearchStats,
     global_best_score: &std::sync::atomic::AtomicI32,
     on_best: &mut impl FnMut(&BestLine),
-) -> BestLine {
+    arena: &mut NrpaFastArena,
+) {
+    let lv = level as usize;
+    arena.level_bests[lv].rank = LineRank::MIN;
     if level == 0 {
-        let mut best = BestLine::empty(-1);
         let s = stab.max(1);
         for k in 0..s {
             if k > 0 && Instant::now() >= deadline {
                 break;
             }
-            let line = playout_portfolio::<CTX>(root, policy, prng, root_filter, bias_scale, drink_hold_bias, stats);
-            if line.rank > best.rank {
-                if line.rank.score > global_best_score.load(std::sync::atomic::Ordering::Relaxed) {
-                    on_best(&line);
+            let pol_ptr: *const PortfolioFastPolicy = &*arena.policies[1];
+            // SAFETY: `arena.policies[1]` is immutable during `playout_portfolio_fast`
+            // and disjoint from `arena.scratch`.
+            let res = playout_portfolio_fast::<CTX>(
+                root,
+                unsafe { &*pol_ptr },
+                prng,
+                root_filter,
+                bias_scale,
+                drink_hold_bias,
+                stats,
+                &mut arena.scratch,
+            );
+            if let Some((rank, first_action)) = res {
+                if rank > arena.level_bests[0].rank {
+                    arena.level_bests[0].copy_from_scratch(rank, first_action, &arena.scratch);
+                    if rank.score > global_best_score.load(std::sync::atomic::Ordering::Relaxed) {
+                        on_best(&arena.level_bests[0]);
+                    }
                 }
-                best = line;
             }
         }
-        return best;
+        return;
     }
-    let mut local_policy = policy.clone();
-    let mut best = BestLine::empty(-1);
+    // Copy parent policy (`policies[lv + 1]`) into this level's local policy (`policies[lv]`).
+    {
+        let (left, right) = arena.policies.split_at_mut(lv + 1);
+        left[lv].copy_from(&right[0]);
+    }
     let iters = n_iter.max(1);
     for i in 0..iters {
         if i > 0 && Instant::now() >= deadline {
             break;
         }
-        let cand = nrpa_portfolio_rec::<CTX>(
+        nrpa_portfolio_rec_fast::<CTX>(
             level - 1,
-            &local_policy,
             root,
             prng,
             deadline,
@@ -1222,15 +1612,16 @@ fn nrpa_portfolio_rec<const CTX: u8>(
             stats,
             global_best_score,
             on_best,
+            arena,
         );
-        if cand.rank > best.rank {
-            best = cand;
+        if arena.level_bests[lv - 1].rank > arena.level_bests[lv].rank {
+            let (low, high) = arena.level_bests.split_at_mut(lv);
+            high[0].copy_from_line(&low[lv - 1]);
         }
-        if i + 1 < iters && !best.seq.is_empty() && Instant::now() < deadline {
-            adapt(&mut local_policy, &best.seq, alpha);
+        if i + 1 < iters && !arena.level_bests[lv].seq.is_empty() && Instant::now() < deadline {
+            adapt_fast(&mut arena.policies[lv], &arena.level_bests[lv].seq, alpha);
         }
     }
-    best
 }
 
 fn search_nrpa_portfolio_lane(
@@ -1245,37 +1636,43 @@ fn search_nrpa_portfolio_lane(
 ) -> (BestLine, SearchStats) {
     let mut prng = if prng_seed == 0 { 0x6d2b_79f5 } else { prng_seed };
     let mut stats = SearchStats { rollouts: 0, steps: 0 };
-    let mut policy: PolicyMap = warm_policy
-        .cloned()
-        .unwrap_or_else(|| HashMap::with_hasher(BuildHasherDefault::default()));
+    let max_level = cfg.level;
+    let lv = max_level as usize;
+    let mut arena = NrpaFastArena::new(root, max_level);
+    if let Some(wp) = warm_policy {
+        arena.policies[lv + 1].load_from_map(wp);
+    }
     let mut global_best = BestLine::empty(legal.first().copied().unwrap_or(-1));
     let mut round = 0usize;
     while Instant::now() < deadline || round == 0 {
-        let cand = match cfg.ctx_mode {
-            0 => nrpa_portfolio_rec::<0>(
-                cfg.level, &policy, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
-                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats, global_best_score, &mut on_best,
+        match cfg.ctx_mode {
+            0 => nrpa_portfolio_rec_fast::<0>(
+                max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats,
+                global_best_score, &mut on_best, &mut arena,
             ),
-            1 => nrpa_portfolio_rec::<1>(
-                cfg.level, &policy, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
-                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats, global_best_score, &mut on_best,
+            1 => nrpa_portfolio_rec_fast::<1>(
+                max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats,
+                global_best_score, &mut on_best, &mut arena,
             ),
-            _ => nrpa_portfolio_rec::<2>(
-                cfg.level, &policy, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
-                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats, global_best_score, &mut on_best,
+            _ => nrpa_portfolio_rec_fast::<2>(
+                max_level, root, &mut prng, deadline, cfg.n_iter, cfg.stab,
+                cfg.alpha, cfg.bias_scale, cfg.drink_hold_bias, Some(legal), &mut stats,
+                global_best_score, &mut on_best, &mut arena,
             ),
-        };
-        if cand.rank > global_best.rank {
-            global_best = cand;
+        }
+        if arena.level_bests[lv].rank > global_best.rank {
+            global_best.copy_from_line(&arena.level_bests[lv]);
         }
         round += 1;
-        if round >= 128 || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
         // Alternate fresh cold restarts and soft-warmed restarts from this lane's best
-        policy.clear();
+        arena.policies[lv + 1].clear();
         if round % 2 == 1 && !global_best.seq.is_empty() {
-            adapt(&mut policy, &global_best.seq, cfg.alpha * 0.6);
+            adapt_fast(&mut arena.policies[lv + 1], &global_best.seq, cfg.alpha * 0.6);
         }
     }
     (global_best, stats)
@@ -2074,13 +2471,17 @@ fn belief_confirm_mult(root: &Engine, action: i32, has_card: bool, max_playable_
             let val = n(&row["effectValue1"]);
             let ty = tail(e.ty());
             match ty {
-                "ExamReview" | "ExamLessonBuff" | "ExamFullPowerPoint" if val > 0 => {}
+                "ExamReview" | "ExamLessonBuff" | "ExamFullPowerPoint" | "ExamCardPlayAggressive"
+                    if val > 0 => {}
                 "ExamStatusEnchant" if turns < 0 => {}
                 "ExamLessonValueMultiple"
                 | "ExamParameterBuff"
                 | "ExamParameterBuffMultiplePerTurn"
                 | "ExamLessonAddMultipleParameterBuff"
                 | "ExamCardSearchEffectPlayCountBuff"
+                | "ExamPlayableValueAdd"
+                | "ExamExtraTurn"
+                | "ExamForcePlayCardSearch"
                 | "ExamLesson"
                 | "ExamLessonFix"
                 | "ExamLessonDependBlock"
