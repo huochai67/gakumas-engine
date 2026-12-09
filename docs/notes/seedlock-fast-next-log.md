@@ -1,4 +1,4 @@
-# `Seedlock-Fast Next` 自主实验与配对消融日志
+# `Seedlock-Fast Next`（`v0.5.1`）自主实验与配对消融日志
 
 > **起点基线**：`v0.5.0`（commit `d4de1f1`），严格遵守 `docs/notes/seedlock-fast-next-experiments.md` 全部红线（`100% Zero-NN`、`<= 28.0s` 单局纯计算、`0 Err / 0 Illegal / 0 Over`、`FastState <= 7,168 B`、0 规则语义改动、`cargo test --release --workspace` 0 failures / 0 warnings、`audit` 571/571 EXACT、`trace-check` 0 失败）。
 

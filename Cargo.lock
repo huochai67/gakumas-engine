@@ -270,7 +270,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "engine-bench"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "engine-core",
  "engine-corpus",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "engine-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "engine-bench",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "engine-corpus"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cap-std",
  "crossbeam-channel",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "engine-ffi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "engine-core",
  "serde_json",

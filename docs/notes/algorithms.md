@@ -113,7 +113,7 @@
   - **`ismcts` + `GKNet-v3`（`-b 300`）**：`geo_vs_oracle` 由 `1.0447` 提升至 **`1.0857`（`+3.92%`，配对 `34W-25L-1T`）**；
   - **`nn`（`GKNet-v2` / `GKNet-v3`）**：`0.6878` / `0.7007`（**60/60 逐局完全一致**，`p50 = 0.4 ms`）。
 
-### `Seedlock-Fast Next`：零分配全栈、精确分层尾局与在线 Cholesky 价值预筛（线上 `gakumas-engine-seedlock-v11-simcore`，Run ID `9c7fdab07e5d`）
+### `v0.5.1`（`Seedlock-Fast Next`）：零分配全栈、精确分层尾局与在线 Cholesky 价值预筛（线上 `gakumas-engine-seedlock-v11-simcore`，Run ID `9c7fdab07e5d`）
 - **核心架构升级（`ab93652..4320f0d`，完整规划与配对消融见 [seedlock-fast-next-experiments.md](seedlock-fast-next-experiments.md) 与 [seedlock-fast-next-log.md](seedlock-fast-next-log.md)）**：
   - **Endgame 2.0（`endgame.rs`）**：解封 500M 步上限，引入 Hybrid Turn-Boundary 精确分层 DAG、2M 槽无锁 2-Way 128-bit 共享 TT 与饮料优先排序，`rem <= 2` 精确完证提速 **25×–125×**；
   - **全链路 100% 零分配搜索（`search.rs`, `route.rs`, `chokudai.rs`, `drink_timing.rs`, `waypoints.rs`, `belief.rs`）**：24 核全车道与 3 阶段预锁 `belief`（保留跨世界 `warm_fast` donor、`DEPTHS=14`、`worlds=32` 及爆发/加出牌/额外回合饮料 `0.86` 预锁保护）全面迁至稀疏 2048 槽 `PortfolioFastPolicy` + `FastPlayoutScratch`；
