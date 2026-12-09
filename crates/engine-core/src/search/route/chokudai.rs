@@ -7,6 +7,140 @@ use std::hash::{BuildHasherDefault, Hasher};
 const NICHE_CAP: usize = 4;
 const MAX_DAG_ENTRIES: usize = 32_768;
 const MAX_NODES_PER_LAYER: usize = 512;
+const RIDGE_DIM: usize = 15;
+const RIDGE_LAMBDA: f64 = 1.0;
+
+/// Zero-NN online in-game Ridge value estimator V_hat(s) -> ln(final_score).
+/// Incrementally accumulates 15x15 normal equations (XtX, Xty) from priced turn-boundary states
+/// and refits via Cholesky factorization (~4 us) every 32 observations.
+struct OnlineRidgeValue {
+    xtx: [[f64; RIDGE_DIM]; RIDGE_DIM],
+    xty: [f64; RIDGE_DIM],
+    w: [f64; RIDGE_DIM],
+    count: u32,
+    ready: bool,
+}
+
+impl OnlineRidgeValue {
+    fn new() -> Self {
+        Self {
+            xtx: [[0.0; RIDGE_DIM]; RIDGE_DIM],
+            xty: [0.0; RIDGE_DIM],
+            w: [0.0; RIDGE_DIM],
+            count: 0,
+            ready: false,
+        }
+    }
+
+    #[inline]
+    fn features(b: &LiveSim) -> [f64; RIDGE_DIM] {
+        let lim = f64::from(b.limit_turn().max(1));
+        let turn = f64::from(b.turn().max(0));
+        let rem = (lim - turn).max(0.0);
+        let max_st = f64::from(b.max_stamina().max(1));
+        let st = b.stance_ty();
+        [
+            1.0,
+            turn / lim,
+            rem / lim,
+            f64::from(b.score_of().max(1)).ln() / 16.0,
+            (f64::from(b.stamina().max(0)) / max_st).min(1.5),
+            f64::from(b.block().max(0) + 1).ln() / 6.0,
+            f64::from(b.review().max(0) + 1).ln() / 6.0,
+            f64::from(b.aggressive().max(0) + 1).ln() / 6.0,
+            f64::from(b.concentration().max(0) + 1).ln() / 6.0,
+            (f64::from(b.full_power_point().max(0)) / 10.0).min(2.0),
+            f64::from(u8::from(st == 1)),
+            f64::from(u8::from(st == 2 || st == 4)),
+            f64::from(u8::from(st == 3)),
+            f64::from(b.drinks_remaining().max(0)) / 4.0,
+            f64::from(b.hold_len().min(4) as u32) / 4.0,
+        ]
+    }
+
+    #[inline]
+    fn observe_vec(&mut self, phi: &[f64; RIDGE_DIM], target: f64, weight: f64) {
+        for i in 0..RIDGE_DIM {
+            let wi = weight * phi[i];
+            self.xty[i] += wi * target;
+            for j in i..RIDGE_DIM {
+                self.xtx[i][j] += wi * phi[j];
+            }
+        }
+        self.count = self.count.saturating_add(1);
+        if self.count >= 32 && (self.count & 31) == 0 {
+            self.fit();
+        }
+    }
+
+    #[inline]
+    fn observe(&mut self, b: &LiveSim, terminal_score: i32, weight: f64) {
+        if terminal_score <= 0 {
+            return;
+        }
+        let phi = Self::features(b);
+        let y = f64::from(terminal_score).ln();
+        self.observe_vec(&phi, y, weight);
+    }
+
+    fn fit(&mut self) {
+        // Symmetric Cholesky L * L^T = XtX + lambda * I.
+        let mut l = [[0.0f64; RIDGE_DIM]; RIDGE_DIM];
+        for i in 0..RIDGE_DIM {
+            for j in 0..=i {
+                let mut sum = if i >= j { self.xtx[j][i] } else { self.xtx[i][j] };
+                if i == j {
+                    // Do not regularize bias term heavily; regularize slopes with RIDGE_LAMBDA.
+                    sum += if i == 0 { 1e-4 } else { RIDGE_LAMBDA };
+                }
+                for k in 0..j {
+                    sum -= l[i][k] * l[j][k];
+                }
+                if i == j {
+                    if sum <= 1e-12 || !sum.is_finite() {
+                        return;
+                    }
+                    l[i][j] = sum.sqrt();
+                } else {
+                    l[i][j] = sum / l[j][j];
+                }
+            }
+        }
+        // Forward substitution: L * z = Xty
+        let mut z = [0.0f64; RIDGE_DIM];
+        for i in 0..RIDGE_DIM {
+            let mut sum = self.xty[i];
+            for k in 0..i {
+                sum -= l[i][k] * z[k];
+            }
+            z[i] = sum / l[i][i];
+        }
+        // Backward substitution: L^T * w = z
+        let mut w = [0.0f64; RIDGE_DIM];
+        for i in (0..RIDGE_DIM).rev() {
+            let mut sum = z[i];
+            for k in (i + 1)..RIDGE_DIM {
+                sum -= l[k][i] * w[k];
+            }
+            w[i] = sum / l[i][i];
+            if !w[i].is_finite() {
+                return;
+            }
+        }
+        self.w = w;
+        self.ready = true;
+    }
+
+    #[inline]
+    fn predict(&self, b: &LiveSim) -> f64 {
+        let phi = Self::features(b);
+        let mut acc = 0.0;
+        for i in 0..RIDGE_DIM {
+            acc += self.w[i] * phi[i];
+        }
+        acc
+    }
+}
 
 #[derive(Default)]
 struct PairHasher(u64);
@@ -487,6 +621,7 @@ pub(super) fn search(
     let mut policy = PortfolioFastPolicy::new_boxed();
     let mut scratch = FastPlayoutScratch::new(root);
     let mut best_buf = BestLine::empty(-1);
+    let mut ridge = OnlineRidgeValue::new();
     let mut stats = SearchStats { rollouts: 0, steps: 0 };
     let mut local_best = LineRank::MIN;
     let mut seen_elite_score = i32::MIN;
@@ -569,6 +704,7 @@ pub(super) fn search(
                 // so Chokudai can branch off any intermediate turn of the best known route!
                 for (i, b) in g.before.iter().enumerate() {
                     if i > 0 && b.turn() > start_turn && b.turn() <= limit_turn && b.play_count() == 0 {
+                        ridge.observe(b, g.rank.score, 2.0);
                         let li = (b.turn() - start_turn) as usize;
                         if li < span {
                             layers[li].admit_and_insert(
@@ -606,15 +742,58 @@ pub(super) fn search(
                 };
                 expanded_any = true;
                 let root_mask = (li == 0 && p_prefix.is_empty()).then_some(legal);
-                let children = expand_one_turn(
+                let base_cap = if li == 0 { (max_children * 3 / 2).min(48) } else { max_children };
+                let gen_cap = if ridge.ready { (base_cap + 10).min(48) } else { base_cap };
+                let mut children = expand_one_turn(
                     &p_board,
                     root_mask,
                     &policy,
                     rng,
                     drink_hold_bias,
-                    if li == 0 { (max_children * 3 / 2).min(48) } else { max_children },
+                    gen_cap,
                     deadline,
                 );
+                if ridge.ready && children.len() > base_cap {
+                    // Online Ridge pre-screen: keep top (base_cap - 4) highest-predicted children
+                    // PLUS 4 diverse children (favoring unseen MAP-Elites niches) so Chokudai screens
+                    // +55% more turn-boundary states at identical rollout cost per pass!
+                    let mut scored: Vec<(usize, f64, bool)> = children
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (_, nb))| {
+                            let unseen = if !nb.is_finished() && nb.turn() <= limit_turn {
+                                let nli = (nb.turn() - start_turn) as usize;
+                                nli > li && nli < span && !layers[nli].niches.contains_key(&niche_key(nb, coarse))
+                            } else {
+                                true
+                            };
+                            (idx, ridge.predict(nb), unseen)
+                        })
+                        .collect();
+                    scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    let mut keep = vec![false; children.len()];
+                    let top_k = base_cap.saturating_sub(4);
+                    for &(idx, _, _) in scored.iter().take(top_k) {
+                        keep[idx] = true;
+                    }
+                    let mut extra = 0usize;
+                    for &(idx, _, unseen) in scored.iter().skip(top_k) {
+                        if extra >= 4 { break; }
+                        if unseen {
+                            keep[idx] = true;
+                            extra += 1;
+                        }
+                    }
+                    for &(idx, _, _) in scored.iter().skip(top_k) {
+                        if extra >= 4 { break; }
+                        if !keep[idx] {
+                            keep[idx] = true;
+                            extra += 1;
+                        }
+                    }
+                    let mut keep_it = keep.into_iter();
+                    children.retain(|_| keep_it.next().unwrap_or(false));
+                }
                 for (turn_cmds, next_board) in children {
                     if Instant::now() >= deadline {
                         break;
@@ -654,6 +833,9 @@ pub(super) fn search(
                     );
                     if est_rank == LineRank::MIN {
                         continue;
+                    }
+                    if !next_board.is_finished() {
+                        ridge.observe(&next_board, est_rank.score, 1.0);
                     }
                     // Publish any strict improvement to the shared island elite immediately!
                     if est_rank.score > best_score_ref.load(std::sync::atomic::Ordering::Relaxed)
@@ -799,5 +981,29 @@ mod tests {
         let g = elite.into_inner().unwrap().unwrap();
         assert_eq!(g.rank.score, 75);
         assert_eq!(g.commands.iter().map(|c| c.action).collect::<Vec<_>>(), [-2, -1]);
+    }
+
+    #[test]
+    fn online_ridge_cholesky_recovers_linear_value_function() {
+        let mut ridge = OnlineRidgeValue::new();
+        let mut rng = 0x1234_5678u32;
+        for _ in 0..96 {
+            let mut phi = [0.0f64; RIDGE_DIM];
+            phi[0] = 1.0;
+            for v in phi.iter_mut().skip(1) {
+                *v = f64::from(sample_u32(&mut rng) & 1023) / 1024.0;
+            }
+            let target = 8.5 + 2.0 * phi[3] + 1.5 * phi[6] - 0.8 * phi[1];
+            ridge.observe_vec(&phi, target, 1.0);
+        }
+        assert!(ridge.ready);
+        let mut test_phi = [0.0f64; RIDGE_DIM];
+        test_phi[0] = 1.0;
+        test_phi[1] = 0.5;
+        test_phi[3] = 0.7;
+        test_phi[6] = 0.8;
+        let pred: f64 = test_phi.iter().zip(ridge.w.iter()).map(|(a, b)| a * b).sum();
+        let expected = 8.5 + 2.0 * 0.7 + 1.5 * 0.8 - 0.8 * 0.5;
+        assert!((pred - expected).abs() < 0.25, "pred={pred}, expected={expected}");
     }
 }
