@@ -16,6 +16,19 @@ use serde_json::{json, Map, Value};
 use crate::search::{gnrpa_solve_board_with_options, SearchObjective, SolveOptions};
 use crate::{b, n, s, Cell, Engine, Master, R};
 
+/// In-exam dynamic grow effect entry with runtime type and merged value
+/// (`ExamCardData.GrowEffectExamStartAfterList`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenGrowEffect {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub effect_type: String,
+    #[serde(default)]
+    pub value: i32,
+}
+
 /// Single card entry in an [`OpenBoardSnapshot`] zone (`hand`, `deck`, `grave`, `lost`, `hold`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +53,9 @@ pub struct OpenCard {
     /// In-exam dynamic grow effect IDs accumulated during the exam (`ExamCardData.GrowEffectExamStartAfterList`).
     #[serde(default)]
     pub dynamic_grow_effect_ids: Vec<String>,
+    /// In-exam dynamic grow effect entries with runtime type and merged value (`ExamCardData.GrowEffectExamStartAfterList`).
+    #[serde(default)]
+    pub dynamic_grow_effects: Vec<OpenGrowEffect>,
     #[serde(default)]
     pub support_upgrade_ids: Vec<String>,
     #[serde(default)]
@@ -299,7 +315,101 @@ struct CardSignature {
     dynamic_grow_effect_ids: Vec<String>,
     lesson_value_add: i32,
     lesson_hit_add: i32,
+    has_non_lesson_deltas: bool,
+    non_lesson_grow_deltas: Vec<(String, i32)>,
     is_move_effect_used_in_turn: bool,
+}
+
+fn short_grow_type(raw: &str) -> &str {
+    raw.strip_prefix("ProduceCardGrowEffectType_").unwrap_or(raw)
+}
+
+fn non_lesson_grow_family(gt_short: &str) -> Option<(&'static str, i32)> {
+    match gt_short {
+        "CostAdd" => Some(("cost", 1)),
+        "CostReduce" => Some(("cost", -1)),
+        "CostPenetrateAdd" => Some(("cost_penetrate", 1)),
+        "CostPenetrateReduce" => Some(("cost_penetrate", -1)),
+        "BlockAdd" => Some(("block", 1)),
+        "BlockReduce" => Some(("block", -1)),
+        "CostFullPowerPointAdd" => Some(("cost_fpp", 1)),
+        "CostFullPowerPointReduce" => Some(("cost_fpp", -1)),
+        "FullPowerPointAdd" => Some(("fpp", 1)),
+        "FullPowerPointReduce" => Some(("fpp", -1)),
+        "ReviewAdd" => Some(("review", 1)),
+        "ReviewReduce" => Some(("review", -1)),
+        "AggressiveAdd" => Some(("aggressive", 1)),
+        "AggressiveReduce" => Some(("aggressive", -1)),
+        "LessonBuffAdd" => Some(("lesson_buff", 1)),
+        "LessonBuffReduce" => Some(("lesson_buff", -1)),
+        _ => None,
+    }
+}
+
+fn is_mergeable_non_lesson_grow_id(id: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "g_effect-cost_add-",
+        "g_effect-cost_reduce-",
+        "g_effect-cost_penetrate_add-",
+        "g_effect-cost_penetrate_reduce-",
+        "g_effect-block_add-",
+        "g_effect-block_reduce-",
+        "g_effect-cost_full_power_point_add-",
+        "g_effect-cost_full_power_point_reduce-",
+        "g_effect-full_power_point_add-",
+        "g_effect-full_power_point_reduce-",
+        "g_effect-review_add-",
+        "g_effect-review_reduce-",
+        "g_effect-aggressive_add-",
+        "g_effect-aggressive_reduce-",
+        "g_effect-lesson_buff_add-",
+        "g_effect-lesson_buff_reduce-",
+    ];
+    PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+fn finalize_non_lesson_deltas(mut acc: Vec<(&'static str, i32)>) -> Vec<(String, i32)> {
+    acc.sort_by_key(|(k, _)| *k);
+    let mut out: Vec<(String, i32)> = Vec::new();
+    for (k, v) in acc {
+        if let Some(last) = out.last_mut() {
+            if last.0 == k {
+                last.1 += v;
+                continue;
+            }
+        }
+        out.push((k.to_string(), v));
+    }
+    out.retain(|(_, v)| *v != 0);
+    out
+}
+
+fn normalize_dynamic_grow_ids(
+    ids: &[String],
+    norm_lesson_val: bool,
+    norm_lesson_hit: bool,
+    norm_non_lesson: bool,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if norm_lesson_val
+            && (id.starts_with("g_effect-lesson_add-") || id.starts_with("g_effect-lesson_reduce-"))
+        {
+            continue;
+        }
+        if norm_lesson_hit
+            && (id.starts_with("g_effect-lesson_count_add-")
+                || id.starts_with("g_effect-lesson_count_reduce-"))
+        {
+            continue;
+        }
+        if norm_non_lesson && is_mergeable_non_lesson_grow_id(id) {
+            continue;
+        }
+        out.push(id.clone());
+    }
+    out.sort();
+    out
 }
 
 impl CardSignature {
@@ -308,9 +418,41 @@ impl CardSignature {
             || self.upgrade_count != other.upgrade_count
             || self.customize_count != other.customize_count
             || self.customize_grow_effect_ids != other.customize_grow_effect_ids
-            || self.dynamic_grow_effect_ids != other.dynamic_grow_effect_ids
             || self.is_move_effect_used_in_turn != other.is_move_effect_used_in_turn
         {
+            return false;
+        }
+        if self.has_non_lesson_deltas
+            && other.has_non_lesson_deltas
+            && self.non_lesson_grow_deltas != other.non_lesson_grow_deltas
+        {
+            return false;
+        }
+        let norm_lesson_val =
+            self.lesson_value_add != 0 && self.lesson_value_add == other.lesson_value_add;
+        let norm_lesson_hit =
+            self.lesson_hit_add != 0 && self.lesson_hit_add == other.lesson_hit_add;
+        let norm_non_lesson = self.has_non_lesson_deltas
+            && other.has_non_lesson_deltas
+            && self.non_lesson_grow_deltas == other.non_lesson_grow_deltas;
+        let dyn_match = if self.dynamic_grow_effect_ids == other.dynamic_grow_effect_ids {
+            true
+        } else if norm_lesson_val || norm_lesson_hit || norm_non_lesson {
+            normalize_dynamic_grow_ids(
+                &self.dynamic_grow_effect_ids,
+                norm_lesson_val,
+                norm_lesson_hit,
+                norm_non_lesson,
+            ) == normalize_dynamic_grow_ids(
+                &other.dynamic_grow_effect_ids,
+                norm_lesson_val,
+                norm_lesson_hit,
+                norm_non_lesson,
+            )
+        } else {
+            false
+        };
+        if !dyn_match {
             return false;
         }
         let has_dyn = !self.dynamic_grow_effect_ids.is_empty();
@@ -332,8 +474,38 @@ impl CardIdentity {
     fn from_open_card(c: &OpenCard) -> Self {
         let mut customize_grow_effect_ids = c.customize_grow_effect_ids.clone();
         customize_grow_effect_ids.sort();
-        let mut dynamic_grow_effect_ids = c.dynamic_grow_effect_ids.clone();
+        let mut dynamic_grow_effect_ids = if !c.dynamic_grow_effect_ids.is_empty() {
+            c.dynamic_grow_effect_ids.clone()
+        } else {
+            c.dynamic_grow_effects
+                .iter()
+                .filter(|g| !g.id.is_empty())
+                .map(|g| g.id.clone())
+                .collect()
+        };
         dynamic_grow_effect_ids.sort();
+        let mut lesson_value_add = c.lesson_value_add;
+        let mut lesson_hit_add = c.lesson_hit_add;
+        let derive_val = lesson_value_add == 0;
+        let derive_hit = lesson_hit_add == 0;
+        let has_non_lesson_deltas =
+            !c.dynamic_grow_effects.is_empty() || c.dynamic_grow_effect_ids.is_empty();
+        let mut non_lesson_acc = Vec::new();
+        for g in &c.dynamic_grow_effects {
+            let gt = short_grow_type(&g.effect_type);
+            match gt {
+                "LessonAdd" if derive_val => lesson_value_add += g.value,
+                "LessonReduce" if derive_val => lesson_value_add -= g.value,
+                "LessonCountAdd" if derive_hit => lesson_hit_add += g.value,
+                "LessonCountReduce" if derive_hit => lesson_hit_add -= g.value,
+                _ => {
+                    if let Some((fam, sign)) = non_lesson_grow_family(gt) {
+                        non_lesson_acc.push((fam, g.value * sign));
+                    }
+                }
+            }
+        }
+        let non_lesson_grow_deltas = finalize_non_lesson_deltas(non_lesson_acc);
         Self {
             guid: c.guid.as_deref().filter(|g| !g.is_empty()).map(str::to_owned),
             sig: CardSignature {
@@ -342,8 +514,10 @@ impl CardIdentity {
                 customize_count: c.customize_count,
                 customize_grow_effect_ids,
                 dynamic_grow_effect_ids,
-                lesson_value_add: c.lesson_value_add,
-                lesson_hit_add: c.lesson_hit_add,
+                lesson_value_add,
+                lesson_hit_add,
+                has_non_lesson_deltas,
+                non_lesson_grow_deltas,
                 is_move_effect_used_in_turn: c.is_move_effect_used_in_turn,
             },
         }
@@ -362,6 +536,27 @@ impl CardIdentity {
             .map(str::to_owned)
             .collect();
         dynamic_grow_effect_ids.sort();
+        let mut extra_lesson_val = 0i32;
+        let mut extra_lesson_hit = 0i32;
+        let mut non_lesson_acc = Vec::new();
+        for m in card.added_grows() {
+            let gt = short_grow_type(s(&m["growType"]));
+            let val = n(&m["value"]);
+            if let Some((fam, sign)) = non_lesson_grow_family(gt) {
+                non_lesson_acc.push((fam, val * sign));
+            }
+            if b(&m["_fromDynamic"]) {
+                continue;
+            }
+            match gt {
+                "LessonAdd" => extra_lesson_val += val,
+                "LessonReduce" => extra_lesson_val -= val,
+                "LessonCountAdd" => extra_lesson_hit += val,
+                "LessonCountReduce" => extra_lesson_hit -= val,
+                _ => {}
+            }
+        }
+        let non_lesson_grow_deltas = finalize_non_lesson_deltas(non_lesson_acc);
         Self {
             guid: card.guid_str().filter(|g| !g.is_empty()).map(str::to_owned),
             sig: CardSignature {
@@ -370,8 +565,10 @@ impl CardIdentity {
                 customize_count: card.customize_count(),
                 customize_grow_effect_ids,
                 dynamic_grow_effect_ids,
-                lesson_value_add: card.lesson_value_add(),
-                lesson_hit_add: card.lesson_hit_add(),
+                lesson_value_add: card.lesson_value_add() + extra_lesson_val,
+                lesson_hit_add: card.lesson_hit_add() + extra_lesson_hit,
+                has_non_lesson_deltas: true,
+                non_lesson_grow_deltas,
                 is_move_effect_used_in_turn: card.move_effect_used_turn() == Some(current_turn as i64),
             },
         }
@@ -415,6 +612,29 @@ impl CardIdentity {
                 ids
             };
         dynamic_grow_effect_ids.sort();
+        let mut extra_lesson_val = 0i32;
+        let mut extra_lesson_hit = 0i32;
+        let mut non_lesson_acc = Vec::new();
+        if let Some(added) = cell["addedGrows"].as_array() {
+            for m in added {
+                let gt = short_grow_type(s(&m["growType"]));
+                let val = n(&m["value"]);
+                if let Some((fam, sign)) = non_lesson_grow_family(gt) {
+                    non_lesson_acc.push((fam, val * sign));
+                }
+                if b(&m["_fromDynamic"]) {
+                    continue;
+                }
+                match gt {
+                    "LessonAdd" => extra_lesson_val += val,
+                    "LessonReduce" => extra_lesson_val -= val,
+                    "LessonCountAdd" => extra_lesson_hit += val,
+                    "LessonCountReduce" => extra_lesson_hit -= val,
+                    _ => {}
+                }
+            }
+        }
+        let non_lesson_grow_deltas = finalize_non_lesson_deltas(non_lesson_acc);
         let is_move_effect_used_in_turn = cell["_moveEffectUsedTurn"]
             .as_i64()
             .is_some_and(|t| t == current_turn as i64);
@@ -426,8 +646,10 @@ impl CardIdentity {
                 customize_count: n(&cell["customizeCount"]),
                 customize_grow_effect_ids,
                 dynamic_grow_effect_ids,
-                lesson_value_add: n(&cell["lessonValueAdd"]),
-                lesson_hit_add: n(&cell["lessonHitAdd"]),
+                lesson_value_add: n(&cell["lessonValueAdd"]) + extra_lesson_val,
+                lesson_hit_add: n(&cell["lessonHitAdd"]) + extra_lesson_hit,
+                has_non_lesson_deltas: true,
+                non_lesson_grow_deltas,
                 is_move_effect_used_in_turn,
             },
         }
@@ -1075,70 +1297,6 @@ impl OpenBoardSnapshot {
         let bytes = serde_json::to_vec(&board_json)
             .map_err(|e| format!("failed to serialize board json: {e}"))?;
         let mut engine = Engine::from_json(Arc::clone(master), &bytes)?;
-        let mut materialized_dynamic_grows = false;
-        {
-            let all_cards: Vec<crate::C> = engine
-                .pools
-                .hand
-                .iter()
-                .chain(engine.pools.deck.iter())
-                .chain(engine.pools.grave.iter())
-                .chain(engine.pools.hold.iter())
-                .chain(engine.pools.lost.iter())
-                .copied()
-                .collect();
-            let master_ref = engine.pin_master();
-            for c in all_cards {
-                let card_ref = engine.card(c);
-                let dyn_ids: Vec<Cell> = card_ref.dynamic_ids().to_vec();
-                if dyn_ids.is_empty() {
-                    continue;
-                }
-                let has_lesson_val = card_ref.lesson_value_add() != 0;
-                let has_lesson_hit = card_ref.lesson_hit_add() != 0;
-                let mut to_push = Vec::new();
-                for gid_cell in &dyn_ids {
-                    let grow = if let Some(gid) = gid_cell.as_str() {
-                        let g = master_ref.grow(gid);
-                        (!g.is_null()).then(|| g.clone())
-                    } else if gid_cell.is_object() {
-                        let gid = s(&gid_cell["id"]);
-                        if !gid.is_empty() {
-                            let g = master_ref.grow(gid);
-                            (!g.is_null()).then(|| g.clone())
-                        } else if !s(&gid_cell["growType"]).is_empty() {
-                            Some(gid_cell.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(mut g) = grow {
-                        let gt = s(&g["growType"]);
-                        if has_lesson_val && gt.ends_with("LessonAdd") {
-                            continue;
-                        }
-                        if has_lesson_hit && gt.ends_with("LessonCountAdd") {
-                            continue;
-                        }
-                        g["_fromDynamic"] = Cell::Bool(true);
-                        to_push.push(g);
-                    }
-                }
-                if !to_push.is_empty() {
-                    let card_m = engine.card_mut(c);
-                    // Seed `granted` before pushing materialized `dynamic_ids` so
-                    // `visible_grow_ids()` does not double-count them while still surfacing
-                    // subsequent mid-plan `ExamAddGrowEffect` grants.
-                    card_m.record_grow_grant(&Cell::Null);
-                    for op in to_push {
-                        card_m.push_added_grow(op);
-                    }
-                    materialized_dynamic_grows = true;
-                }
-            }
-        }
         let live_plays = if self.is_turn_card_play_end {
             self.turn_card_play_count.max(engine.play_per_turn)
         } else {
@@ -1155,9 +1313,6 @@ impl OpenBoardSnapshot {
             } else {
                 0
             };
-            engine.sim = None;
-            engine.prepare_wire_sim();
-        } else if materialized_dynamic_grows {
             engine.sim = None;
             engine.prepare_wire_sim();
         }
@@ -1236,11 +1391,11 @@ impl OpenBoardSnapshot {
             })
             .collect();
 
-        let hand: Vec<Value> = self.hand.iter().map(|c| card_to_engine_json(c, turn)).collect();
-        let deck: Vec<Value> = self.deck.iter().map(|c| card_to_engine_json(c, turn)).collect();
-        let grave: Vec<Value> = self.grave.iter().map(|c| card_to_engine_json(c, turn)).collect();
-        let lost: Vec<Value> = self.lost.iter().map(|c| card_to_engine_json(c, turn)).collect();
-        let hold: Vec<Value> = self.hold.iter().map(|c| card_to_engine_json(c, turn)).collect();
+        let hand: Vec<Value> = self.hand.iter().map(|c| card_to_engine_json(c, turn, master)).collect();
+        let deck: Vec<Value> = self.deck.iter().map(|c| card_to_engine_json(c, turn, master)).collect();
+        let grave: Vec<Value> = self.grave.iter().map(|c| card_to_engine_json(c, turn, master)).collect();
+        let lost: Vec<Value> = self.lost.iter().map(|c| card_to_engine_json(c, turn, master)).collect();
+        let hold: Vec<Value> = self.hold.iter().map(|c| card_to_engine_json(c, turn, master)).collect();
 
         // Engine merges identical drink IDs into a single entry with `uses += 1`; track first live slot per ID.
         let mut drinks: Vec<Value> = Vec::new();
@@ -1368,11 +1523,36 @@ impl OpenBoardSnapshot {
             self.playable_value_add_count.max(0)
         };
         if extra_add > 0 {
-            pre_statuses.push(json!({
+            let mut st = json!({
                 "kind": "playableValueAdd",
                 "value": extra_add,
                 "turns": 1,
-            }));
+            });
+            let is_passing_turn_start = self.status_effects.iter().find_map(|se| {
+                let is_pva = se
+                    .get("className")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c == "PlayableValueAddStatusEffect")
+                    || se
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.ends_with("PlayableValueAdd"));
+                if is_pva {
+                    se.get("isPassingTurnStart").and_then(Value::as_bool)
+                } else {
+                    None
+                }
+            });
+            let granted_this_turn = match is_passing_turn_start {
+                Some(passing) => !passing,
+                None => self.turn_card_play_count > 0,
+            };
+            if granted_this_turn {
+                st.as_object_mut()
+                    .unwrap()
+                    .insert("grantedTurn".into(), Value::from(turn));
+            }
+            pre_statuses.push(st);
         }
 
         let plan_type = if self.plan_type.is_empty() || self.plan_type == "Unknown" {
@@ -1490,18 +1670,125 @@ impl OpenBoardSnapshot {
     }
 }
 
-fn card_to_engine_json(c: &OpenCard, current_turn: i32) -> Value {
+fn card_to_engine_json(c: &OpenCard, current_turn: i32, master: &Master) -> Value {
+    let dynamic_ids: Vec<String> = if !c.dynamic_grow_effect_ids.is_empty() {
+        c.dynamic_grow_effect_ids.clone()
+    } else {
+        c.dynamic_grow_effects
+            .iter()
+            .filter(|g| !g.id.is_empty())
+            .map(|g| g.id.clone())
+            .collect()
+    };
+    let mut lesson_val = c.lesson_value_add;
+    let mut lesson_hit = c.lesson_hit_add;
+    let mut has_explicit_lesson_val = lesson_val != 0;
+    let mut has_explicit_lesson_hit = lesson_hit != 0;
+    let mut added_grows: Vec<Value> = Vec::new();
+
+    if !c.dynamic_grow_effects.is_empty() {
+        let had_lesson_val = lesson_val != 0;
+        let had_lesson_hit = lesson_hit != 0;
+        for g in &c.dynamic_grow_effects {
+            let master_row = if !g.id.is_empty() {
+                master.grow(&g.id)
+            } else {
+                &Cell::Null
+            };
+            let grow_type = if !g.effect_type.is_empty() {
+                g.effect_type.as_str()
+            } else if !master_row.is_null() {
+                s(&master_row["growType"])
+            } else {
+                ""
+            };
+            if grow_type.is_empty() {
+                continue;
+            }
+            let gt_short = short_grow_type(grow_type);
+            let eff_val = if g.value != 0 || master_row.is_null() || !g.effect_type.is_empty() {
+                g.value
+            } else {
+                n(&master_row["value"])
+            };
+            if gt_short == "LessonAdd" {
+                if !had_lesson_val {
+                    lesson_val += eff_val;
+                }
+                has_explicit_lesson_val = true;
+                continue;
+            }
+            if gt_short == "LessonReduce" {
+                if !had_lesson_val {
+                    lesson_val -= eff_val;
+                }
+                has_explicit_lesson_val = true;
+                continue;
+            }
+            if gt_short == "LessonCountAdd" {
+                if !had_lesson_hit {
+                    lesson_hit += eff_val;
+                }
+                has_explicit_lesson_hit = true;
+                continue;
+            }
+            if gt_short == "LessonCountReduce" {
+                if !had_lesson_hit {
+                    lesson_hit -= eff_val;
+                }
+                has_explicit_lesson_hit = true;
+                continue;
+            }
+            let mut entry = if !master_row.is_null() {
+                serde_json::to_value(master_row).unwrap_or_else(|_| json!({}))
+            } else {
+                json!({})
+            };
+            if let Some(map) = entry.as_object_mut() {
+                if !g.id.is_empty() {
+                    map.insert("growEffectId".into(), Value::String(g.id.clone()));
+                }
+                map.insert("growType".into(), Value::String(grow_type.to_string()));
+                map.insert("value".into(), Value::from(eff_val));
+                map.insert("_fromDynamic".into(), Value::Bool(true));
+            }
+            added_grows.push(entry);
+        }
+    } else if !c.dynamic_grow_effect_ids.is_empty() {
+        for gid in &c.dynamic_grow_effect_ids {
+            let master_row = master.grow(gid);
+            if master_row.is_null() {
+                continue;
+            }
+            let gt_short = short_grow_type(s(&master_row["growType"]));
+            if matches!(
+                gt_short,
+                "LessonAdd" | "LessonReduce" | "LessonCountAdd" | "LessonCountReduce"
+            ) {
+                continue;
+            }
+            let mut entry = serde_json::to_value(master_row).unwrap_or_else(|_| json!({}));
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("_fromDynamic".into(), Value::Bool(true));
+            }
+            added_grows.push(entry);
+        }
+    }
+
     let mut obj = json!({
         "id": c.id,
         "name": c.name.as_deref().unwrap_or(&c.id),
         "upgradeCount": c.upgrade_count,
         "customizeCount": c.customize_count,
         "customizeGrowEffectIds": c.customize_grow_effect_ids,
-        "dynamicGrowEffectIds": c.dynamic_grow_effect_ids,
+        "dynamicGrowEffectIds": dynamic_ids,
         "fixedDeckOrder": c.fixed_deck_order,
     });
     let m = obj.as_object_mut().unwrap();
-    if let Some(ref guid) = c.guid {
+    if !added_grows.is_empty() {
+        m.insert("addedGrows".into(), Value::Array(added_grows));
+    }
+    if let Some(guid) = &c.guid {
         if !guid.is_empty() {
             m.insert("guid".into(), Value::String(guid.clone()));
         }
@@ -1522,11 +1809,11 @@ fn card_to_engine_json(c: &OpenCard, current_turn: i32) -> Value {
     if !c.support_upgrade_ids.is_empty() {
         m.insert("supportUpgradeIds".into(), json!(c.support_upgrade_ids));
     }
-    if c.lesson_value_add != 0 {
-        m.insert("lessonValueAdd".into(), Value::from(c.lesson_value_add));
+    if has_explicit_lesson_val {
+        m.insert("lessonValueAdd".into(), Value::from(lesson_val));
     }
-    if c.lesson_hit_add != 0 {
-        m.insert("lessonHitAdd".into(), Value::from(c.lesson_hit_add));
+    if has_explicit_lesson_hit {
+        m.insert("lessonHitAdd".into(), Value::from(lesson_hit));
     }
     obj
 }
@@ -3972,5 +4259,586 @@ mod tests {
             .step_select_with_candidates(&[g1, g2], 2, 2)
             .expect("guided candidate must not be stolen by unguided planned entry");
         assert_eq!(sel_dec.action, OpenAction::Select { indices: vec![1, 0] });
+    }
+
+    #[test]
+    fn materialized_dynamic_grow_then_mid_plan_add_grow_matches_unity_merged_signature() {
+        use crate::{data, master_pack::REQUIRED_TABLES};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceCardSearch"] = data!([
+            {
+                "id": "search_hand",
+                "cardPositionType": "ProduceCardPositionType_Hand"
+            }
+        ]);
+        tables["ProduceExamEffect"] = data!([
+            {
+                "id": "eff_hit_20",
+                "effectType": "ProduceExamEffectType_ExamLesson",
+                "effectValue1": 20,
+                "effectCount": 1
+            },
+            {
+                "id": "eff_toughness",
+                "effectType": "ProduceExamEffectType_ExamAddGrowEffect",
+                "produceCardSearchId": "search_hand",
+                "pickRangeType": "ProducePickRangeType_All",
+                "produceCardGrowEffectIds": ["g_effect-lesson_add-14", "g_effect-cost_add-1"]
+            }
+        ]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {
+                "id": "g_effect-lesson_add-1",
+                "effectType": "ProduceCardGrowEffectType_LessonAdd",
+                "value": 1
+            },
+            {
+                "id": "g_effect-lesson_add-14",
+                "effectType": "ProduceCardGrowEffectType_LessonAdd",
+                "value": 14
+            },
+            {
+                "id": "g_effect-cost_add-1",
+                "effectType": "ProduceCardGrowEffectType_CostAdd",
+                "value": 1
+            },
+            {
+                "id": "g_cost_down",
+                "effectType": "ProduceCardGrowEffectType_CostReduce",
+                "value": 2
+            }
+        ]);
+        tables["ProduceCard"] = data!([
+            {
+                "id": "card_tough",
+                "upgradeCount": 0,
+                "name": "Toughness",
+                "category": "ProduceCardCategory_ActiveSkill",
+                "stamina": 1,
+                "playEffects": [{ "produceExamEffectId": "eff_toughness" }]
+            },
+            {
+                "id": "card_target",
+                "upgradeCount": 0,
+                "name": "Target Hit",
+                "category": "ProduceCardCategory_ActiveSkill",
+                "stamina": 4,
+                "playEffects": [{ "produceExamEffectId": "eff_hit_20" }]
+            }
+        ]);
+        tables["ExamSetting"] = data!([
+            { "id": "p_exam_setting-1", "turnStartDistribute": 0, "examTurnEndRecoveryStamina": 0, "handLimit": 5 }
+        ]);
+        let master = Arc::new(
+            Master::from_pack(data!({
+                "version": 2,
+                "rules": { "fullPowerAutoEntry": 10 },
+                "tables": tables
+            }))
+            .unwrap(),
+        );
+
+        let mut card_tough = make_card("card_tough");
+        card_tough.guid = Some("guid-tough".into());
+
+        let mut card_target = make_card("card_target");
+        card_target.guid = Some("guid-target".into());
+        card_target.dynamic_grow_effect_ids = vec![
+            "g_effect-lesson_add-1".into(),
+            "g_cost_down".into(),
+        ];
+        card_target.dynamic_grow_effects = vec![
+            OpenGrowEffect {
+                id: "g_effect-lesson_add-1".into(),
+                effect_type: "ProduceCardGrowEffectType_LessonAdd".into(),
+                value: 23,
+            },
+            OpenGrowEffect {
+                id: "g_cost_down".into(),
+                effect_type: "ProduceCardGrowEffectType_CostReduce".into(),
+                value: 2,
+            },
+        ];
+        card_target.lesson_value_add = 23;
+
+        let mut snap1 = sample_exam_snapshot(0, false);
+        snap1.limit_turn = 1;
+        snap1.stamina = 20;
+        snap1.max_stamina = 20;
+        snap1.playable_value_add_count = 1; // 2 plays this turn
+        snap1.hand = vec![card_tough.clone(), card_target.clone()];
+        snap1.deck.clear();
+
+        let (mut eng, _) = snap1.build_engine(&master).unwrap();
+        // Play `card_tough`: grants `g_effect-lesson_add-14` + `g_effect-cost_add-1` to `card_target`.
+        eng.step(0).unwrap();
+        let target_after = eng.card(eng.pools.hand[0]);
+        let mut vis: Vec<&str> = target_after.visible_grow_ids().collect();
+        vis.sort();
+        assert_eq!(
+            vis,
+            vec![
+                "g_cost_down",
+                "g_effect-cost_add-1",
+                "g_effect-lesson_add-1",
+                "g_effect-lesson_add-14",
+            ]
+        );
+
+        let eng_id = CardIdentity::from_engine_card(target_after, 1);
+        assert_eq!(eng_id.sig.lesson_value_add, 37);
+
+        // Live Unity merges `g_effect-lesson_add-14` into `g_effect-lesson_add-1` (Value = 23 + 14 = 37).
+        let mut live_merged = card_target.clone();
+        live_merged.dynamic_grow_effect_ids = vec![
+            "g_effect-lesson_add-1".into(),
+            "g_cost_down".into(),
+            "g_effect-cost_add-1".into(),
+        ];
+        live_merged.dynamic_grow_effects = vec![
+            OpenGrowEffect {
+                id: "g_effect-lesson_add-1".into(),
+                effect_type: "ProduceCardGrowEffectType_LessonAdd".into(),
+                value: 37,
+            },
+            OpenGrowEffect {
+                id: "g_cost_down".into(),
+                effect_type: "ProduceCardGrowEffectType_CostReduce".into(),
+                value: 2,
+            },
+            OpenGrowEffect {
+                id: "g_effect-cost_add-1".into(),
+                effect_type: "ProduceCardGrowEffectType_CostAdd".into(),
+                value: 1,
+            },
+        ];
+        live_merged.lesson_value_add = 37;
+        assert!(
+            eng_id.matches(&CardIdentity::from_open_card(&live_merged)),
+            "engine card with appended lesson_add-14 must match Unity merged lesson_add-1 when lesson_value_add matches"
+        );
+
+        // Different lesson_value_add must NOT falsely match.
+        let mut live_wrong_val = live_merged.clone();
+        live_wrong_val.lesson_value_add = 36;
+        assert!(!eng_id.matches(&CardIdentity::from_open_card(&live_wrong_val)));
+
+        // Playing `card_target` deals 20 + 37 = 57 score and spends 4 - 2 + 1 = 3 stamina (20 - 1 - 3 = 16).
+        eng.step(0).unwrap();
+        assert_eq!(eng.score_of(), 57);
+        assert_eq!(eng.stamina, 16);
+
+        // Full OpenGnrpaSession cached replay across `card_tough` -> `card_target` must hit PlanCache with 0 drift.
+        let mut session = OpenGnrpaSession::new();
+        let opts = SolveOptions {
+            level: 1,
+            inner_iter: 16,
+            ..SolveOptions::default()
+        };
+        let dec1 = session.step(&master, &snap1, &opts).unwrap();
+        assert_eq!(dec1.source, OpenDecisionSource::PlanSolve);
+        assert_eq!(dec1.action, OpenAction::Play { index: 0 });
+
+        let mut snap2 = snap1.clone();
+        snap2.hand = vec![live_merged];
+        snap2.grave = vec![card_tough];
+        snap2.stamina = 19;
+        snap2.turn_card_play_count = 1;
+        snap2.playable_value_add_count = 0;
+        let dec2 = session.step(&master, &snap2, &opts).unwrap();
+        assert_eq!(
+            dec2.source,
+            OpenDecisionSource::PlanCache,
+            "expected PlanCache on Unity merged grow replay, got drift={:?}",
+            dec2.drift_reason
+        );
+        assert_eq!(dec2.drift_reason, None);
+        assert_eq!(dec2.action, OpenAction::Play { index: 0 });
+    }
+
+    #[test]
+    fn merged_open_grow_effects_hydrate_exact_values_and_enforce_fpp_cost() {
+        use crate::{data, master_pack::REQUIRED_TABLES};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceExamEffect"] = data!([
+            {
+                "id": "eff_hit_10",
+                "effectType": "ProduceExamEffectType_ExamLesson",
+                "effectValue1": 10,
+                "effectCount": 1
+            },
+            {
+                "id": "eff_block_5",
+                "effectType": "ProduceExamEffectType_ExamBlock",
+                "effectValue1": 5,
+                "effectCount": 1
+            }
+        ]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {
+                "id": "g_effect-lesson_add-1",
+                "effectType": "ProduceCardGrowEffectType_LessonAdd",
+                "value": 1
+            },
+            {
+                "id": "g_effect-cost_add-1",
+                "effectType": "ProduceCardGrowEffectType_CostAdd",
+                "value": 1
+            },
+            {
+                "id": "g_effect-block_add-1",
+                "effectType": "ProduceCardGrowEffectType_BlockAdd",
+                "value": 1
+            },
+            {
+                "id": "g_effect-cost_fpp_reduce-1",
+                "effectType": "ProduceCardGrowEffectType_CostFullPowerPointReduce",
+                "value": 1
+            }
+        ]);
+        tables["ProduceCard"] = data!([
+            {
+                "id": "card_strike_block",
+                "upgradeCount": 0,
+                "category": "ProduceCardCategory_ActiveSkill",
+                "stamina": 2,
+                "playEffects": [
+                    { "produceExamEffectId": "eff_hit_10" },
+                    { "produceExamEffectId": "eff_block_5" }
+                ]
+            },
+            {
+                "id": "card_fp_cost",
+                "upgradeCount": 0,
+                "category": "ProduceCardCategory_ActiveSkill",
+                "costType": "ExamCostType_ExamFullPowerPoint",
+                "costValue": 4,
+                "playEffects": [{ "produceExamEffectId": "eff_hit_10" }]
+            }
+        ]);
+        tables["ExamSetting"] = data!([
+            { "id": "p_exam_setting-1", "turnStartDistribute": 0, "examTurnEndRecoveryStamina": 0, "handLimit": 5 }
+        ]);
+        let master = Arc::new(
+            Master::from_pack(data!({
+                "version": 2,
+                "rules": { "fullPowerAutoEntry": 10 },
+                "tables": tables
+            }))
+            .unwrap(),
+        );
+
+        // 1. Merged OpenGrowEffect values override placeholder Master IDs (+1) for LessonAdd, CostAdd, and BlockAdd.
+        let mut card = make_card("card_strike_block");
+        card.dynamic_grow_effect_ids = vec![
+            "g_effect-lesson_add-1".into(),
+            "g_effect-cost_add-1".into(),
+            "g_effect-block_add-1".into(),
+        ];
+        card.dynamic_grow_effects = vec![
+            OpenGrowEffect {
+                id: "g_effect-lesson_add-1".into(),
+                effect_type: "LessonAdd".into(),
+                value: 23,
+            },
+            OpenGrowEffect {
+                id: "g_effect-cost_add-1".into(),
+                effect_type: "CostAdd".into(),
+                value: 3,
+            },
+            OpenGrowEffect {
+                id: "g_effect-block_add-1".into(),
+                effect_type: "BlockAdd".into(),
+                value: 9,
+            },
+        ];
+        card.lesson_value_add = 0; // derived from `dynamic_grow_effects` (23, not Master's 1)
+
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.limit_turn = 1;
+        snap.stamina = 20;
+        snap.max_stamina = 20;
+        snap.hand = vec![card];
+        snap.deck.clear();
+
+        let (mut eng, _) = snap.build_engine(&master).unwrap();
+        let (board_val, _) = snap.to_board_json(&master);
+        let board_cell: Cell = serde_json::from_value(board_val).unwrap();
+        let mut sim: crate::sim::SimCore =
+            crate::sim::SimCore::from_opening_cell(Arc::clone(&master), board_cell).unwrap();
+        eng.step(0).unwrap();
+        sim.play_card_inner(0, false, false, false).unwrap();
+        assert_eq!(eng.score_of(), 33);
+        assert_eq!(sim.score_of(), 33);
+        assert_eq!(eng.block, 14);
+        assert_eq!(sim.st.block, 14);
+        assert_eq!(eng.stamina, 15); // 20 - (2 + 3)
+        assert_eq!(sim.st.stamina, 15);
+
+        // 2. Non-hosted open board enforces FullPower point affordability and applies merged CostFullPowerPointReduce.
+        let mut fp_card = make_card("card_fp_cost");
+        let mut snap_fp = sample_exam_snapshot(0, false);
+        snap_fp.limit_turn = 1;
+        snap_fp.stamina = 20;
+        snap_fp.max_stamina = 20;
+        snap_fp.full_power_point = 2;
+        snap_fp.hand = vec![fp_card.clone()];
+        snap_fp.deck.clear();
+
+        let (mut eng_fp_unaffordable, _) = snap_fp.build_engine(&master).unwrap();
+        assert!(
+            !eng_fp_unaffordable.can_play_card(0).unwrap(),
+            "FP-cost card (cost 4) must not be playable with 2 FP on non-hosted open board"
+        );
+        assert!(eng_fp_unaffordable.step(0).is_err());
+
+        fp_card.dynamic_grow_effects = vec![OpenGrowEffect {
+            id: "g_effect-cost_fpp_reduce-1".into(),
+            effect_type: "CostFullPowerPointReduce".into(),
+            value: 2,
+        }];
+        snap_fp.hand = vec![fp_card];
+        let (mut eng_fp_ok, _) = snap_fp.build_engine(&master).unwrap();
+        assert!(eng_fp_ok.can_play_card(0).unwrap());
+        eng_fp_ok.step(0).unwrap();
+        assert_eq!(eng_fp_ok.full_power_point, 0);
+    }
+
+    #[test]
+    fn mid_turn_playable_value_add_survives_end_turn_while_turn_start_expires() {
+        let master = synthetic_master();
+
+        // Mid-turn grant (e.g. T10 after playing cards, add=1): survives EndTurn T10->T11, expires after T11.
+        let mut snap_mid = sample_exam_snapshot(0, false);
+        snap_mid.current_turn = 1;
+        snap_mid.limit_turn = 3;
+        snap_mid.turn_card_play_count = 3;
+        snap_mid.playable_value_add_count = 1;
+        snap_mid.is_turn_card_play_end = false;
+
+        let (mut eng_mid, _) = snap_mid.build_engine(&master).unwrap();
+        assert_eq!(eng_mid.remaining_plays(), 2);
+        eng_mid.step(-1).unwrap(); // EndTurn T1 -> T2
+        assert_eq!(eng_mid.turn, 2);
+        assert_eq!(
+            eng_mid.remaining_plays(),
+            2,
+            "mid-turn playableValueAdd must survive into the next turn"
+        );
+        eng_mid.step(-1).unwrap(); // EndTurn T2 -> T3
+        assert_eq!(eng_mid.turn, 3);
+        assert_eq!(
+            eng_mid.remaining_plays(),
+            1,
+            "carried-over playableValueAdd must expire after the following turn"
+        );
+
+        // Turn-start grant (plays=0, add=1): expires at EndTurn T1->T2.
+        let mut snap_start = snap_mid.clone();
+        snap_start.turn_card_play_count = 0;
+        let (mut eng_start, _) = snap_start.build_engine(&master).unwrap();
+        assert_eq!(eng_start.remaining_plays(), 2);
+        eng_start.step(-1).unwrap(); // EndTurn T1 -> T2
+        assert_eq!(eng_start.turn, 2);
+        assert_eq!(
+            eng_start.remaining_plays(),
+            1,
+            "turn-start playableValueAdd must expire at end of its turn"
+        );
+    }
+
+    #[test]
+    fn lesson_reduce_and_net_zero_cancel_are_not_double_counted_or_overwritten() {
+        use crate::{data, master_pack::REQUIRED_TABLES};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceExamEffect"] = data!([
+            { "id": "eff_lesson", "effectType": "ExamLesson", "effectValue1": 10, "effectCount": 1 }
+        ]);
+        tables["ProduceCard"] = data!([
+            {
+                "id": "c_active",
+                "upgradeCount": 0,
+                "category": "ProduceCardCategory_ActiveSkill",
+                "stamina": 0,
+                "playEffects": [{ "produceExamEffectId": "eff_lesson" }]
+            }
+        ]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {
+                "id": "g_effect-lesson_add-5",
+                "effectType": "ProduceCardGrowEffectType_LessonAdd",
+                "value": 5
+            },
+            {
+                "id": "g_effect-lesson_reduce-5",
+                "effectType": "ProduceCardGrowEffectType_LessonReduce",
+                "value": 5
+            }
+        ]);
+        tables["ExamSetting"] = data!([
+            {
+                "id": "p_exam_setting-1",
+                "turnStartDistribute": 2,
+                "examTurnEndRecoveryStamina": 2,
+                "handLimit": 5
+            }
+        ]);
+        let master = Arc::new(
+            Master::from_pack(data!({
+                "version": 2,
+                "rules": { "fullPowerAutoEntry": 10 },
+                "tables": tables
+            }))
+            .unwrap(),
+        );
+
+        // Case 1: LessonReduce alone -> lessonValueAdd == -5, NOT pushed into addedGrows.
+        let mut card_reduce = make_card("c_active");
+        card_reduce.guid = Some("guid-reduce".into());
+        card_reduce.dynamic_grow_effect_ids = vec!["g_effect-lesson_reduce-5".into()];
+        card_reduce.dynamic_grow_effects = vec![OpenGrowEffect {
+            id: "g_effect-lesson_reduce-5".into(),
+            effect_type: "ProduceCardGrowEffectType_LessonReduce".into(),
+            value: 5,
+        }];
+        let j_reduce = card_to_engine_json(&card_reduce, 1, &master);
+        assert_eq!(j_reduce["lessonValueAdd"], json!(-5));
+        assert!(
+            j_reduce.get("addedGrows").is_none(),
+            "LessonReduce must not be pushed into addedGrows: {j_reduce}"
+        );
+
+        // Case 2: Net-zero LessonAdd(5) + LessonReduce(5) -> explicit lessonValueAdd: 0,
+        // and Engine bootstrap must NOT overwrite 0 with Master's grow values.
+        let mut card_zero = make_card("c_active");
+        card_zero.guid = Some("guid-zero".into());
+        card_zero.dynamic_grow_effect_ids = vec![
+            "g_effect-lesson_add-5".into(),
+            "g_effect-lesson_reduce-5".into(),
+        ];
+        card_zero.dynamic_grow_effects = vec![
+            OpenGrowEffect {
+                id: "g_effect-lesson_add-5".into(),
+                effect_type: "ProduceCardGrowEffectType_LessonAdd".into(),
+                value: 5,
+            },
+            OpenGrowEffect {
+                id: "g_effect-lesson_reduce-5".into(),
+                effect_type: "ProduceCardGrowEffectType_LessonReduce".into(),
+                value: 5,
+            },
+        ];
+        let j_zero = card_to_engine_json(&card_zero, 1, &master);
+        assert_eq!(j_zero["lessonValueAdd"], json!(0));
+        assert!(j_zero.get("addedGrows").is_none());
+
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.hand = vec![card_reduce.clone(), card_zero.clone()];
+        snap.deck.clear();
+        let (eng, _) = snap.build_engine(&master).unwrap();
+        assert_eq!(eng.card(eng.pools.hand[0]).lesson_value_add(), -5);
+        assert_eq!(eng.card(eng.pools.hand[1]).lesson_value_add(), 0);
+    }
+
+    #[test]
+    fn playable_value_add_respects_is_passing_turn_start_over_play_count_heuristic() {
+        let master = synthetic_master();
+
+        // Case 1: isPassingTurnStart = true, turn_card_play_count = 1 -> expires at EndTurn.
+        let mut snap_expiring = sample_exam_snapshot(0, false);
+        snap_expiring.current_turn = 1;
+        snap_expiring.limit_turn = 3;
+        snap_expiring.turn_card_play_count = 1;
+        snap_expiring.playable_value_add_count = 1;
+        snap_expiring.is_turn_card_play_end = false;
+        snap_expiring.status_effects = vec![json!({
+            "className": "PlayableValueAddStatusEffect",
+            "type": "ProduceExamStatusEnchantType_PlayableValueAdd",
+            "value": 1,
+            "turn": 1,
+            "isPassingTurnStart": true
+        })];
+        let (mut eng_exp, _) = snap_expiring.build_engine(&master).unwrap();
+        assert_eq!(eng_exp.remaining_plays(), 2);
+        eng_exp.step(-1).unwrap();
+        assert_eq!(eng_exp.turn, 2);
+        assert_eq!(
+            eng_exp.remaining_plays(),
+            1,
+            "isPassingTurnStart=true must expire at EndTurn even when turn_card_play_count > 0"
+        );
+
+        // Case 2: isPassingTurnStart = false, turn_card_play_count = 0 -> survives EndTurn.
+        let mut snap_surviving = snap_expiring.clone();
+        snap_surviving.turn_card_play_count = 0;
+        snap_surviving.status_effects = vec![json!({
+            "className": "PlayableValueAddStatusEffect",
+            "type": "ProduceExamStatusEnchantType_PlayableValueAdd",
+            "value": 1,
+            "turn": 1,
+            "isPassingTurnStart": false
+        })];
+        let (mut eng_surv, _) = snap_surviving.build_engine(&master).unwrap();
+        assert_eq!(eng_surv.remaining_plays(), 2);
+        eng_surv.step(-1).unwrap();
+        assert_eq!(eng_surv.turn, 2);
+        assert_eq!(
+            eng_surv.remaining_plays(),
+            2,
+            "isPassingTurnStart=false must survive EndTurn even when turn_card_play_count == 0"
+        );
+    }
+
+    #[test]
+    fn card_signature_matches_self_grant_lesson_add_and_catches_diverged_merged_cost_add() {
+        // Self-grant: [] vs ["g_effect-lesson_add-5"] with equal lesson_value_add = 5 -> matches.
+        let mut live_self = make_card("c_active");
+        live_self.lesson_value_add = 5;
+        let mut engine_self = make_card("c_active");
+        engine_self.lesson_value_add = 5;
+        engine_self.dynamic_grow_effect_ids = vec!["g_effect-lesson_add-5".into()];
+        engine_self.dynamic_grow_effects = vec![OpenGrowEffect {
+            id: "g_effect-lesson_add-5".into(),
+            effect_type: "ProduceCardGrowEffectType_LessonAdd".into(),
+            value: 5,
+        }];
+        let id_live_self = CardIdentity::from_open_card(&live_self);
+        let id_eng_self = CardIdentity::from_open_card(&engine_self);
+        assert!(
+            id_live_self.matches(&id_eng_self),
+            "self-grant lesson_value_add=5 with [] must match [g_effect-lesson_add-5]"
+        );
+
+        // Diverged merged CostAdd: same dynamic_grow_effect_ids ["g_effect-cost_add-1"]
+        // but different effective values (1 vs 2) -> must NOT match.
+        let mut live_cost = make_card("c_active");
+        live_cost.dynamic_grow_effect_ids = vec!["g_effect-cost_add-1".into()];
+        live_cost.dynamic_grow_effects = vec![OpenGrowEffect {
+            id: "g_effect-cost_add-1".into(),
+            effect_type: "ProduceCardGrowEffectType_CostAdd".into(),
+            value: 2,
+        }];
+        let mut eng_cost = make_card("c_active");
+        eng_cost.dynamic_grow_effect_ids = vec!["g_effect-cost_add-1".into()];
+        eng_cost.dynamic_grow_effects = vec![OpenGrowEffect {
+            id: "g_effect-cost_add-1".into(),
+            effect_type: "ProduceCardGrowEffectType_CostAdd".into(),
+            value: 1,
+        }];
+        let id_live_cost = CardIdentity::from_open_card(&live_cost);
+        let id_eng_cost = CardIdentity::from_open_card(&eng_cost);
+        assert!(
+            !id_live_cost.matches(&id_eng_cost),
+            "diverged merged CostAdd (2 vs 1) with same ID must not match"
+        );
     }
 }

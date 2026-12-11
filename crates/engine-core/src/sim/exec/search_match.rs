@@ -758,10 +758,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if stats.concentration > 0 && self.st.concentration < stats.concentration { return false; }
         if stats.good > 0 && self.layer_turns(StatusKind::parameterBuff) < stats.good { return false; }
         if stats.excellent > 0 && self.layer_turns(StatusKind::parameterBuffPerTurn) < stats.excellent { return false; }
-        if self.round.hosted_audition {
-            if stats.full_power > 0 && self.st.full_power_point < stats.full_power { return false; }
-            if stats.aggressive > 0 && self.st.aggressive < stats.aggressive { return false; }
-        }
+        if stats.full_power > 0 && self.st.full_power_point < stats.full_power { return false; }
+        if stats.aggressive > 0 && self.st.aggressive < stats.aggressive { return false; }
         true
     }
 

@@ -1803,8 +1803,8 @@ impl Engine {
                     }
                 },
             };
-            let has_lesson_val = card.lesson_value_add() != 0;
-            let has_lesson_hit = card.lesson_hit_add() != 0;
+            let has_lesson_val = card.has_lesson_value_add() || card.lesson_value_add() != 0;
+            let has_lesson_hit = card.has_lesson_hit_add() || card.lesson_hit_add() != 0;
             let entry = card.entry_ids();
             let mut value = None;
             let mut hits = None;
@@ -1819,12 +1819,14 @@ impl Engine {
                     }
                     return Err(format!("unresolved setup grow {gid}"));
                 }
-                let target = match grow_type(m) {
-                    "LessonAdd" if !has_lesson_val => &mut value,
-                    "LessonCountAdd" if !has_lesson_hit => &mut hits,
+                let (target, delta) = match grow_type(m) {
+                    "LessonAdd" if !has_lesson_val => (&mut value, n(&m["value"])),
+                    "LessonReduce" if !has_lesson_val => (&mut value, -n(&m["value"])),
+                    "LessonCountAdd" if !has_lesson_hit => (&mut hits, n(&m["value"])),
+                    "LessonCountReduce" if !has_lesson_hit => (&mut hits, -n(&m["value"])),
                     _ => continue,
                 };
-                *target = Some(target.unwrap_or(0) + n(&m["value"]));
+                *target = Some(target.unwrap_or(0) + delta);
             }
             if let Some(v) = value {
                 self.card_mut(c).add_lesson_value(v);

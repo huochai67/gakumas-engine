@@ -512,11 +512,19 @@ impl Card {
         let granted = self.granted.as_deref();
         let effective = if granted.is_none() { self.added_grows() } else { &[] };
         self.dynamic_ids().iter().chain(granted.into_iter().flatten()).filter_map(Cell::as_str)
-            .chain(effective.iter().filter_map(|m| m["growEffectId"].as_str()).filter(|id| !id.is_empty()))
+            .chain(
+                effective
+                    .iter()
+                    .filter(|m| !crate::b(&m["_fromDynamic"]))
+                    .filter_map(|m| m["growEffectId"].as_str())
+                    .filter(|id| !id.is_empty()),
+            )
     }
     pub(crate) fn record_grow_grant(&mut self, id: &Cell) {
         if self.granted.is_none() && !self.added_grows().is_empty() {
-            let prior = self.added_grows().iter().map(|m| &m["growEffectId"])
+            let prior = self.added_grows().iter()
+                .filter(|m| !crate::b(&m["_fromDynamic"]))
+                .map(|m| &m["growEffectId"])
                 .filter(|id| id.as_str().is_some_and(|s| !s.is_empty())).cloned().collect();
             self.granted = Some(Arc::new(prior));
         }
@@ -579,6 +587,12 @@ impl Card {
     }
     pub(crate) fn lesson_hit_add(&self) -> i32 {
         self.lesson_hits
+    }
+    pub(crate) fn has_lesson_value_add(&self) -> bool {
+        self.nonnull(Key::LessonValue)
+    }
+    pub(crate) fn has_lesson_hit_add(&self) -> bool {
+        self.nonnull(Key::LessonHits)
     }
     pub(crate) fn add_lesson_value(&mut self, n: i32) {
         self.mark(Key::LessonValue);

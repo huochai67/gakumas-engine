@@ -42,7 +42,7 @@ pub use model::{
 };
 pub use search::open::{
     OpenAction, OpenBoardSnapshot, OpenCard, OpenDecision, OpenDecisionSource, OpenDrink,
-    OpenGnrpaSession, OpenItem, OpenStatusCounters, OpenSupportCard,
+    OpenGnrpaSession, OpenGrowEffect, OpenItem, OpenStatusCounters, OpenSupportCard,
 };
 pub use search::{SearchObjective, SolveOptions};
 pub use status::{Status, StatusList};

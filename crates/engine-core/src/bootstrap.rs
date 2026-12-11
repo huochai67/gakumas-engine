@@ -248,7 +248,7 @@ impl Engine {
                 kind,
                 n(&st["value"]),
                 default_i(&st["turns"], 999),
-                None,
+                st["grantedTurn"].as_i64(),
             ));
         }
         if skip {

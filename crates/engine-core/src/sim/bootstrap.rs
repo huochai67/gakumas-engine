@@ -407,6 +407,8 @@ struct OpeningCardInfo {
     dynamic_ids: Vec<Arc<str>>,
     entry_ids: Vec<Arc<str>>,
     growth_enchant_override: Option<u16>,
+    has_explicit_lesson_val: bool,
+    has_explicit_lesson_hit: bool,
 }
 
 struct BootstrapCtx<'a> {
@@ -783,6 +785,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 kind,
                 n(&st_row["value"]),
                 default_i(&st_row["turns"], 999),
+                st_row["grantedTurn"].as_i64().map(|v| v as i16),
             )?;
         }
 
@@ -1357,6 +1360,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             dynamic_ids,
             entry_ids: Vec::new(),
             growth_enchant_override,
+            has_explicit_lesson_val: !row["lessonValueAdd"].is_null(),
+            has_explicit_lesson_hit: !row["lessonHitAdd"].is_null(),
         };
         Ok(handle)
     }
@@ -1424,7 +1429,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Ok(())
     }
 
-    fn boot_replace_pre_status(&mut self, kind_str: &str, value: i32, turns: i32) -> R {
+    fn boot_replace_pre_status(
+        &mut self,
+        kind_str: &str,
+        value: i32,
+        turns: i32,
+        granted_turn: Option<i16>,
+    ) -> R {
         let Some(kind) = StatusKind::parse(kind_str) else {
             return Ok(());
         };
@@ -1435,7 +1446,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             StatusKind::review => {
                 self.st.review = value;
                 if value > 0 {
-                    self.st.review_grant_turn = 0;
+                    self.st.review_grant_turn = granted_turn.unwrap_or(0);
                 }
             }
             StatusKind::enthusiastic => {
@@ -1444,7 +1455,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             StatusKind::playableValueAdd => {
                 self.st.playable_add = value as i16;
                 self.st.playable_add_tick = false;
-                self.st.playable_add_grant = 0;
+                self.st.playable_add_grant = granted_turn.unwrap_or(0);
             }
             _ => {
                 let ku = kind as u8;
@@ -1465,7 +1476,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     search_idx: NONE16,
                     value,
                     turns: turns.min(i16::MAX as i32) as i16,
-                    grant_turn: 0,
+                    grant_turn: granted_turn.unwrap_or(0),
                     uses: 0,
                     used: 0,
                 };
@@ -2338,8 +2349,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     }
                 },
             };
-            let has_lesson_val = self.card_ref(c).lesson_val_add != 0;
-            let has_lesson_hit = self.card_ref(c).lesson_hit_add != 0;
+            let has_lesson_val =
+                info.has_explicit_lesson_val || self.card_ref(c).lesson_val_add != 0;
+            let has_lesson_hit =
+                info.has_explicit_lesson_hit || self.card_ref(c).lesson_hit_add != 0;
             let mut value: Option<i32> = None;
             let mut hits: Option<i32> = None;
             for gid in source {
@@ -2359,8 +2372,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     "LessonAdd" if !has_lesson_val => {
                         value = Some(value.unwrap_or(0) + n(&m["value"]));
                     }
+                    "LessonReduce" if !has_lesson_val => {
+                        value = Some(value.unwrap_or(0) - n(&m["value"]));
+                    }
                     "LessonCountAdd" if !has_lesson_hit => {
                         hits = Some(hits.unwrap_or(0) + n(&m["value"]));
+                    }
+                    "LessonCountReduce" if !has_lesson_hit => {
+                        hits = Some(hits.unwrap_or(0) - n(&m["value"]));
                     }
                     _ => continue,
                 }
