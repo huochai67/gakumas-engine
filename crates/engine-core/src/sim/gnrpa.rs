@@ -4,8 +4,11 @@ use super::observer::SimObserver;
 use super::select::{ExplicitQueueSelect, SelectDriver};
 use super::state::{FastEngine, SimCore};
 use super::exec::FastErr;
+use crate::search::SearchObjective;
 use crate::{data, Cell, Engine};
 use std::time::{Duration, Instant};
+
+const TARGET_MET_MIX: u64 = 0x0000_d1b5_4a32_d192;
 
 const POLICY_CAP: usize = 1024;
 const POLICY_MASK: usize = POLICY_CAP - 1;
@@ -143,6 +146,60 @@ impl FastRank {
     };
 
     #[inline(always)]
+    pub fn objective_key(
+        self,
+        objective: SearchObjective,
+        limit_border: i32,
+    ) -> (bool, i32, i32, i32, i32, i32) {
+        if self == Self::MIN {
+            return (false, i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN);
+        }
+        match objective {
+            SearchObjective::MaxScore => {
+                let capped = limit_border > 0 && self.score >= limit_border;
+                let eff = if limit_border > 0 {
+                    self.score.min(limit_border)
+                } else {
+                    self.score
+                };
+                (
+                    capped,
+                    eff,
+                    self.drinks_remaining,
+                    self.stamina,
+                    self.neg_turn,
+                    self.score,
+                )
+            }
+            SearchObjective::TargetScore { target } => {
+                let achieved = self.score >= target;
+                let eff = if achieved { 0 } else { self.score };
+                (
+                    achieved,
+                    eff,
+                    self.drinks_remaining,
+                    self.stamina,
+                    self.neg_turn,
+                    self.score,
+                )
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_better_than(
+        self,
+        other: Self,
+        objective: SearchObjective,
+        limit_border: i32,
+    ) -> bool {
+        if matches!(objective, SearchObjective::MaxScore) && limit_border <= 0 {
+            return self > other;
+        }
+        self.objective_key(objective, limit_border) > other.objective_key(objective, limit_border)
+    }
+
+    #[inline(always)]
     fn of<O: SimObserver, S: SelectDriver>(e: &SimCore<O, S>) -> Self {
         let score = e.score_of();
         let capped = e.st.limit_border > 0 && score >= e.st.limit_border;
@@ -245,8 +302,8 @@ fn move_context(e: &FastEngine) -> u64 {
 }
 
 #[inline(always)]
-fn move_key(e: &FastEngine, action: i32, context: u64) -> u64 {
-    let tag = if action == -1 {
+fn move_key(e: &FastEngine, action: i32, context: u64, target_met: bool) -> u64 {
+    let mut tag = if action == -1 {
         END_ACTION_TAG
     } else if action >= 0 {
         let c = if e.overflow.is_none() {
@@ -262,11 +319,38 @@ fn move_key(e: &FastEngine, action: i32, context: u64) -> u64 {
         let slot = (-2 - action) as usize;
         e.round.drink_hash(slot)
     };
+    if target_met {
+        tag ^= TARGET_MET_MIX;
+    }
     (tag & 0x0001_ffff_ffff_ffff) | context
 }
 
 #[inline(always)]
-fn move_bias(e: &FastEngine, action: i32, has_card: bool) -> f32 {
+fn move_bias(e: &FastEngine, action: i32, has_card: bool, target_met: bool) -> f32 {
+    if target_met {
+        if action == -1 {
+            return 0.85;
+        }
+        if action <= -2 {
+            return -2.2;
+        }
+        let fi = if e.overflow.is_none() {
+            e.st.cards[e.st.hand[action as usize] as usize].form_idx as usize
+        } else {
+            e.card_ref(e.hand_card_at(action as usize)).form_idx as usize
+        };
+        let fl = e.fm().forms[fi].flags;
+        if (fl & FORM_IS_TRB) != 0 {
+            return -1.8;
+        }
+        if (fl & FORM_IS_MEN) != 0 {
+            return 0.15;
+        }
+        if (fl & FORM_IS_ACT) != 0 {
+            return -0.35;
+        }
+        return 0.0;
+    }
     if action == -1 {
         if has_card { -2.8 } else { 0.0 }
     } else if action <= -2 {
@@ -297,6 +381,8 @@ struct WorkerCtx<'a> {
     prng: u64,
     deadline: Instant,
     root_filter: Option<&'a [i32]>,
+    objective: SearchObjective,
+    limit_border: i32,
     alpha: f32,
     rollouts: u64,
     steps: u64,
@@ -316,6 +402,7 @@ impl<'a> WorkerCtx<'a> {
         max_level: usize,
         alpha: f32,
         root_filter: Option<&'a [i32]>,
+        objective: SearchObjective,
     ) -> Self {
         let mut s = (seed as u64) ^ 0x9e37_79b9_7f4a_7c15;
         if s == 0 {
@@ -333,6 +420,8 @@ impl<'a> WorkerCtx<'a> {
             prng: s,
             deadline,
             root_filter,
+            objective,
+            limit_border: root.st.limit_border,
             alpha,
             rollouts: 0,
             steps: 0,
@@ -350,7 +439,18 @@ impl<'a> WorkerCtx<'a> {
         (self.rollouts & 63) == 0 && Instant::now() >= self.deadline
     }
 
-    fn playout(&mut self, pol_idx: usize) {
+    #[inline(always)]
+    fn rank_better<const HAS_TARGET: bool>(&self, a: FastRank, b: FastRank) -> bool {
+        if !HAS_TARGET && self.limit_border <= 0 {
+            a > b
+        } else if !HAS_TARGET {
+            a.is_better_than(b, SearchObjective::MaxScore, self.limit_border)
+        } else {
+            a.is_better_than(b, self.objective, self.limit_border)
+        }
+    }
+
+    fn playout_inner<const HAS_TARGET: bool>(&mut self, pol_idx: usize) {
         self.rollouts += 1;
         self.work.reset_from(self.root);
         self.scratch_line.rank = FastRank::MIN;
@@ -380,12 +480,17 @@ impl<'a> WorkerCtx<'a> {
                 actions[0]
             } else {
                 let mctx = move_context(&self.work);
+                let target_met = if HAS_TARGET {
+                    self.objective.is_achieved(self.work.score_of())
+                } else {
+                    false
+                };
                 let mut max_w = f32::NEG_INFINITY;
                 let pol = &self.policies[pol_idx];
                 weights.clear();
                 for &a in actions.iter() {
-                    let code = move_key(&self.work, a, mctx);
-                    let bias = move_bias(&self.work, a, has_card);
+                    let code = move_key(&self.work, a, mctx, target_met);
+                    let bias = move_bias(&self.work, a, has_card, target_met);
                     let w = pol.get(code) + bias;
                     if w > max_w {
                         max_w = w;
@@ -438,6 +543,14 @@ impl<'a> WorkerCtx<'a> {
         self.scratch_line.rank = FastRank::of(&self.work);
     }
 
+    #[cfg(test)]
+    fn playout(&mut self, pol_idx: usize) {
+        if matches!(self.objective, SearchObjective::TargetScore { .. }) {
+            self.playout_inner::<true>(pol_idx);
+        } else {
+            self.playout_inner::<false>(pol_idx);
+        }
+    }
     fn adapt(pol: &mut FastPolicy, seq: &FastSeq, alpha: f32, weights: &mut Vec<f32>) {
         let mut start = 0usize;
         for &(end, chosen) in &seq.menus {
@@ -469,9 +582,9 @@ impl<'a> WorkerCtx<'a> {
         }
     }
 
-    fn nrpa(&mut self, level: usize, n_iter: usize) {
+    fn nrpa<const HAS_TARGET: bool>(&mut self, level: usize, n_iter: usize) {
         if level == 0 {
-            self.playout(0);
+            self.playout_inner::<HAS_TARGET>(0);
             self.level_bests[0].copy_from(&self.scratch_line);
             return;
         }
@@ -492,8 +605,8 @@ impl<'a> WorkerCtx<'a> {
                 if self.hit_unsupported {
                     return;
                 }
-                self.playout(0);
-                if self.scratch_line.rank > self.level_bests[1].rank {
+                self.playout_inner::<HAS_TARGET>(0);
+                if self.rank_better::<HAS_TARGET>(self.scratch_line.rank, self.level_bests[1].rank) {
                     self.level_bests[1].copy_from(&self.scratch_line);
                 }
                 if i + 1 < iters && !self.level_bests[1].seq.menus.is_empty() && !self.expired() {
@@ -509,8 +622,11 @@ impl<'a> WorkerCtx<'a> {
             if self.hit_unsupported {
                 return;
             }
-            self.nrpa(level - 1, n_iter);
-            if self.level_bests[level - 1].rank > self.level_bests[level].rank {
+            self.nrpa::<HAS_TARGET>(level - 1, n_iter);
+            if self.rank_better::<HAS_TARGET>(
+                self.level_bests[level - 1].rank,
+                self.level_bests[level].rank,
+            ) {
                 let (low_b, high_b) = self.level_bests.split_at_mut(level);
                 high_b[0].copy_from(&low_b[level - 1]);
             }
@@ -521,6 +637,18 @@ impl<'a> WorkerCtx<'a> {
     }
 
     fn run_until_deadline(&mut self, level: usize, n_iter: usize) -> FastLine {
+        if matches!(self.objective, SearchObjective::TargetScore { .. }) {
+            self.run_until_deadline_inner::<true>(level, n_iter)
+        } else {
+            self.run_until_deadline_inner::<false>(level, n_iter)
+        }
+    }
+
+    fn run_until_deadline_inner<const HAS_TARGET: bool>(
+        &mut self,
+        level: usize,
+        n_iter: usize,
+    ) -> FastLine {
         let mut global_best = FastLine::empty();
         let mut stale = 0usize;
         let mut round = 0usize;
@@ -529,11 +657,11 @@ impl<'a> WorkerCtx<'a> {
             if round > 0 && Instant::now() >= self.deadline {
                 break;
             }
-            self.nrpa(level, n_iter);
+            self.nrpa::<HAS_TARGET>(level, n_iter);
             if self.hit_unsupported {
                 return global_best;
             }
-            if self.level_bests[level].rank > global_best.rank {
+            if self.rank_better::<HAS_TARGET>(self.level_bests[level].rank, global_best.rank) {
                 global_best.copy_from(&self.level_bests[level]);
                 stale = 0;
             } else {
@@ -557,7 +685,7 @@ impl<'a> WorkerCtx<'a> {
     }
 }
 
-/// Fast multi-threaded GNRPA directly on a `FastEngine`.
+/// Fast multi-threaded GNRPA directly on a `FastEngine` (default `MaxScore` objective).
 /// Returns `None` if `FastEngine` hits an unsupported rule (caller falls back to `Engine`).
 pub fn gnrpa_solve_fast_engine(
     root: &FastEngine,
@@ -568,11 +696,37 @@ pub fn gnrpa_solve_fast_engine(
     seed: u32,
     root_filter: Option<&[i32]>,
 ) -> Option<(FastRank, Vec<i32>, Vec<Vec<Vec<usize>>>, u64, u64)> {
+    gnrpa_solve_fast_engine_with_objective(
+        root,
+        budget_ms,
+        threads,
+        level,
+        inner_iter,
+        seed,
+        root_filter,
+        SearchObjective::MaxScore,
+    )
+}
+
+/// Fast multi-threaded GNRPA directly on a `FastEngine` with a configurable `SearchObjective`.
+/// Returns `None` if `FastEngine` hits an unsupported rule (caller falls back to `Engine`).
+#[allow(clippy::too_many_arguments)]
+pub fn gnrpa_solve_fast_engine_with_objective(
+    root: &FastEngine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+    objective: SearchObjective,
+) -> Option<(FastRank, Vec<i32>, Vec<Vec<Vec<usize>>>, u64, u64)> {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(budget_ms.max(10));
     let t_count = threads.clamp(1, 32);
     let mut search_root = root.clone();
     search_root.st.strict_select_replay = true;
+    let limit_border = search_root.st.limit_border;
     let rem_turns = search_root.st.limit_turn - search_root.st.turn;
     let rf_opt = root_filter.filter(|rf| !rf.is_empty());
     if !search_root.is_finished() {
@@ -591,7 +745,7 @@ pub fn gnrpa_solve_fast_engine(
 
     let results: Vec<(FastLine, u64, u64, bool)> = if t_count == 1 {
         let lvl = (level as usize).min(3);
-        let mut ctx = WorkerCtx::new(root_ref, seed, deadline, lvl, 1.0, rf_opt);
+        let mut ctx = WorkerCtx::new(root_ref, seed, deadline, lvl, 1.0, rf_opt, objective);
         let best = ctx.run_until_deadline(lvl, inner_iter);
         vec![(best, ctx.rollouts, ctx.steps, ctx.hit_unsupported)]
     } else {
@@ -612,7 +766,8 @@ pub fn gnrpa_solve_fast_engine(
                         ((level as usize).min(3), it)
                     };
                 handles.push(scope.spawn(move || {
-                    let mut ctx = WorkerCtx::new(root_ref, s, deadline, t_lvl, alpha, rf_opt);
+                    let mut ctx =
+                        WorkerCtx::new(root_ref, s, deadline, t_lvl, alpha, rf_opt, objective);
                     let best = ctx.run_until_deadline(t_lvl, t_iter);
                     (best, ctx.rollouts, ctx.steps, ctx.hit_unsupported)
                 }));
@@ -631,7 +786,7 @@ pub fn gnrpa_solve_fast_engine(
         }
         total_rollouts += r;
         total_steps += st;
-        if line.rank > best_rank {
+        if line.rank.is_better_than(best_rank, objective, limit_border) {
             best_rank = line.rank;
             best_actions = line.actions;
         }
@@ -671,7 +826,15 @@ pub(crate) fn gnrpa_solve_fast_deadline(
 ) -> Option<(FastRank, i32, u64, u64)> {
     let rf_opt = root_filter.filter(|rf| !rf.is_empty());
     let lvl = (level as usize).min(3);
-    let mut ctx = WorkerCtx::new(root, seed, deadline, lvl, 1.0, rf_opt);
+    let mut ctx = WorkerCtx::new(
+        root,
+        seed,
+        deadline,
+        lvl,
+        1.0,
+        rf_opt,
+        SearchObjective::MaxScore,
+    );
     let best = ctx.run_until_deadline(lvl, inner_iter);
     if ctx.hit_unsupported {
         return None;
@@ -691,11 +854,42 @@ pub fn gnrpa_solve_board_fast(
     seed: u32,
     root_filter: Option<&[i32]>,
 ) -> Option<Cell> {
+    gnrpa_solve_board_fast_with_objective(
+        base,
+        budget_ms,
+        threads,
+        level,
+        inner_iter,
+        seed,
+        root_filter,
+        SearchObjective::MaxScore,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gnrpa_solve_board_fast_with_objective(
+    base: &Engine,
+    budget_ms: u64,
+    threads: usize,
+    level: u8,
+    inner_iter: usize,
+    seed: u32,
+    root_filter: Option<&[i32]>,
+    objective: SearchObjective,
+) -> Option<Cell> {
     let t0 = Instant::now();
     let root = FastEngine::try_from_engine(base)?;
     let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
-    let (rank, acts, sels, rollouts, steps) =
-        gnrpa_solve_fast_engine(&root, budget_ms, threads, level, inner_iter, seed, root_filter)?;
+    let (rank, acts, sels, rollouts, steps) = gnrpa_solve_fast_engine_with_objective(
+        &root,
+        budget_ms,
+        threads,
+        level,
+        inner_iter,
+        seed,
+        root_filter,
+        objective,
+    )?;
     if rank == FastRank::MIN {
         return None;
     }
@@ -713,6 +907,8 @@ pub fn gnrpa_solve_board_fast(
         .collect();
     let drinks_used = (initial_drinks - rank.drinks_remaining).max(0);
     let capped = base.limit_border > 0 && rank.score >= base.limit_border;
+    let target_score = objective.target();
+    let target_achieved = target_score.map(|t| rank.score >= t);
     Some(data!({
         "score": rank.score,
         "provenOptimal": false,
@@ -721,6 +917,8 @@ pub fn gnrpa_solve_board_fast(
         "stamina": rank.stamina,
         "turn": -rank.neg_turn,
         "capped": capped,
+        "targetScore": target_score.map(|t| data!(t)).unwrap_or(Cell::Null),
+        "targetAchieved": target_achieved.map(|b| data!(b)).unwrap_or(Cell::Null),
         "actions": Cell::array(actions),
         "selects": Cell::array(selects),
         "rollouts": rollouts as i64,
@@ -799,14 +997,21 @@ mod overflow_menu_edges {
         for (winner, filtered) in [(27, false), (27, true), (256, true)] {
             let root = wide_hand(winner);
             let allowed: Vec<i32> = (0..=winner as i32).collect();
-            let mut ctx = WorkerCtx::new(&root, 7, Instant::now() + Duration::from_secs(1), 1, 1.0,
-                                         filtered.then_some(allowed.as_slice()));
+            let mut ctx = WorkerCtx::new(
+                &root,
+                7,
+                Instant::now() + Duration::from_secs(1),
+                1,
+                1.0,
+                filtered.then_some(allowed.as_slice()),
+                SearchObjective::MaxScore,
+            );
             // A fixed policy makes the outcome independent of search time and rollout count.
             let context = move_context(&root);
-            let win_key = move_key(&root, winner as i32, context);
+            let win_key = move_key(&root, winner as i32, context, false);
             ctx.policies[0].add(win_key, 8.);
-            ctx.policies[0].add(move_key(&root, 0, context), -8.);
-            ctx.policies[0].add(move_key(&root, -1, context), -8.);
+            ctx.policies[0].add(move_key(&root, 0, context, false), -8.);
+            ctx.policies[0].add(move_key(&root, -1, context, false), -8.);
             ctx.playout(0);
             assert_eq!(ctx.scratch_line.actions[0], winner as i32);
             assert_eq!(ctx.scratch_line.rank.score, 17);

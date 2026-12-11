@@ -972,7 +972,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
     }
 
-    pub(super) fn gimmick_condition(&self, i: usize, g: &FastGimmick) -> bool {
+    pub(super) fn gimmick_condition(&mut self, i: usize, g: &FastGimmick) -> bool {
         let gu = self.gimmick_uses_get(i);
         let uses = if gu >= 0 {
             Some(gu as i32)
@@ -991,17 +991,66 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return true;
         }
         let have: f64 = match g.cond_kind {
+            ClauseKind::CardSearchCountUp => {
+                if g.cond_search_idx != NONE16 {
+                    self.search_count_idx(g.cond_search_idx).unwrap_or(0) as f64
+                } else {
+                    0.0
+                }
+            }
             ClauseKind::CardPlayAggressiveUp => self.st.aggressive as f64,
             ClauseKind::BlockUp => self.st.block as f64,
-            ClauseKind::ReviewUp => self.st.review as f64,
-            ClauseKind::ConcentrationUp => if self.st.stance_ty == 1 { self.st.stance_step as f64 } else { 0.0 },
+            ClauseKind::NoBlock => (self.st.block == 0) as i32 as f64,
+            ClauseKind::Review | ClauseKind::ReviewUp => self.st.review as f64,
+            ClauseKind::Stamina => self.st.stamina as f64,
+            ClauseKind::NoStance => (self.st.stance_ty == 0) as i32 as f64,
+            ClauseKind::ConcentrationUp => {
+                if self.st.stance_ty == 1 {
+                    if self.st.stance_step == 0 { 1.0 } else { self.st.stance_step as f64 }
+                } else {
+                    0.0
+                }
+            }
             ClauseKind::LessonBuff => self.st.concentration as f64,
             ClauseKind::ParameterBuff => self.layer_turns(StatusKind::parameterBuff) as f64,
-            ClauseKind::PreservationUp => if matches!(self.st.stance_ty, 2 | 4) { self.st.stance_step as f64 } else { 0.0 },
-            ClauseKind::FullPowerUp => if self.st.stance_ty == 3 { self.st.stance_step as f64 } else { 0.0 },
-            ClauseKind::OverPreservationUp => if self.st.stance_ty == 4 { self.st.stance_step as f64 } else { 0.0 },
+            ClauseKind::ParameterBuffMultiplePerTurnUp => {
+                self.layer_turns(StatusKind::parameterBuffPerTurn) as f64
+            }
+            ClauseKind::PreservationUp => {
+                if matches!(self.st.stance_ty, 2 | 4) {
+                    if self.st.stance_step == 0 { 1.0 } else { self.st.stance_step as f64 }
+                } else {
+                    0.0
+                }
+            }
+            ClauseKind::FullPowerUp => {
+                if self.st.stance_ty == 3 {
+                    if self.st.stance_step == 0 { 1.0 } else { self.st.stance_step as f64 }
+                } else {
+                    0.0
+                }
+            }
+            ClauseKind::OverPreservationUp => {
+                if self.st.stance_ty == 4 {
+                    if self.st.stance_step == 0 { 1.0 } else { self.st.stance_step as f64 }
+                } else {
+                    0.0
+                }
+            }
             ClauseKind::StaminaConsumptionDown => self.layer_turns(StatusKind::staminaConsumptionDown) as f64,
+            ClauseKind::FullPowerPointUp => self.st.full_power_point as f64,
             ClauseKind::FullPowerPointGetSumUp => self.st.full_power_point_sum as f64,
+            ClauseKind::TurnProgressUp => self.st.turn as f64,
+            ClauseKind::RemainingTurn => {
+                let limit = if (self.st.in_turn_start || self.st.in_turn_start_seq)
+                    && self.st.turn_start_limit_turn >= 0
+                {
+                    self.st.turn_start_limit_turn as i32
+                } else {
+                    self.st.limit_turn
+                };
+                (limit - self.st.turn + 1) as f64
+            }
             ClauseKind::ConditionThresholdMultiple => self.score_of() as f64,
             ClauseKind::PlayCardLesson => self.last_play_has_flag(FORM_IS_ACT) as i32 as f64,
             ClauseKind::PlayCardSkill => self.last_play_has_flag(FORM_IS_MEN) as i32 as f64,
@@ -1021,11 +1070,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 let denom = if self.st.max_stamina == 0 { 1.0 } else { self.st.max_stamina as f64 };
                 self.st.stamina as f64 / denom * 1000.0
             }
-            _ => return true,
+            ClauseKind::Unknown => return true,
         };
         let need = if g.cond_is_presence { g.cond_need.max(1) as f64 } else { g.cond_need as f64 };
         match g.cond_check {
-            1 => have < need,
+            1 => if need > 0.0 { have < need } else { have <= 0.0 },
             2 => have <= need,
             _ if g.cond_is_down => have <= need,
             _ => have >= need,

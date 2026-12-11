@@ -242,7 +242,7 @@ fn resolve_enchant_effect(master: &Master, id: &str, native: &[Cell]) -> Option<
         let ids = arr(&part["produceCardGrowEffectIds"]);
         if part["effectType"] != "ProduceExamEffectType_ExamAddGrowEffect"
             || part["produceCardSearchId"] != search
-            || part["pickRangeType"] != "ProducePickRangeType_All"
+            || crate::tail(s(&part["pickRangeType"])) != "All"
             || n(&part["pickCountMin"]) != 0
             || n(&part["pickCountMax"]) != 0
             || ids.len() != 1
@@ -755,7 +755,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 kind,
                 n(&st_row["value"]),
                 nonzero(n(&st_row["turns"]), 999),
-                0,
+                n(&st_row["uses"]),
+                s(&st_row["searchId"]),
             )?;
         }
 
@@ -1366,6 +1367,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         value: i32,
         turns: i32,
         uses: i32,
+        search_id: &str,
     ) -> R {
         let Some(kind) = StatusKind::parse(kind_str) else {
             return Ok(());
@@ -1399,10 +1401,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 if uses != 0 {
                     flags |= LAYER_USES_TRUTHY;
                 }
+                let search_idx = if search_id.is_empty() {
+                    NONE16
+                } else {
+                    self.master.search_index(search_id).map_or(NONE16, |i| i as u16)
+                };
                 let fl = FastLayer {
                     kind: kind as u8,
                     flags,
-                    search_idx: NONE16,
+                    search_idx,
                     value,
                     turns: duration.min(i16::MAX as i32) as i16,
                     grant_turn,
@@ -1470,6 +1477,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn boot_register_opening_enchant(
         &mut self,
         id: &str,
@@ -1477,7 +1485,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         effect_ids: &[Cell],
         captured_effects: &[Cell],
         from_item: bool,
+        encore: bool,
         charges: Option<i32>,
+        effect_turn: i32,
+        per_turn_limit: i32,
+        limit_count_in_turn_remain: Option<i32>,
         initial_phase_counts: Option<&Cell>,
         bctx: &BootstrapCtx<'_>,
     ) -> R<Option<usize>> {
@@ -1657,7 +1669,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             grows_start,
             grows_len,
             default_charges: -1,
-            per_turn_limit: 0,
+            per_turn_limit: per_turn_limit.clamp(0, i8::MAX as i32) as i8,
             clauses_start: cl_start,
             clauses_len: cl_len,
         });
@@ -1670,31 +1682,55 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             .map_or(-1, |v| v as i16);
 
         let mut init_count = 0i16;
+        let mut count_turn = -1i8;
         if let Some(ipc) = initial_phase_counts {
             let count_cell = &ipc[inputs.phase];
             if count_cell.as_u64().is_some() {
                 init_count = n(count_cell) as i16;
+                count_turn = self.st.turn as i8;
             }
         }
+
+        let mut fired_turn = -1i16;
+        let mut fired_this_turn = 0i8;
+        if per_turn_limit > 0 {
+            if let Some(remain) = limit_count_in_turn_remain {
+                let spent = (per_turn_limit - remain.max(0)).max(0);
+                if spent > 0 {
+                    fired_turn = self.st.turn as i16;
+                    fired_this_turn = spent.min(i8::MAX as i32) as i8;
+                }
+            }
+        }
+
+        let expires_turn = if effect_turn > 0 {
+            let offset = i32::from(from_live);
+            (self.st.turn + effect_turn - offset).min(i16::MAX as i32) as i16
+        } else {
+            i16::MAX
+        };
 
         let mut flags = ENC_IS_OPENING;
         if from_item {
             flags |= ENC_FROM_ITEM;
+        }
+        if encore {
+            flags |= ENC_ENCORE;
         }
         let fe = FastEnchant {
             def_idx: open_idx,
             phase: ph as u8,
             flags,
             owner_card: NONE8,
-            per_turn_limit: 0,
+            per_turn_limit: per_turn_limit.clamp(0, i8::MAX as i32) as i8,
             charges: final_charges,
             count: init_count,
             reg_turn: reg as i16,
-            fired_turn: -1,
-            fired_this_turn: 0,
-            count_turn: -1,
+            fired_turn,
+            fired_this_turn,
+            count_turn,
             last_start_turn: -1,
-            expires_turn: i16::MAX,
+            expires_turn,
             fire_turns_mask: 0,
         };
 
@@ -1761,7 +1797,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                         &[],
                         &[],
                         true,
+                        false,
                         (count != 0).then_some(count),
+                        0,
+                        0,
+                        None,
                         None,
                         bctx,
                     )?;
@@ -1770,7 +1810,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             };
             if let Some(effects) = item["effects"].as_array() {
                 for effect in effects {
-                    grant(s(&effect["id"]), None)?;
+                    let uses = effect["uses"].as_i64().map(|v| v as i32);
+                    grant(s(&effect["id"]), uses)?;
                 }
             } else {
                 for (id, uses) in bctx.master.item_enchant_grants(owner) {
@@ -1794,13 +1835,24 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     .filter(|id| !s(id).is_empty())
                     .cloned()
                     .collect();
+                let per_turn_limit = b(&se["isCountInTurnLimited"])
+                    .then(|| n(&se["limitCountInTurn"]).max(0))
+                    .unwrap_or(0);
+                let effect_turn = b(&se["isTurnLimited"])
+                    .then(|| n(&se["turn"]).max(0))
+                    .unwrap_or(0);
+                let limit_remain = se["limitCountInTurnRemain"].as_i64().map(|v| v as i32);
                 self.boot_register_opening_enchant(
                     id,
                     Some(id),
                     &effect_ids,
                     captured_effects,
                     from_item,
+                    b(&se["isEncoreEnchant"]),
                     b(&se["isCountLimited"]).then(|| n(&se["uses"])),
+                    effect_turn,
+                    per_turn_limit,
+                    limit_remain,
                     Some(&se["initialPhaseCounts"]),
                     bctx,
                 )?;
@@ -1850,42 +1902,99 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         for se in arr(statuses) {
             let turn = n(&se["turn"]);
-            let icon = default_i(&se["iconValue"], n(&se["uses"]));
             let uses = default_i(&se["uses"], n(&se["iconValue"]));
-            let (kind, value) = match s(&se["type"]) {
-                "LessonParameterMultiple" => ("lessonParameterMultiple", uses),
-                "LessonParameterMultipleDown" => ("lessonMultipleDown", uses),
-                "ParameterBuff" => ("parameterBuff", icon),
+            let val = default_i(&se["value"], uses);
+            let raw_ty = s(&se["type"]);
+            let ty = raw_ty.rsplit_once('_').map_or(raw_ty, |(_, t)| t);
+            let (kind, value) = match ty {
+                "LessonParameterMultiple" => ("lessonParameterMultiple", val),
+                "LessonParameterMultipleDown" => ("lessonMultipleDown", val),
+                "ParameterBuff" => ("parameterBuff", val),
                 "ParameterBuffMultiplePerTurn" => ("parameterBuffPerTurn", 0),
                 "AntiDebuff" => {
                     self.boot_apply_status_snapshot(
                         "antiDebuff",
                         0,
                         nonzero(turn, 999),
-                        default_i(&se["uses"], 1),
+                        default_i(&se["uses"], nonzero(n(&se["iconValue"]), 1)),
+                        "",
                     )?;
                     continue;
                 }
-                "FullPowerPointAdditive" => ("fullPowerPointAdditive", icon),
-                "FullPowerPointAdditiveFix" => ("fullPowerPointAddFix", icon),
-                "LessonBuffAdditive" => ("lessonBuffAdditive", icon),
-                "LessonBuffAdditiveFix" => ("lessonBuffAddFix", icon),
-                "ReviewAdditive" => ("reviewAdditive", icon),
-                "AggressiveAdditive" => ("aggressiveAddMultiple", icon),
-                "EnthusiasticAdditive" => ("enthusiasticAddFix", icon),
-                "BuffConsumptionAdd" => ("buffConsumptionAdd", icon),
-                "BuffConsumptionDown" => ("buffConsumptionDown", icon),
-                "StaminaConsumptionAdd" => ("staminaConsumptionAdd", icon),
-                "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", icon),
-                "StaminaConsumptionDown" => ("staminaConsumptionDown", icon),
-                "StaminaConsumptionDownFix" => ("staminaConsumptionDownFix", icon),
-                "ParameterBuffAdditive" => ("parameterBuffAdditive", icon),
-                "ParameterBuffAdditiveFix" => ("parameterBuffAddFix", icon),
-                "BlockAddDown" => ("blockAddDown", icon),
-                "StartTurnCardDrawDown" => ("drawDown", icon),
-                "BlockRestriction" => ("blockRestriction", icon),
+                "PlayCountBuff" => {
+                    self.boot_apply_status_snapshot(
+                        "effectPlayCountBuff",
+                        val.max(1),
+                        nonzero(turn, 1),
+                        default_i(&se["uses"], 1),
+                        s(&se["searchId"]),
+                    )?;
+                    continue;
+                }
+                "SearchPlayCardCostChange" => {
+                    self.boot_apply_status_snapshot(
+                        "cardCostFix",
+                        val,
+                        nonzero(turn, 999),
+                        default_i(&se["uses"], 1),
+                        s(&se["searchId"]),
+                    )?;
+                    continue;
+                }
+                "SearchPlayCardLimitLesson"
+                | "SearchPlayCardLimitPower"
+                | "SearchPlayCardLimitSkill" => {
+                    self.boot_apply_status_snapshot(
+                        "cardPlayLimit",
+                        0,
+                        nonzero(turn, 1),
+                        0,
+                        s(&se["searchId"]),
+                    )?;
+                    continue;
+                }
+                "EnthusiasticMultiple" => ("enthusiasticMultiple", val),
+                "LessonParameterBuffMultiple" | "LessonBuffMultiple" => ("lessonBuffMultiple", val),
+                "ReviewMultiple" | "ReviewValueMultiple" => ("reviewMultiple", val),
+                "ReviewAdditiveFix" => ("reviewAddFix", val),
+                "ReviewCountAdd" => ("reviewCountAdd", val),
+                "AggressiveAdditiveFix" => ("aggressiveAddFix", val),
+                "FullPowerLessonMultipleAdditive" => ("fullPowerLessonAdditive", val),
+                "ConcentrationLessonMultipleAdditive" => ("concentrationLessonAdditive", val),
+                "ParameterDebuff" => ("parameterDebuff", 0),
+                "LessonDebuff" => ("lessonDebuff", val),
+                "Uplifting" => ("uplifting", val),
+                "LessonParameterMultipleDependReviewOrAggressive" => ("pride", nonzero(turn, 5)),
+                "FullPowerPointAdditive" => ("fullPowerPointAdditive", val),
+                "FullPowerPointAdditiveFix" => ("fullPowerPointAddFix", val),
+                "LessonBuffAdditive" => ("lessonBuffAdditive", val),
+                "LessonBuffAdditiveFix" => ("lessonBuffAddFix", val),
+                "ReviewAdditive" => ("reviewAdditive", val),
+                "AggressiveAdditive" => ("aggressiveAddMultiple", val),
+                "EnthusiasticAdditive" => ("enthusiasticAddFix", val),
+                "BuffConsumptionAdd" => ("buffConsumptionAdd", val),
+                "BuffConsumptionDown" => ("buffConsumptionDown", val),
+                "StaminaConsumptionAdd" => ("staminaConsumptionAdd", val),
+                "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", val),
+                "StaminaConsumptionAddDown" => ("staminaConsumptionAddDown", 0),
+                "StaminaConsumptionDown" => ("staminaConsumptionDown", val),
+                "StaminaConsumptionDownFix" => ("staminaConsumptionDownFix", val),
+                "StaminaConsumptionDownAdd" => ("staminaConsumptionDownAdd", 0),
+                "StaminaRecoverRestriction" => ("staminaRecoverRestriction", 0),
+                "StaminaReduceChange" => ("staminaReduceChange", val),
+                "ParameterBuffAdditive" => ("parameterBuffAdditive", val),
+                "ParameterBuffAdditiveFix" => ("parameterBuffAddFix", val),
+                "BlockAddDown" => ("blockAddDown", val),
+                "BlockAddDownFix" => ("blockAddDownFix", val),
+                "BlockAddDownRestriction" => ("blockAddDownRestriction", 0),
+                "StartTurnCardDrawDown" => ("drawDown", val),
+                "BlockRestriction" => ("blockRestriction", val),
                 "Slump" => ("slump", 0),
-                _ if se["className"] == "EnthusiasticStatusEffect" => ("zeal", uses),
+                "StanceLock" => ("stanceLock", 0),
+                "StanceLockConcentration" => ("stanceLockConcentration", val.max(1)),
+                "StanceLockFullPower" => ("stanceLockFullPower", val.max(1)),
+                "StanceLockPreservation" => ("stanceLockPreservation", val.max(1)),
+                _ if se["className"] == "EnthusiasticStatusEffect" => ("zeal", val),
                 _ if se["className"] == "MetamorphoseStatusEffect" && turn > 0 => {
                     ("metamorphoseBefore", 0)
                 }
@@ -1895,23 +2004,61 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 _ if pending_timer(se) => {
                     let ids = pending_ids(se);
                     let evidence = &timers[&ids];
+                    let direct_timer = arr(&se["fromExamEffectIds"])
+                        .iter()
+                        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()))
+                        .find_map(|fid| crate::bootstrap::timer(bctx.master.effect(fid)));
                     let exact_item = evidence.spent as usize == evidence.pending
                         && evidence.item_timers.len() == 1;
-                    let choices = if exact_item {
-                        &evidence.item_timers
+                    let turn_count = n(&se["turnCount"]);
+                    let chosen: Option<Timer> = if let Some(t) = direct_timer {
+                        Some(t)
                     } else {
-                        &evidence.master_timers
+                        let choices = if exact_item {
+                            &evidence.item_timers
+                        } else {
+                            &evidence.master_timers
+                        };
+                        if choices.len() == 1 {
+                            choices.iter().next().copied()
+                        } else if !self.round.strict {
+                            choices
+                                .iter()
+                                .copied()
+                                .filter(|&(ph, delay)| {
+                                    let rem = delay - turn_count;
+                                    rem > 0 || (rem == 0 && ph == "turnEnd")
+                                })
+                                .min_by_key(|&(ph, delay)| {
+                                    (
+                                        delay - turn_count,
+                                        if ph == "turnStart" {
+                                            0u8
+                                        } else if ph == "turnEnd" {
+                                            1
+                                        } else {
+                                            2
+                                        },
+                                        ph,
+                                        delay,
+                                    )
+                                })
+                        } else {
+                            return Err(format!(
+                                "unresolved native timer snapshot: {}",
+                                ids.join(",")
+                            ));
+                        }
                     };
-                    if choices.len() != 1 {
-                        return Err(format!(
-                            "unresolved native timer snapshot: {}",
-                            ids.join(",")
-                        ));
-                    }
-                    let &(phase, delay) = choices.iter().next().unwrap();
-                    let remaining = delay - n(&se["turnCount"]);
+                    let Some((phase, delay)) = chosen else {
+                        continue;
+                    };
+                    let remaining = delay - turn_count;
                     if remaining < 0 || (remaining == 0 && phase != "turnEnd") {
-                        return Err(format!("expired native timer snapshot: {}", ids.join(",")));
+                        if self.round.strict {
+                            return Err(format!("expired native timer snapshot: {}", ids.join(",")));
+                        }
+                        continue;
                     }
                     let src = if exact_item || se["fromItem"] == true {
                         1
@@ -1935,7 +2082,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 }
                 _ => continue,
             };
-            self.boot_apply_status_snapshot(kind, value, turn, 0)?;
+            self.boot_apply_status_snapshot(kind, value, turn, 0, "")?;
         }
         Ok(())
     }
@@ -2191,6 +2338,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     }
                 },
             };
+            let has_lesson_val = self.card_ref(c).lesson_val_add != 0;
+            let has_lesson_hit = self.card_ref(c).lesson_hit_add != 0;
             let mut value: Option<i32> = None;
             let mut hits: Option<i32> = None;
             for gid in source {
@@ -2199,13 +2348,20 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 }
                 let m = bctx.master.grow(gid.as_ref());
                 if m.is_null() {
+                    if !self.round.strict {
+                        continue;
+                    }
                     return Err(format!("unresolved setup grow {gid}"));
                 }
                 let raw = s(&m["growType"]);
                 let ty = raw.strip_prefix("ProduceCardGrowEffectType_").unwrap_or(raw);
                 match ty {
-                    "LessonAdd" => value = Some(value.unwrap_or(0) + n(&m["value"])),
-                    "LessonCountAdd" => hits = Some(hits.unwrap_or(0) + n(&m["value"])),
+                    "LessonAdd" if !has_lesson_val => {
+                        value = Some(value.unwrap_or(0) + n(&m["value"]));
+                    }
+                    "LessonCountAdd" if !has_lesson_hit => {
+                        hits = Some(hits.unwrap_or(0) + n(&m["value"]));
+                    }
                     _ => continue,
                 }
             }
@@ -2227,7 +2383,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         timer: bool,
         bctx: &mut BootstrapCtx<'_>,
     ) -> R {
-        if s(&e["pickRangeType"]) != "ProducePickRangeType_All" {
+        if crate::tail(s(&e["pickRangeType"])) != "All" {
             return Err(format!(
                 "opening {} growth needs uncaptured selection: {}",
                 if timer { "timer" } else { "item" },

@@ -5,8 +5,103 @@ mod belief;
 mod drink_timing;
 pub(crate) mod endgame;
 pub mod ismcts;
+pub mod open;
 pub mod route;
 pub(crate) mod strata;
+
+/// Optimization objective for exam and lesson search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SearchObjective {
+    /// Maximize terminal score (clamped at `limit_border` when `limit_border > 0`);
+    /// ties are broken by remaining drinks > remaining stamina > fewer turns > raw score.
+    #[default]
+    MaxScore,
+    /// First reach at least `target` score (`score >= target`).
+    /// - If unachievable: maximize score (then remaining drinks > stamina > fewer turns).
+    /// - Once achieved: maximize remaining drinks > remaining stamina > fewer turns > overflow score.
+    ///   When drinks are omitted from the board, `drinks_remaining == 0`, directly maximizing ending stamina.
+    TargetScore { target: i32 },
+}
+
+impl SearchObjective {
+    #[inline]
+    pub const fn target_score(target: i32) -> Self {
+        Self::TargetScore { target }
+    }
+
+    #[inline]
+    pub const fn target(self) -> Option<i32> {
+        match self {
+            Self::MaxScore => None,
+            Self::TargetScore { target } => Some(target),
+        }
+    }
+
+    #[inline]
+    pub const fn is_max_score(self) -> bool {
+        matches!(self, Self::MaxScore)
+    }
+
+    #[inline]
+    pub const fn is_achieved(self, score: i32) -> bool {
+        match self {
+            Self::MaxScore => false,
+            Self::TargetScore { target } => score >= target,
+        }
+    }
+}
+
+/// Unified solver options for open-information GNRPA search.
+#[derive(Clone, Copy, Debug)]
+pub struct SolveOptions {
+    pub budget_ms: u64,
+    pub threads: usize,
+    pub level: u8,
+    pub inner_iter: usize,
+    pub seed: u32,
+    pub objective: SearchObjective,
+}
+
+impl Default for SolveOptions {
+    fn default() -> Self {
+        Self {
+            budget_ms: 350,
+            threads: 1,
+            level: 2,
+            inner_iter: 20,
+            seed: 1,
+            objective: SearchObjective::MaxScore,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_OBJECTIVE: std::cell::Cell<SearchObjective> =
+        const { std::cell::Cell::new(SearchObjective::MaxScore) };
+}
+
+#[inline]
+fn active_objective() -> SearchObjective {
+    ACTIVE_OBJECTIVE.with(std::cell::Cell::get)
+}
+
+struct ObjectiveGuard(SearchObjective);
+
+impl ObjectiveGuard {
+    fn enter(obj: SearchObjective) -> Self {
+        let prev = ACTIVE_OBJECTIVE.with(|slot| slot.replace(obj));
+        Self(prev)
+    }
+}
+
+impl Drop for ObjectiveGuard {
+    fn drop(&mut self) {
+        ACTIVE_OBJECTIVE.with(|slot| slot.set(self.0));
+    }
+}
+
+const TARGET_MET_MIX: u64 = 0x0000_d1b5_4a32_d192;
 
 use crate::*;
 use crate::sim::{
@@ -119,7 +214,7 @@ fn move_context_sim<const PHASE: bool, O: crate::sim::SimObserver, S: crate::sim
 #[inline]
 fn move_key_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>, action: i32, context: u64) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    let tag = if action == -1 {
+    let mut tag = if action == -1 {
         END_ACTION_TAG
     } else if action >= 0 {
         if let Some((_, id_hash, up, cust, _)) = e.hand_card_info(action as usize) {
@@ -137,12 +232,36 @@ fn move_key_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &Sim
             FNV_OFFSET ^ 0x9999_aaaa_bbbb_cccc
         }
     };
+    if active_objective().is_achieved(e.score_of()) {
+        tag ^= TARGET_MET_MIX;
+    }
     (tag & 0x0001_ffff_ffff_ffff) | context
 }
 
 #[inline]
 fn move_bias_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>, action: i32, has_playable_card: bool) -> f32 {
     use crate::sim::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
+    if active_objective().is_achieved(e.score_of()) {
+        if action == -1 {
+            return 0.85;
+        }
+        if action <= -2 {
+            return -2.2;
+        }
+        let Some((_, _, _, _, flags)) = e.hand_card_info(action as usize) else {
+            return 0.0;
+        };
+        if (flags & FORM_IS_TRB) != 0 {
+            return -1.8;
+        }
+        if (flags & FORM_IS_MEN) != 0 {
+            return 0.15;
+        }
+        if (flags & FORM_IS_ACT) != 0 {
+            return -0.35;
+        }
+        return 0.0;
+    }
     if action == -1 {
         if has_playable_card { -2.8 } else { 0.0 }
     } else if action <= -2 {
@@ -347,34 +466,82 @@ fn legal_menu(e: &mut Engine, out: &mut Vec<i32>) -> (bool, bool) {
     (has_card, complete)
 }
 
-/// Lexicographic line quality: primary is score; on ties (especially score-capped
-/// exams with limitBorder > 0), prefer saving drinks, keeping stamina, and fewer turns.
+/// Lexicographic line quality honoring the active `SearchObjective`:
+/// - `MaxScore`: effective score (clamped to `limit_border` when > 0), then save drinks -> keep stamina -> fewer turns -> raw score.
+/// - `TargetScore(t)`: achieving `score >= t` dominates; once achieved, save drinks -> keep stamina -> fewer turns -> overflow score.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct LineRank {
-    score: i32,
+    achieved: bool,
+    eff_score: i32,
     drinks_remaining: i32,
     stamina: i32,
     neg_turn: i32,
+    score: i32,
 }
 
 impl LineRank {
     const MIN: Self = Self {
-        score: i32::MIN,
+        achieved: false,
+        eff_score: i32::MIN,
         drinks_remaining: i32::MIN,
         stamina: i32::MIN,
         neg_turn: i32::MIN,
+        score: i32::MIN,
     };
+
+    #[inline]
+    fn from_metrics(
+        score: i32,
+        limit_border: i32,
+        drinks_remaining: i32,
+        stamina: i32,
+        neg_turn: i32,
+        objective: SearchObjective,
+    ) -> Self {
+        match objective {
+            SearchObjective::MaxScore => {
+                let capped = limit_border > 0 && score >= limit_border;
+                let eff_score = if limit_border > 0 {
+                    score.min(limit_border)
+                } else {
+                    score
+                };
+                Self {
+                    achieved: capped,
+                    eff_score,
+                    drinks_remaining,
+                    stamina,
+                    neg_turn,
+                    score,
+                }
+            }
+            SearchObjective::TargetScore { target } => {
+                let achieved = score >= target;
+                let eff_score = if achieved { 0 } else { score };
+                Self {
+                    achieved,
+                    eff_score,
+                    drinks_remaining,
+                    stamina,
+                    neg_turn,
+                    score,
+                }
+            }
+        }
+    }
 
     #[inline]
     fn of_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
         e: &crate::sim::SimCore<O, S>,
     ) -> Self {
-        Self {
-            score: e.score_of(),
-            drinks_remaining: e.drinks_remaining(),
-            stamina: e.stamina(),
-            neg_turn: -e.turn(),
-        }
+        Self::from_metrics(
+            e.score_of(),
+            e.limit_border(),
+            e.drinks_remaining(),
+            e.stamina(),
+            -e.turn(),
+            active_objective(),
+        )
     }
 
     #[cfg(test)]
@@ -382,14 +549,14 @@ impl LineRank {
     fn of(e: &Engine) -> Self {
         let score = e.score_of();
         let drinks_remaining: i32 = e.drinks.iter().map(|d| d.uses.max(0)).sum();
-        // When limitBorder > 0 and cap is reached (or on any exact score tie),
-        // fewer drinks spent -> higher remaining stamina -> fewer turns wins.
-        Self {
+        Self::from_metrics(
             score,
+            e.limit_border,
             drinks_remaining,
-            stamina: e.stamina,
-            neg_turn: -e.turn,
-        }
+            e.stamina,
+            -e.turn,
+            active_objective(),
+        )
     }
 }
 
@@ -2858,23 +3025,45 @@ pub fn gnrpa_solve_sim(
     seed: u32,
     root_filter: Option<&[i32]>,
 ) -> Cell {
+    gnrpa_solve_sim_with_options(
+        base,
+        SolveOptions {
+            budget_ms,
+            threads,
+            level,
+            inner_iter,
+            seed,
+            objective: SearchObjective::MaxScore,
+        },
+        root_filter,
+    )
+}
+
+/// Configurable open-information solver operating directly on `FastEngine`.
+pub fn gnrpa_solve_sim_with_options(
+    base: &crate::sim::FastEngine,
+    opts: SolveOptions,
+    root_filter: Option<&[i32]>,
+) -> Cell {
     let t0 = Instant::now();
-    let deadline = t0 + Duration::from_millis(budget_ms.max(10));
-    let t_count = threads.clamp(1, 32);
+    let deadline = t0 + Duration::from_millis(opts.budget_ms.max(10));
+    let t_count = opts.threads.clamp(1, 32);
     let initial_drinks = base.drinks_remaining();
     let rem_turns = base.limit_turn() - base.turn();
     let rf_opt = root_filter.filter(|rf| !rf.is_empty());
+    let objective = opts.objective;
 
     let mut total_rollouts = 0u64;
     let mut total_steps = 0u64;
     let mut best = BestLine::empty(-1);
     let mut proven_optimal = false;
 
-    if rem_turns <= 1 {
+    // `endgame::solve_sim` uses a pure-score TT; only invoke it for standard `MaxScore`.
+    if objective.is_max_score() && rem_turns <= 1 {
         let tail_ms = if rem_turns <= 0 {
-            (budget_ms * 75 / 100).min(1500).max(20)
+            (opts.budget_ms * 75 / 100).min(1500).max(20)
         } else {
-            (budget_ms * 45 / 100).min(1000).max(20)
+            (opts.budget_ms * 45 / 100).min(1000).max(20)
         };
         let (tail_line, tail_nodes, proven) = endgame::solve_sim(
             base,
@@ -2896,25 +3085,28 @@ pub fn gnrpa_solve_sim(
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
         if let Some((f_rank, f_acts, f_selects, f_rollouts, f_steps)) =
-            crate::sim::gnrpa_solve_fast_engine(
+            crate::sim::gnrpa_solve_fast_engine_with_objective(
                 base,
                 rem_ms.max(10),
                 t_count,
-                level,
-                inner_iter,
-                seed,
+                opts.level,
+                opts.inner_iter,
+                opts.seed,
                 rf_opt,
+                objective,
             )
         {
             total_rollouts += f_rollouts;
             total_steps += f_steps;
             if f_rank != crate::sim::gnrpa::FastRank::MIN {
-                let rank = LineRank {
-                    score: f_rank.score,
-                    drinks_remaining: f_rank.drinks_remaining,
-                    stamina: f_rank.stamina,
-                    neg_turn: f_rank.neg_turn,
-                };
+                let rank = LineRank::from_metrics(
+                    f_rank.score,
+                    base.limit_border(),
+                    f_rank.drinks_remaining,
+                    f_rank.stamina,
+                    f_rank.neg_turn,
+                    objective,
+                );
                 if rank > best.rank {
                     let first_action = f_acts.first().copied().unwrap_or(-1);
                     best = BestLine {
@@ -2933,28 +3125,30 @@ pub fn gnrpa_solve_sim(
             let root_sim = base.clone_with_selector(live_selector(false));
             let alphas = [1.0f32, 0.70, 1.30, 0.85];
             let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
+                let _og = ObjectiveGuard::enter(objective);
                 vec![search_world_gnrpa_cfg::<false>(
-                    &root_sim, seed, deadline, level, inner_iter, 1.0, rf_opt, None,
+                    &root_sim, opts.seed, deadline, opts.level, opts.inner_iter, 1.0, rf_opt, None,
                 )]
             } else {
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(t_count);
                     for ti in 0..t_count {
-                        let s = seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
+                        let s = opts.seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
                         let alpha = alphas[ti % alphas.len()];
                         let (t_lvl, t_iter) =
-                            if budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
+                            if opts.budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
                                 (3u8, 10usize)
                             } else {
                                 let it = match ti % 3 {
-                                    0 => inner_iter,
-                                    1 => (inner_iter * 3 / 2).min(36),
-                                    _ => (inner_iter * 4 / 5).max(12),
+                                    0 => opts.inner_iter,
+                                    1 => (opts.inner_iter * 3 / 2).min(36),
+                                    _ => (opts.inner_iter * 4 / 5).max(12),
                                 };
-                                (level, it)
+                                (opts.level, it)
                             };
                         let sim_ref = &root_sim;
                         handles.push(scope.spawn(move || {
+                            let _og = ObjectiveGuard::enter(objective);
                             search_world_gnrpa_cfg::<false>(
                                 sim_ref, s, deadline, t_lvl, t_iter, alpha, rf_opt, None,
                             )
@@ -2998,6 +3192,8 @@ pub fn gnrpa_solve_sim(
         -best.rank.neg_turn
     };
     let capped = base.limit_border() > 0 && best.rank.score >= base.limit_border();
+    let target_score = objective.target();
+    let target_achieved = target_score.map(|t| best.rank != LineRank::MIN && best.rank.score >= t);
     data!({
         "score": best.rank.score,
         "provenOptimal": proven_optimal,
@@ -3006,6 +3202,8 @@ pub fn gnrpa_solve_sim(
         "stamina": best.rank.stamina,
         "turn": best_turn,
         "capped": capped,
+        "targetScore": target_score.map(|t| data!(t)).unwrap_or(Cell::Null),
+        "targetAchieved": target_achieved.map(|b| data!(b)).unwrap_or(Cell::Null),
         "actions": Cell::array(actions),
         "selects": Cell::array(selects),
         "rollouts": total_rollouts as i64,
@@ -3024,19 +3222,32 @@ pub fn gnrpa_solve_board_filtered(
     seed: u32,
     root_filter: Option<&[i32]>,
 ) -> Cell {
-    if let Some(fast_root) = crate::sim::FastEngine::try_from_engine(base) {
-        return gnrpa_solve_sim(
-            &fast_root,
+    gnrpa_solve_board_with_options(
+        base,
+        SolveOptions {
             budget_ms,
             threads,
             level,
             inner_iter,
             seed,
-            root_filter,
-        );
+            objective: SearchObjective::MaxScore,
+        },
+        root_filter,
+    )
+}
+
+/// Configurable open-information GNRPA solver on an `Engine` with custom `SearchObjective` & optional `root_filter`.
+pub fn gnrpa_solve_board_with_options(
+    base: &Engine,
+    opts: SolveOptions,
+    root_filter: Option<&[i32]>,
+) -> Cell {
+    if let Some(fast_root) = crate::sim::FastEngine::try_from_engine(base) {
+        return gnrpa_solve_sim_with_options(&fast_root, opts, root_filter);
     }
     let t0 = Instant::now();
     let initial_drinks: i32 = base.drinks.iter().map(|d| d.uses.max(0)).sum();
+    let target_score = opts.objective.target();
     data!({
         "score": i32::MIN,
         "provenOptimal": false,
@@ -3045,6 +3256,8 @@ pub fn gnrpa_solve_board_filtered(
         "stamina": base.stamina,
         "turn": base.turn,
         "capped": false,
+        "targetScore": target_score.map(|t| data!(t)).unwrap_or(Cell::Null),
+        "targetAchieved": target_score.map(|_| data!(false)).unwrap_or(Cell::Null),
         "actions": Cell::array(Vec::new()),
         "selects": Cell::array(Vec::new()),
         "rollouts": 0i64,

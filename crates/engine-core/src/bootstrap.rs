@@ -215,12 +215,19 @@ impl Engine {
         for st in arr(&base["Statuses"]) {
             let kind = s(&st["kind"]);
             let id = st["id"].as_str().filter(|s| !s.is_empty()).unwrap_or(kind);
+            let mut opts = snap.clone();
+            if !st["uses"].is_null() {
+                opts["uses"] = st["uses"].clone();
+            }
+            if !s(&st["searchId"]).is_empty() {
+                opts["searchId"] = st["searchId"].clone();
+            }
             e.apply_status_enchant(
                 id,
                 n(&st["value"]),
                 nonzero(n(&st["turns"]), 999),
                 kind,
-                &snap,
+                &opts,
             )?;
         }
         e.hydrate_passives(&items, &statuses, skip)?;
@@ -326,7 +333,8 @@ impl Engine {
             };
             if let Some(effects) = item["effects"].as_array() {
                 for effect in effects {
-                    grant(s(&effect["id"]), None)?;
+                    let uses = effect["uses"].as_i64().map(|v| v as i32);
+                    grant(s(&effect["id"]), uses)?;
                 }
             } else {
                 for (id, uses) in master.item_enchant_grants(owner) {
@@ -350,20 +358,41 @@ impl Engine {
                     .filter(|id| !s(id).is_empty())
                     .cloned()
                     .collect();
+                let per_turn_limit = b(&se["isCountInTurnLimited"])
+                    .then(|| n(&se["limitCountInTurn"]).max(0))
+                    .unwrap_or(0);
+                let effect_turn = b(&se["isTurnLimited"])
+                    .then(|| n(&se["turn"]).max(0))
+                    .unwrap_or(0);
+                // `live_trigger: Some(id)` tells `register_subscription` that `effect_turn` is
+                // remaining turns inclusive of `self.turn` (`expires_turn = cur_turn + effect_turn - 1`).
                 let opts = EnchantOptions {
                     live_trigger: Some(id),
                     effect_ids: &effect_ids,
                     captured_effects,
                     from_item,
+                    encore: b(&se["isEncoreEnchant"]),
                     charges: b(&se["isCountLimited"]).then(|| n(&se["uses"])),
+                    effect_turn,
+                    per_turn_limit,
                     ..Default::default()
                 };
                 if let Some(i) = self.register_subscription(id, opts)? {
+                    let cur_turn = self.turn;
                     let ench = &mut self.enchantments[i];
                     ench.pending = false;
                     let count = &se["initialPhaseCounts"][ench.rule().phase.as_ref()];
                     if count.as_u64().is_some() {
                         ench.count = n(count);
+                        ench.count_turn = Some(cur_turn);
+                    }
+                    if per_turn_limit > 0 && se["limitCountInTurnRemain"].as_i64().is_some() {
+                        let remain = n(&se["limitCountInTurnRemain"]).max(0);
+                        let spent = (per_turn_limit - remain).max(0);
+                        if spent > 0 {
+                            ench.fired_turn = cur_turn;
+                            ench.fired_this_turn = spent;
+                        }
                     }
                 }
             }
@@ -416,14 +445,14 @@ impl Engine {
 
     fn mark_arrivals_used(&mut self) {
         for (name, trigger) in [
-            ("hand", "ProduceCardMoveEffectTriggerType_Hand"),
-            ("hold", "ProduceCardMoveEffectTriggerType_Hold"),
+            ("hand", "Hand"),
+            ("hold", "Hold"),
         ] {
             for i in 0..self.pools.get(name).len() {
                 let c = self.pools.get(name)[i];
                 let card = self.card(c);
                 let row = self.master.card(card.id(), card.upgrade_count());
-                if row["moveEffectTriggerType"] == trigger
+                if tail(s(&row["moveEffectTriggerType"])) == trigger
                     && !refs(&row["moveProduceExamEffectIds"], "produceExamEffectId").is_empty()
                     && refs(&row["moveProduceExamTriggerIds"], "produceExamTriggerId").is_empty()
                 {
@@ -466,7 +495,7 @@ impl Engine {
 // provenance. Resolve the entire ordered payload; one effect ID is not a key.
 type Timer = (&'static str, i32);
 
-fn timer(row: &Cell) -> Option<Timer> {
+pub(crate) fn timer(row: &Cell) -> Option<Timer> {
     let phase = match s(&row["effectType"]) {
         "ProduceExamEffectType_ExamEffectTimer" => "turnStart",
         "ProduceExamEffectType_ExamEffectTimerEndTurn" => "turnEnd",
@@ -549,12 +578,14 @@ impl Engine {
         }
         for se in arr(statuses) {
             let turn = n(&se["turn"]);
-            let icon = default_i(&se["iconValue"], n(&se["uses"]));
             let uses = default_i(&se["uses"], n(&se["iconValue"]));
-            let (kind, value) = match s(&se["type"]) {
-                "LessonParameterMultiple" => ("lessonParameterMultiple", uses),
-                "LessonParameterMultipleDown" => ("lessonMultipleDown", uses),
-                "ParameterBuff" => ("parameterBuff", icon),
+            let val = default_i(&se["value"], uses);
+            let raw_ty = s(&se["type"]);
+            let ty = raw_ty.rsplit_once('_').map_or(raw_ty, |(_, t)| t);
+            let (kind, value) = match ty {
+                "LessonParameterMultiple" => ("lessonParameterMultiple", val),
+                "LessonParameterMultipleDown" => ("lessonMultipleDown", val),
+                "ParameterBuff" => ("parameterBuff", val),
                 "ParameterBuffMultiplePerTurn" => ("parameterBuffPerTurn", 0),
                 "AntiDebuff" => {
                     self.apply_status_enchant(
@@ -562,30 +593,111 @@ impl Engine {
                         0,
                         nonzero(turn, 999),
                         "antiDebuff",
-                        &data!({"snapshot":true,"tickOnGrant":true,"uses":default_i(&se["uses"],1)}),
+                        &data!({
+                            "snapshot": true,
+                            "tickOnGrant": true,
+                            "uses": default_i(&se["uses"], nonzero(n(&se["iconValue"]), 1))
+                        }),
                     )?;
                     continue;
                 }
-                "FullPowerPointAdditive" => ("fullPowerPointAdditive", icon),
-                "FullPowerPointAdditiveFix" => ("fullPowerPointAddFix", icon),
-                "LessonBuffAdditive" => ("lessonBuffAdditive", icon),
-                "LessonBuffAdditiveFix" => ("lessonBuffAddFix", icon),
-                "ReviewAdditive" => ("reviewAdditive", icon),
-                "AggressiveAdditive" => ("aggressiveAddMultiple", icon),
-                "EnthusiasticAdditive" => ("enthusiasticAddFix", icon),
-                "BuffConsumptionAdd" => ("buffConsumptionAdd", icon),
-                "BuffConsumptionDown" => ("buffConsumptionDown", icon),
-                "StaminaConsumptionAdd" => ("staminaConsumptionAdd", icon),
-                "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", icon),
-                "StaminaConsumptionDown" => ("staminaConsumptionDown", icon),
-                "StaminaConsumptionDownFix" => ("staminaConsumptionDownFix", icon),
-                "ParameterBuffAdditive" => ("parameterBuffAdditive", icon),
-                "ParameterBuffAdditiveFix" => ("parameterBuffAddFix", icon),
-                "BlockAddDown" => ("blockAddDown", icon),
-                "StartTurnCardDrawDown" => ("drawDown", icon),
-                "BlockRestriction" => ("blockRestriction", icon),
+                "PlayCountBuff" => {
+                    let search_id = s(&se["searchId"]);
+                    let mut opts = data!({
+                        "snapshot": true,
+                        "tickOnGrant": true,
+                        "uses": default_i(&se["uses"], 1),
+                    });
+                    if !search_id.is_empty() {
+                        opts["searchId"] = data!(search_id);
+                    }
+                    self.apply_status_enchant(
+                        "",
+                        val.max(1),
+                        nonzero(turn, 1),
+                        "effectPlayCountBuff",
+                        &opts,
+                    )?;
+                    continue;
+                }
+                "SearchPlayCardCostChange" => {
+                    let search_id = s(&se["searchId"]);
+                    let mut opts = data!({
+                        "snapshot": true,
+                        "tickOnGrant": true,
+                        "uses": default_i(&se["uses"], 1),
+                    });
+                    if !search_id.is_empty() {
+                        opts["searchId"] = data!(search_id);
+                    }
+                    self.apply_status_enchant(
+                        "",
+                        val,
+                        nonzero(turn, 999),
+                        "cardCostFix",
+                        &opts,
+                    )?;
+                    continue;
+                }
+                "SearchPlayCardLimitLesson"
+                | "SearchPlayCardLimitPower"
+                | "SearchPlayCardLimitSkill" => {
+                    let search_id = s(&se["searchId"]);
+                    let mut opts = snap.clone();
+                    if !search_id.is_empty() {
+                        opts["searchId"] = data!(search_id);
+                    }
+                    self.apply_status_enchant(
+                        "",
+                        0,
+                        nonzero(turn, 1),
+                        "cardPlayLimit",
+                        &opts,
+                    )?;
+                    continue;
+                }
+                "EnthusiasticMultiple" => ("enthusiasticMultiple", val),
+                "LessonParameterBuffMultiple" | "LessonBuffMultiple" => ("lessonBuffMultiple", val),
+                "ReviewMultiple" | "ReviewValueMultiple" => ("reviewMultiple", val),
+                "ReviewAdditiveFix" => ("reviewAddFix", val),
+                "ReviewCountAdd" => ("reviewCountAdd", val),
+                "AggressiveAdditiveFix" => ("aggressiveAddFix", val),
+                "FullPowerLessonMultipleAdditive" => ("fullPowerLessonAdditive", val),
+                "ConcentrationLessonMultipleAdditive" => ("concentrationLessonAdditive", val),
+                "ParameterDebuff" => ("parameterDebuff", 0),
+                "LessonDebuff" => ("lessonDebuff", val),
+                "Uplifting" => ("uplifting", val),
+                "LessonParameterMultipleDependReviewOrAggressive" => ("pride", nonzero(turn, 5)),
+                "FullPowerPointAdditive" => ("fullPowerPointAdditive", val),
+                "FullPowerPointAdditiveFix" => ("fullPowerPointAddFix", val),
+                "LessonBuffAdditive" => ("lessonBuffAdditive", val),
+                "LessonBuffAdditiveFix" => ("lessonBuffAddFix", val),
+                "ReviewAdditive" => ("reviewAdditive", val),
+                "AggressiveAdditive" => ("aggressiveAddMultiple", val),
+                "EnthusiasticAdditive" => ("enthusiasticAddFix", val),
+                "BuffConsumptionAdd" => ("buffConsumptionAdd", val),
+                "BuffConsumptionDown" => ("buffConsumptionDown", val),
+                "StaminaConsumptionAdd" => ("staminaConsumptionAdd", val),
+                "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", val),
+                "StaminaConsumptionAddDown" => ("staminaConsumptionAddDown", 0),
+                "StaminaConsumptionDown" => ("staminaConsumptionDown", val),
+                "StaminaConsumptionDownFix" => ("staminaConsumptionDownFix", val),
+                "StaminaConsumptionDownAdd" => ("staminaConsumptionDownAdd", 0),
+                "StaminaRecoverRestriction" => ("staminaRecoverRestriction", 0),
+                "StaminaReduceChange" => ("staminaReduceChange", val),
+                "ParameterBuffAdditive" => ("parameterBuffAdditive", val),
+                "ParameterBuffAdditiveFix" => ("parameterBuffAddFix", val),
+                "BlockAddDown" => ("blockAddDown", val),
+                "BlockAddDownFix" => ("blockAddDownFix", val),
+                "BlockAddDownRestriction" => ("blockAddDownRestriction", 0),
+                "StartTurnCardDrawDown" => ("drawDown", val),
+                "BlockRestriction" => ("blockRestriction", val),
                 "Slump" => ("slump", 0),
-                _ if se["className"] == "EnthusiasticStatusEffect" => ("zeal", uses),
+                "StanceLock" => ("stanceLock", 0),
+                "StanceLockConcentration" => ("stanceLockConcentration", val.max(1)),
+                "StanceLockFullPower" => ("stanceLockFullPower", val.max(1)),
+                "StanceLockPreservation" => ("stanceLockPreservation", val.max(1)),
+                _ if se["className"] == "EnthusiasticStatusEffect" => ("zeal", val),
                 _ if se["className"] == "MetamorphoseStatusEffect" && turn > 0 => {
                     ("metamorphoseBefore", 0)
                 }
@@ -595,23 +707,65 @@ impl Engine {
                 _ if pending_timer(se) => {
                     let ids = pending_ids(se);
                     let evidence = &timers[&ids];
+                    // Prefer exact source timer effect ID (`fromExamEffectIds`) exported from live
+                    // `TriggerEffectStatusEffect.FromExamEffectList` when available.
+                    let direct_timer = arr(&se["fromExamEffectIds"])
+                        .iter()
+                        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()))
+                        .find_map(|fid| timer(master.effect(fid)));
                     let exact_item = evidence.spent as usize == evidence.pending
                         && evidence.item_timers.len() == 1;
-                    let choices = if exact_item {
-                        &evidence.item_timers
+                    let turn_count = n(&se["turnCount"]);
+                    let chosen: Option<Timer> = if let Some(t) = direct_timer {
+                        Some(t)
                     } else {
-                        &evidence.master_timers
+                        let choices = if exact_item {
+                            &evidence.item_timers
+                        } else {
+                            &evidence.master_timers
+                        };
+                        if choices.len() == 1 {
+                            choices.iter().next().copied()
+                        } else if !self.strict {
+                            // Live non-strict snapshot: pick the earliest non-expired matching timer
+                            // instead of failing the entire open-info solve into blind fallback.
+                            choices
+                                .iter()
+                                .copied()
+                                .filter(|&(ph, delay)| {
+                                    let rem = delay - turn_count;
+                                    rem > 0 || (rem == 0 && ph == "turnEnd")
+                                })
+                                .min_by_key(|&(ph, delay)| {
+                                    (
+                                        delay - turn_count,
+                                        if ph == "turnStart" {
+                                            0u8
+                                        } else if ph == "turnEnd" {
+                                            1
+                                        } else {
+                                            2
+                                        },
+                                        ph,
+                                        delay,
+                                    )
+                                })
+                        } else {
+                            return Err(format!(
+                                "unresolved native timer snapshot: {}",
+                                ids.join(",")
+                            ));
+                        }
                     };
-                    if choices.len() != 1 {
-                        return Err(format!(
-                            "unresolved native timer snapshot: {}",
-                            ids.join(",")
-                        ));
-                    }
-                    let &(phase, delay) = choices.iter().next().unwrap();
-                    let remaining = delay - n(&se["turnCount"]);
+                    let Some((phase, delay)) = chosen else {
+                        continue;
+                    };
+                    let remaining = delay - turn_count;
                     if remaining < 0 || (remaining == 0 && phase != "turnEnd") {
-                        return Err(format!("expired native timer snapshot: {}", ids.join(",")));
+                        if self.strict {
+                            return Err(format!("expired native timer snapshot: {}", ids.join(",")));
+                        }
+                        continue;
                     }
                     let source = (exact_item || se["fromItem"] == true).then_some("item");
                     for id in ids {

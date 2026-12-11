@@ -404,6 +404,20 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             let def = self.enchant_def(&e);
             if ph == PhaseKind::ExamPlayTurnCountInterval {
+                if def.play_search_idx != NONE16 {
+                    let card = if evt.search != NONE16 {
+                        evt.search
+                    } else if evt.card != NONE16 {
+                        evt.card
+                    } else {
+                        self.playing_card()
+                    };
+                    if card == NONE16
+                        || !self.card_in_search_with(card, def.play_search_idx, evt.search_form)?
+                    {
+                        continue;
+                    }
+                }
                 let turn = self.st.turn;
                 let cnt = {
                     let em = &mut self.st.enchants[i];
@@ -518,6 +532,20 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
             let def = self.enchant_def(&e);
             if ph == PhaseKind::ExamPlayTurnCountInterval {
+                if def.play_search_idx != NONE16 {
+                    let card = if evt.search != NONE16 {
+                        evt.search
+                    } else if evt.card != NONE16 {
+                        evt.card
+                    } else {
+                        self.playing_card()
+                    };
+                    if card == NONE16
+                        || !self.card_in_search_with(card, def.play_search_idx, evt.search_form)?
+                    {
+                        continue;
+                    }
+                }
                 let turn = self.st.turn;
                 let cnt = {
                     let em = self.enchant_mut(i);

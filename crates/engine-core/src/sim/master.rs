@@ -845,6 +845,7 @@ pub(crate) struct FastGimmick {
     pub turn_start: i16,
     pub max_uses: i16, // -1 = unlimited
     pub cond_need: i32,
+    pub cond_search_idx: u16,
     pub actions_start: u16,
     pub actions_len: u16,
 }
@@ -1418,7 +1419,7 @@ fn compile_effect_row(
     } else { pr };
     let range_is_select = range.to_ascii_lowercase().contains("select");
     let pick_is_random = range.to_ascii_lowercase().contains("random");
-    let pick_is_all = pr.ends_with("PickRangeType_All");
+    let pick_is_all = crate::tail(pr).eq_ignore_ascii_case("All");
     let pick_shortage = s(&row["pickCountType"]).to_ascii_lowercase().ends_with("shortage");
     let pick_min = n(&row["pickCountMin"]) as i8;
     let pick_max = n(&row["pickCountMax"]) as i8;
@@ -2211,7 +2212,9 @@ impl FastRound {
             };
             let cond_is_presence = matches!(
                 c_tail,
-                "ParameterBuff"
+                "NoBlock"
+                    | "NoStance"
+                    | "ParameterBuff"
                     | "StaminaConsumptionDown"
                     | "ConcentrationUp"
                     | "PreservationUp"
@@ -2221,7 +2224,8 @@ impl FastRound {
                     | "PlayCardSkill"
             );
             let cond_is_down = (c_tail.ends_with("Down") && !cond_is_presence)
-                || (!c_tail.contains("Lesson") && c_tail.contains("Less"));
+                || (!c_tail.contains("Lesson") && c_tail.contains("Less"))
+                || c_tail == "RemainingTurn";
             let chk_raw = s(&cond["check"]);
             let chk_tail = chk_raw.rsplit_once('_').map_or(chk_raw, |(_, t)| t);
             let cond_check = match chk_tail {
@@ -2230,6 +2234,9 @@ impl FastRound {
                 _ => 0,
             };
             let cond_need = n(&cond["value"]);
+            let cond_search_idx = master
+                .search_index(s(&cond["searchId"]))
+                .map_or(NONE16, |i| i as u16);
             let actions_start = gimmick_actions.len() as u16;
             for a in arr(&g["actions"]) {
                 let v = n(&a["value"]);
@@ -2299,7 +2306,7 @@ impl FastRound {
             let actions_len = (gimmick_actions.len() as u16) - actions_start;
             gimmicks.push(FastGimmick {
                 phase, flags, attr, cond_check, cond_kind, cond_is_down, cond_is_presence,
-                turn_start, max_uses, cond_need, actions_start, actions_len,
+                turn_start, max_uses, cond_need, cond_search_idx, actions_start, actions_len,
             });
         }
         let delay_mode = match cfg.delay_mode.as_ref() {

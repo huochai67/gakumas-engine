@@ -12,7 +12,10 @@ mod tests;
 
 pub use exec::FastErr;
 pub(crate) use gnrpa::gnrpa_solve_fast_deadline;
-pub use gnrpa::{gnrpa_solve_board_fast, gnrpa_solve_fast_engine, FastRank};
+pub use gnrpa::{
+    gnrpa_solve_board_fast, gnrpa_solve_board_fast_with_objective, gnrpa_solve_fast_engine,
+    gnrpa_solve_fast_engine_with_objective, FastRank,
+};
 pub use observer::{
     AuditCardMeta, AuditCardSnap, AuditFrame, AuditObserver, AuditProbe, NativeCreatedEntry,
     NoopObserver, SimObserver,

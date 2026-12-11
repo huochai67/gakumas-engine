@@ -1339,11 +1339,14 @@ pub fn compile_gimmick_group(master: &Master, gimmick_id: &str) -> Vec<Value> {
         let cond_type = short_enum(s(&row["fieldStatusType"]));
         let cond_val = n(&row["fieldStatusValue"]);
         let check_type = short_enum(s(&row["fieldStatusCheckType"]));
+        let search_id = s(&row["fieldStatusProduceCardSearchId"]);
 
         let condition = if !cond_type.is_empty() && cond_type != "Unknown" {
             let presence = matches!(
                 cond_type,
-                "ParameterBuff"
+                "NoBlock"
+                    | "NoStance"
+                    | "ParameterBuff"
                     | "StaminaConsumptionDown"
                     | "ConcentrationUp"
                     | "PreservationUp"
@@ -1353,11 +1356,18 @@ pub fn compile_gimmick_group(master: &Master, gimmick_id: &str) -> Vec<Value> {
                     | "PlayCardSkill"
             );
             let v = if presence { cond_val.max(1) } else { cond_val };
-            Some(serde_json::json!({
+            let mut cond_obj = serde_json::json!({
                 "kind": cond_type,
                 "value": v,
                 "check": check_type,
-            }))
+            });
+            if !search_id.is_empty() {
+                cond_obj
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("searchId".into(), Value::String(search_id.to_string()));
+            }
+            Some(cond_obj)
         } else {
             None
         };

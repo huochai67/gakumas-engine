@@ -289,7 +289,9 @@ impl CardFilter {
     pub(crate) fn compile(row: &Cell) -> Self {
         let specified = |field: &Cell, unknown: &[u8]| {
             let v = scalar(field);
-            !v.is_empty() && !norm(&v).eq(unknown.iter().copied())
+            !v.is_empty()
+                && !norm(&v).eq(b"UNKNOWN".iter().copied())
+                && !norm(&v).eq(unknown.iter().copied())
         };
         let mut bits = 0;
         for (bit, present) in [
@@ -731,7 +733,7 @@ pub(crate) fn resolve_enchant_effect(master: &Master, id: &str, native: &[Cell])
         let ids = arr(&part["produceCardGrowEffectIds"]);
         if part["effectType"] != "ProduceExamEffectType_ExamAddGrowEffect"
             || part["produceCardSearchId"] != search
-            || part["pickRangeType"] != "ProducePickRangeType_All"
+            || tail(s(&part["pickRangeType"])) != "All"
             || n(&part["pickCountMin"]) != 0
             || n(&part["pickCountMax"]) != 0
             || ids.len() != 1

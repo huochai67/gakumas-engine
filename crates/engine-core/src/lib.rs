@@ -40,6 +40,11 @@ pub use model::{
     Attr, Drink, Engine, Played, Pools, Stance, StanceCounts, WireOverlay, DECK_AUDIT_DREW,
     DECK_AUDIT_HAND_AFTER_DRAW, DECK_AUDIT_NONTOP, DECK_AUDIT_RNG,
 };
+pub use search::open::{
+    OpenAction, OpenBoardSnapshot, OpenCard, OpenDecision, OpenDecisionSource, OpenDrink,
+    OpenGnrpaSession, OpenItem, OpenStatusCounters, OpenSupportCard,
+};
+pub use search::{SearchObjective, SolveOptions};
 pub use status::{Status, StatusList};
 use std::sync::Arc;
 

@@ -1461,10 +1461,11 @@ impl WireOverlay {
         let duration = opts.effect_turn;
         let expires = (duration > 0).then(|| {
             self.turn + duration
-                - (!self.x.in_turn_end
-                    && (self.x.in_turn_boundary
-                        || self.x.in_turn_start
-                        || self.x.turn_start_stance_transition)) as i32
+                - (from_live
+                    || (!self.x.in_turn_end
+                        && (self.x.in_turn_boundary
+                            || self.x.in_turn_start
+                            || self.x.turn_start_stance_transition))) as i32
         });
         let charges = opts.charges.or_else(|| {
             let c = n(&row["triggerCount"]);
@@ -1802,6 +1803,8 @@ impl Engine {
                     }
                 },
             };
+            let has_lesson_val = card.lesson_value_add() != 0;
+            let has_lesson_hit = card.lesson_hit_add() != 0;
             let entry = card.entry_ids();
             let mut value = None;
             let mut hits = None;
@@ -1811,11 +1814,14 @@ impl Engine {
                 }
                 let m = master.grow(s(gid));
                 if m.is_null() {
+                    if !self.strict {
+                        continue;
+                    }
                     return Err(format!("unresolved setup grow {gid}"));
                 }
                 let target = match grow_type(m) {
-                    "LessonAdd" => &mut value,
-                    "LessonCountAdd" => &mut hits,
+                    "LessonAdd" if !has_lesson_val => &mut value,
+                    "LessonCountAdd" if !has_lesson_hit => &mut hits,
                     _ => continue,
                 };
                 *target = Some(target.unwrap_or(0) + n(&m["value"]));
@@ -1881,7 +1887,7 @@ impl Engine {
             }
         }
         for (e, timer) in to_apply {
-            if s(&e["pickRangeType"]) != "ProducePickRangeType_All" {
+            if tail(s(&e["pickRangeType"])) != "All" {
                 return Err(format!(
                     "opening {} growth needs uncaptured selection: {}",
                     if timer { "timer" } else { "item" },
