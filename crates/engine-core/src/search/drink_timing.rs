@@ -17,6 +17,26 @@ fn card_role(b: &LiveSim, slot: usize) -> u8 {
     b.hand_card_role(slot)
 }
 
+// Soft tempo prior for a subset of open-search restarts. Preserve a neutral lane:
+// a draw can spoil a known deck order and spending the last play can be optimal.
+pub(super) fn tempo_bias(b: &LiveSim, action: i32) -> f32 {
+    if action < 0 {
+        return 0.0;
+    }
+    let role = card_role(b, action as usize);
+    let mut bonus = 0.0;
+    if role & PLAY != 0 {
+        bonus += if b.hand_len() > 1 || role & DRAW != 0 { 1.8 } else { 0.4 };
+    }
+    if role & DRAW != 0 && (b.remaining_plays() > 1 || role & PLAY != 0) {
+        bonus += 0.65;
+    }
+    if role & SCORE != 0 && b.nn_has_layer(crate::status::Kind::effectPlayCountBuff) {
+        bonus += 0.9;
+    }
+    bonus
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Timing {
     ends: [u8; MAX],

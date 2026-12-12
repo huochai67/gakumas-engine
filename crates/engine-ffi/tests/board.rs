@@ -91,6 +91,24 @@ fn repeated_rows_are_real_uses_and_id_only_replay_allows_an_empty_inventory() {
 }
 
 #[test]
+fn open_solve_returns_a_complete_long_line_without_advancing_the_handle() {
+    let board = Handle::open(json!({
+        "limitTurn":121, "drinks":["tea"],
+        "turnTargets":vec!["vocal";121], "turnPermils":vec![1000;121]
+    }));
+    let before = board.state();
+    let result = read_json(unsafe { ge_gnrpa_solve(board.0, 60, 2, 1, 4, 123) });
+    assert_eq!(board.state(), before);
+    assert_eq!(result["score"], 7);
+    let actions: Vec<i32> = serde_json::from_value(result["actions"].clone()).unwrap();
+    assert_eq!(actions.len(), 122);
+    assert_eq!(result["selects"], json!(vec![json!([]); actions.len()]));
+    assert_eq!(unsafe { ge_line(board.0, actions.as_ptr(), actions.len() as u32) }, 0, "{}", error());
+    assert_eq!(unsafe { ge_finished(board.0) }, 1);
+    assert_eq!(unsafe { ge_score(board.0) }, 7);
+}
+
+#[test]
 fn strict_native_creation_fails_at_the_step_not_at_snapshot_time() {
     let b = Handle::open(json!({"audit":true,"nativeCreatedCards":[],"initialHand":[{"id":"create"}]}));
     assert_eq!(unsafe { ge_step(b.0, 0) }, -1);

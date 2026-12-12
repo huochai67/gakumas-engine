@@ -162,6 +162,38 @@ fn r2_fast_gnrpa_records_selects_and_replays_strictly_via_step_with_selects() {
     replay_and_verify_cell(&b, &sol_empty, Some(&[-3]));
 }
 
+#[test]
+fn open_search_can_reject_the_default_discard_on_a_forced_drink() {
+    let mut tables = empty_tables();
+    tables["ProduceDrink"] = data!([{"id":"discard", "produceDrinkEffectIds":["drop"]}]);
+    tables["ProduceCardSearch"] = data!([{"id":"hand", "cardPositionType":"ProduceCardPositionType_Hand"}]);
+    tables["ProduceExamEffect"] = data!([
+        {"id":"drop","effectType":"ExamCardMove","produceCardSearchId":"hand",
+         "movePositionType":"ProduceCardMovePositionType_Lost","pickRangeType":"Select",
+         "pickCountMin":1,"pickCountMax":1,"effectCount":1},
+        {"id":"points","effectType":"ExamLesson","effectValue1":90,"effectCount":1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id":"blank"}, {"id":"winner","playEffects":[{"produceExamEffectId":"points"}]}
+    ]);
+    let mut b = Engine::empty(make_master(tables, data!({})), &mut data!({"noDraw":true}));
+    b.turn = 1;
+    b.limit_turn = 5;
+    b.play_per_turn = 1;
+    b.drinks.push(Drink::new(data!("discard")).unwrap());
+    for id in ["blank", "winner"] {
+        let c = b.add_card(data!({"id":id}));
+        b.pools.hand.push(c);
+    }
+    // AutoSelect always discards the last card (winner). The only route to 90
+    // discards slot 0, then plays the survivor, which is now also in slot 0.
+    let filter = [-2, 999, -999];
+    let sol = gnrpa_solve_board_filtered(&b, 30, 1, 2, 8, 1, Some(&filter));
+    assert_eq!(crate::n(&sol["score"]), 90);
+    assert_eq!(crate::arr(&sol["selects"])[0], data!([[0]]));
+    replay_and_verify_cell(&b, &sol, Some(&[-2]));
+}
+
 /// R3 (fast execution): when `root_filter` leaves no legal move, FastEngine must return
 /// an empty menu and no solution (never inject `-1`).
 #[test]

@@ -5,6 +5,9 @@
 //!   - `audit`                        Pure-Rust strict native audit (`.gkc` or raw dir)
 //!   - `solve`                        Open-info multi-threaded GNRPA solver
 //!   - `bench`                        Multi-threaded fork+step / fork+line throughput benchmark
+//!   - `open-bench`                   Paired, replay-checked open-information budget comparison
+mod open_bench;
+
 use clap::{Parser, Subcommand};
 use engine_bench::{
     generate_adv_training_dataset, generate_cases, generate_corpus_training_dataset,
@@ -88,6 +91,8 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         seed: u32,
     },
+    /// Compare two search budgets on the same clean openings (JSONL + stderr summary)
+    OpenBench(open_bench::OpenBench),
     /// Measure pure-Rust engine throughput (`fork+step` and `fork+line`)
     Bench {
         /// Path to `.gkc` archive or capture directory
@@ -785,6 +790,7 @@ fn run() -> R<i32> {
             );
             Ok(0)
         }
+        Commands::OpenBench(args) => args.run(),
         Commands::Bench {
             input,
             master,

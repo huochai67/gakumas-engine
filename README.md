@@ -96,9 +96,16 @@ cargo test --release -p engine-bench --test fast_differential fast_diff_full_571
 # 开放信息多线程 GNRPA 求解（支持 .gkc / 原始目录 / 开局 JSON）
 .\target\release\gakumas.exe solve data\review.gkc -m data\master.gkmp --id <capture-id> --budget-ms 500 -j 8
 
+# 同一批真实开局对比 350ms / 5000ms（--with-fast 加测 AutoSelect 基线；每条路线严格回放）
+.\target\release\gakumas.exe open-bench data\examcapture-full.gkc -m data\master.gkmp --cases 12 --sample-seed 20261212 --short-ms 350 --long-ms 5000 -j 1 --with-fast > data\bench\open.jsonl
+
 # 多线程 fork+step / fork+line 引擎吞吐测试
 .\target\release\gakumas.exe bench data\review.gkc -m data\master.gkmp --openings 8 --reps 400 --threads 1,6,12,24
 ```
+
+`open-bench` 按 ID 排序后固定种子抽取开局（默认至少 10 回合），不把人类操作或结算分交给搜索。`--jobs` 是并发局数，`-j` 是每局线程数；独立计时用 `--jobs 1`。标准输出为逐局 JSONL，标准错误输出首招变化、含二次选牌的路线变化、有效分胜负平及几何平均分比（分数加 1）。固定种子复现抽样和探索顺序，墙钟截止时的搜索量会浮动。
+
+`OpenGnrpaSession` 在预算不变或降低时沿用匹配的缓存路线；提高 `budget_ms` 会在下个决策点重新搜索。比较独立预算时请从同一个快照分别调用 `solve_open_snapshot` 或使用两个新会话。相同首招不代表相同终局分数；`provenOptimal` 只表示根局面已穷举证明。
 
 ### 4. `gakumas-bench` 盲牌评测与 Hosted 客户端（`gkbench`）
 

@@ -1353,7 +1353,6 @@ trait NrpaBound: Copy {
     fn expired(self, stats: &SearchStats) -> bool;
     fn remaining(self, stats: &SearchStats) -> u64;
     fn step_cap(self) -> Option<u64> { None }
-    fn count_repair_steps(self) -> bool { self.step_cap().is_some() }
 }
 
 impl NrpaBound for Instant {
@@ -1582,6 +1581,7 @@ fn playout_portfolio<const CTX: u8>(
 
 struct FastPlayoutScratch {
     work: LiveSim,
+    open: Option<route::anytime::Rollout>,
     actions: Vec<i32>,
     commands: Vec<RecordedCommand>,
     seq: PolicySequence,
@@ -1591,6 +1591,7 @@ impl FastPlayoutScratch {
     fn new(root: &LiveSim) -> Self {
         Self {
             work: root.clone(),
+            open: None,
             actions: Vec::with_capacity(24),
             commands: Vec::with_capacity(64),
             seq: PolicySequence {
@@ -1649,7 +1650,13 @@ fn playout_fast_with_extra<const CTX: u8>(
     let mut depth = 0usize;
     let mut ok_terminal = true;
 
-    while !scratch.work.is_finished() && depth < 120 {
+    while !scratch.work.is_finished() {
+        // Only open exams may exceed the belief workers' 120-command horizon.
+        if depth >= 120 && depth % 120 == 0
+            && scratch.open.as_ref().is_none_or(|o| Instant::now() >= o.deadline)
+        {
+            break;
+        }
         let filter = if depth == 0 { root_filter } else { None };
         let has_card = action_menu(&mut scratch.work, &mut scratch.actions, filter);
         let act = match scratch.actions.as_slice() {
@@ -1679,6 +1686,9 @@ fn playout_fast_with_extra<const CTX: u8>(
                         0.0
                     };
                     bias += extra(&scratch.work, a);
+                    if let Some(open) = &scratch.open {
+                        bias += open.bias(&scratch.work, a);
+                    }
                     let w = policy.get(code) + bias;
                     if w > max_w {
                         max_w = w;
@@ -1695,7 +1705,7 @@ fn playout_fast_with_extra<const CTX: u8>(
             first_action = act;
         }
         stats.steps += 1;
-        if scratch.work.step(act).is_err() {
+        if !matches!(scratch.work.step(act), Ok(()) | Err(crate::sim::FastErr::ScoreLimit)) {
             ok_terminal = false;
             break;
         }
@@ -1725,99 +1735,15 @@ fn playout_portfolio_fast<const CTX: u8>(
     stats: &mut SearchStats,
     scratch: &mut FastPlayoutScratch,
 ) -> Option<(LineRank, i32)> {
-    stats.rollouts += 1;
-    scratch.work.reset_state_from(root);
-    scratch.work.selector = live_selector(true);
-    scratch.actions.clear();
-    scratch.commands.clear();
-    scratch.seq.options.clear();
-    scratch.seq.ends.clear();
-
-    let init_seed = sample_u32(prng);
-    let seq_in = std::mem::take(&mut scratch.seq);
-    LIVE_SELECT.with(|slot| {
-        *slot.borrow_mut() = Some(LiveSelectCtx::new_fast(policy, init_seed, Some(seq_in)));
-    });
-    let _guard = LiveSelectGuard;
-
-    let mut first_action = -1;
-    let mut depth = 0usize;
-    let mut ok_terminal = true;
-
-    while !scratch.work.is_finished() && depth < 120 {
-        let filter = if depth == 0 { root_filter } else { None };
-        let has_card = action_menu(&mut scratch.work, &mut scratch.actions, filter);
-        let act = match scratch.actions.as_slice() {
-            [] => break,
-            [only] => {
-                sample_u32(prng);
-                *only
-            }
-            acts => LIVE_SELECT.with_borrow_mut(|slot| {
-                let ctx = slot.as_mut().unwrap();
-                let seq = ctx.seq.as_mut().unwrap();
-                let mctx = move_context_mode::<CTX>(&scratch.work);
-                let n = acts.len();
-                let mut stack_w = [0.0f32; 32];
-                let weights: &mut [f32] = if n <= 32 {
-                    &mut stack_w[..n]
-                } else {
-                    ctx.weights.resize(n, 0.0);
-                    &mut ctx.weights[..n]
-                };
-                let mut max_w = f32::NEG_INFINITY;
-                if bias_scale == 0.0 && drink_hold_bias == 0.0 {
-                    for (slot_w, &a) in weights.iter_mut().zip(acts.iter()) {
-                        let code = move_key_sim(&scratch.work, a, mctx);
-                        let w = policy.get(code);
-                        if w > max_w { max_w = w; }
-                        seq.options.push((code, 0.0));
-                        *slot_w = w;
-                    }
-                } else {
-                    let rem = scratch.work.limit_turn() - scratch.work.turn();
-                    let d_bias = if drink_hold_bias != 0.0 {
-                        if rem > 4 { drink_hold_bias } else if rem <= 2 { 0.8 } else { 0.0 }
-                    } else { 0.0 };
-                    for (slot_w, &a) in weights.iter_mut().zip(acts.iter()) {
-                        let code = move_key_sim(&scratch.work, a, mctx);
-                        let mut bias = if bias_scale != 0.0 {
-                            move_bias_sim(&scratch.work, a, has_card) * bias_scale
-                        } else { 0.0 };
-                        if a < -1 && d_bias != 0.0 {
-                            bias += d_bias;
-                        }
-                        let w = policy.get(code) + bias;
-                        if w > max_w { max_w = w; }
-                        seq.options.push((code, bias));
-                        *slot_w = w;
-                    }
-                }
-                let chosen = sample_logits(weights, max_w, prng);
-                seq.finish_menu(chosen);
-                acts[chosen]
-            }),
-        };
-        if depth == 0 { first_action = act; }
-        stats.steps += 1;
-        if scratch.work.step(act).is_err() {
-            ok_terminal = false;
-            break;
-        }
-        let selects = recorded_selects(&mut scratch.work);
-        scratch.commands.push(RecordedCommand { action: act, selects });
-        depth += 1;
-    }
-
-    // Always reclaim `seq` buffer to preserve heap capacity across rollouts.
-    if let Some(seq_out) = LIVE_SELECT.with_borrow_mut(|s| s.as_mut().and_then(|c| c.seq.take())) {
-        scratch.seq = seq_out;
-    }
-
-    if !ok_terminal || !scratch.work.is_finished() || scratch.work.unmodeled_len() != root.unmodeled_len() {
-        return None;
-    }
-    Some((LineRank::of_sim(&scratch.work), first_action))
+    playout_fast_with_extra::<CTX>(
+        root, policy, prng, root_filter, bias_scale,
+        |b, a| {
+            if a >= -1 || drink_hold_bias == 0.0 { return 0.0; }
+            let rem = b.limit_turn() - b.turn();
+            if rem > 4 { drink_hold_bias } else if rem <= 2 { 0.8 } else { 0.0 }
+        },
+        stats, scratch,
+    )
 }
 
 struct NrpaFastArena {
@@ -1864,12 +1790,9 @@ fn nrpa_portfolio_rec_fast<const CTX: u8>(
             if k > 0 && Instant::now() >= deadline {
                 break;
             }
-            let pol_ptr: *const PortfolioFastPolicy = &*arena.policies[1];
-            // SAFETY: `arena.policies[1]` is immutable during `playout_portfolio_fast`
-            // and disjoint from `arena.scratch`.
             let res = playout_portfolio_fast::<CTX>(
                 root,
-                unsafe { &*pol_ptr },
+                &arena.policies[1],
                 prng,
                 root_filter,
                 bias_scale,
@@ -2994,9 +2917,8 @@ pub fn nn_choose_action(
     }))
 }
 
-/// Open-information GNRPA solver directly on an existing GexBoard (no deck reshuffle).
-/// Uses bounded exhaustive DFS when `limit_turn - turn <= 1`,
-/// and runs multi-alpha / multi-level diverse 16-thread GNRPA otherwise.
+/// Solve the known deck and RNG without reshuffling. Short endgames can be proved by DFS;
+/// longer exams use independent lanes of Select-aware NRPA and checkpoint repair.
 pub fn gnrpa_solve_board(
     base: &Engine,
     budget_ms: u64,
@@ -3045,6 +2967,15 @@ pub fn gnrpa_solve_sim_with_options(
     opts: SolveOptions,
     root_filter: Option<&[i32]>,
 ) -> Cell {
+    solve_open_sim(base, opts, root_filter, Vec::new())
+}
+
+fn solve_open_sim(
+    base: &crate::sim::FastEngine,
+    opts: SolveOptions,
+    root_filter: Option<&[i32]>,
+    incumbent: Vec<RecordedCommand>,
+) -> Cell {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms.max(10));
     let t_count = opts.threads.clamp(1, 32);
@@ -3059,112 +2990,40 @@ pub fn gnrpa_solve_sim_with_options(
     let mut proven_optimal = false;
 
     // `endgame::solve_sim` uses a pure-score TT; only invoke it for standard `MaxScore`.
-    if objective.is_max_score() && rem_turns <= 1 {
-        let tail_ms = if rem_turns <= 0 {
-            (opts.budget_ms * 75 / 100).min(1500).max(20)
-        } else {
-            (opts.budget_ms * 45 / 100).min(1000).max(20)
-        };
-        let (tail_line, tail_nodes, proven) = endgame::solve_sim(
-            base,
-            deadline.min(t0 + Duration::from_millis(tail_ms)),
-            rf_opt,
-            t_count,
-        );
-        total_steps += tail_nodes;
-        if tail_line.rank > best.rank && !tail_line.commands.is_empty() {
-            best = tail_line;
+    if objective.is_max_score() && rem_turns <= 2 && !base.is_finished() {
+        let budget = deadline - t0;
+        // Small trees finish in a deterministic move order before parallel frontier
+        // splitting (which can otherwise pick different tied lines and needs a large TT).
+        // The three-turn probe is deliberately bounded even with many workers.
+        if rem_turns == 2 || t_count > 1 {
+            let nodes = if rem_turns == 2 { 4096 } else { 512 };
+            (best, total_steps, proven_optimal) =
+                endgame::fixed_before_sim(base, nodes, t0 + budget / 8, rf_opt);
         }
-        if proven {
-            proven_optimal = true;
-        }
-    }
-
-    if !proven_optimal && Instant::now() < deadline {
-        let rem_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        if let Some((f_rank, f_acts, f_selects, f_rollouts, f_steps)) =
-            crate::sim::gnrpa_solve_fast_engine_with_objective(
-                base,
-                rem_ms.max(10),
-                t_count,
-                opts.level,
-                opts.inner_iter,
-                opts.seed,
-                rf_opt,
-                objective,
-            )
-        {
-            total_rollouts += f_rollouts;
-            total_steps += f_steps;
-            if f_rank != crate::sim::gnrpa::FastRank::MIN {
-                let rank = LineRank::from_metrics(
-                    f_rank.score,
-                    base.limit_border(),
-                    f_rank.drinks_remaining,
-                    f_rank.stamina,
-                    f_rank.neg_turn,
-                    objective,
-                );
-                if rank > best.rank {
-                    let first_action = f_acts.first().copied().unwrap_or(-1);
-                    best = BestLine {
-                        rank,
-                        first_action,
-                        commands: f_acts
-                            .into_iter()
-                            .zip(f_selects)
-                            .map(|(action, selects)| RecordedCommand { action, selects })
-                            .collect(),
-                        seq: PolicySequence::default(),
-                    };
-                }
-            }
-        } else {
-            let root_sim = base.clone_with_selector(live_selector(false));
-            let alphas = [1.0f32, 0.70, 1.30, 0.85];
-            let results: Vec<(BestLine, SearchStats)> = if t_count == 1 {
-                let _og = ObjectiveGuard::enter(objective);
-                vec![search_world_gnrpa_cfg::<false>(
-                    &root_sim, opts.seed, deadline, opts.level, opts.inner_iter, 1.0, rf_opt, None,
-                )]
+        if rem_turns < 2 && !proven_optimal {
+            let slice = if rem_turns <= 0 {
+                (budget / 4 * 3).min(Duration::from_millis(1500))
             } else {
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(t_count);
-                    for ti in 0..t_count {
-                        let s = opts.seed.wrapping_add((ti as u32 + 1).wrapping_mul(0x9e37_79b9));
-                        let alpha = alphas[ti % alphas.len()];
-                        let (t_lvl, t_iter) =
-                            if opts.budget_ms >= 1200 && rem_turns >= 3 && t_count >= 8 && ti % 4 == 3 {
-                                (3u8, 10usize)
-                            } else {
-                                let it = match ti % 3 {
-                                    0 => opts.inner_iter,
-                                    1 => (opts.inner_iter * 3 / 2).min(36),
-                                    _ => (opts.inner_iter * 4 / 5).max(12),
-                                };
-                                (opts.level, it)
-                            };
-                        let sim_ref = &root_sim;
-                        handles.push(scope.spawn(move || {
-                            let _og = ObjectiveGuard::enter(objective);
-                            search_world_gnrpa_cfg::<false>(
-                                sim_ref, s, deadline, t_lvl, t_iter, alpha, rf_opt, None,
-                            )
-                        }));
-                    }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                })
+                (budget / 100 * 45).min(Duration::from_millis(1000))
             };
-
-            for (line, st) in results {
-                total_rollouts += st.rollouts;
-                total_steps += st.steps;
+            let end = t0 + slice;
+            if Instant::now() < end {
+                let (line, nodes, proven) = endgame::solve_sim(base, end, rf_opt, t_count);
+                total_steps += nodes;
                 if line.rank > best.rank {
                     best = line;
                 }
+                proven_optimal = proven;
             }
+        }
+    }
+
+    if !proven_optimal && (Instant::now() < deadline || !incumbent.is_empty()) {
+        let (line, stats) = route::anytime::solve(base, opts, rf_opt, deadline, incumbent);
+        total_rollouts += stats.rollouts;
+        total_steps += stats.steps;
+        if line.rank > best.rank {
+            best = line;
         }
     }
 

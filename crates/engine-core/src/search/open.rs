@@ -13,7 +13,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::search::{gnrpa_solve_board_with_options, SearchObjective, SolveOptions};
+use crate::search::{RecordedCommand, SearchObjective, SolveOptions};
 use crate::{b, n, s, Cell, Engine, Master, R};
 
 /// In-exam dynamic grow effect entry with runtime type and merged value
@@ -703,8 +703,8 @@ struct PlannedMove {
 }
 
 /// Stateful full-information Open-GNRPA session: solves once for the entire remaining exam/lesson,
-/// replays verified actions and secondary selections in 0ms, and auto-replans on state drift or
-/// objective changes.
+/// replays verified actions and secondary selections in 0ms, and replans on state drift,
+/// objective changes or a larger search budget.
 #[derive(Debug)]
 pub struct OpenGnrpaSession {
     plan: VecDeque<PlannedMove>,
@@ -715,6 +715,7 @@ pub struct OpenGnrpaSession {
     target_achieved: Option<bool>,
     drinks_used: i32,
     last_objective: Option<SearchObjective>,
+    last_budget_ms: Option<u64>,
     last_has_drinks: Option<bool>,
 }
 
@@ -735,6 +736,7 @@ impl OpenGnrpaSession {
             target_achieved: None,
             drinks_used: 0,
             last_objective: None,
+            last_budget_ms: None,
             last_has_drinks: None,
         }
     }
@@ -926,9 +928,9 @@ impl OpenGnrpaSession {
     }
 
     /// Return the next action for `snap`:
-    /// - Replays in 0ms from the cached full-exam plan if `(turn, hand, objective, drink availability)` match.
-    /// - Otherwise builds an exact `Engine` from `snap` + `master`, runs `gnrpa_solve_board_with_options`,
-    ///   verifies & caches the full remaining sequence, and returns its first action.
+    /// - Replay matching plans in 0ms at the same or a smaller budget.
+    /// - Raising the budget requests a fresh search, repricing the queued suffix on the new root.
+    /// - On drift, solve from `snap` + `master` without trusting any cached score.
     pub fn step(
         &mut self,
         master: &Arc<Master>,
@@ -937,6 +939,7 @@ impl OpenGnrpaSession {
     ) -> R<OpenDecision> {
         let mut drift_reason: Option<String> = None;
         let mut hand_drift = None;
+        let mut incumbent = VecDeque::new();
         let has_drinks = snap.drinks.iter().any(|d| !d.id.is_empty());
 
         if self.last_objective.is_some_and(|prev| prev != opts.objective) {
@@ -1034,6 +1037,11 @@ impl OpenGnrpaSession {
                     "plays_drift (planned={} live={})",
                     next.expected_remaining_plays, live_remaining_plays
                 ));
+            } else if hand_ok && self.last_budget_ms.is_some_and(|ms| opts.budget_ms.max(10) > ms) {
+                drift_reason = Some("search budget increased".into());
+                if exact_hand_ok {
+                    incumbent = std::mem::take(&mut self.plan);
+                }
             } else if hand_ok {
                 let resolved = if exact_hand_ok {
                     resolve_planned_action(next, snap)
@@ -1155,7 +1163,7 @@ impl OpenGnrpaSession {
 
         // One-shot full-board solve.
         let t0 = Instant::now();
-        let (board, drink_slot_map, cell) = solve_open_snapshot(master, snap, opts)?;
+        let (board, drink_slot_map, cell) = solve_snapshot(master, snap, opts, incumbent)?;
         let mut raw: Value = serde_json::to_value(&cell)
             .map_err(|e| format!("failed to serialize solve result: {e}"))?;
         let expected_score = raw
@@ -1235,6 +1243,7 @@ impl OpenGnrpaSession {
         self.target_achieved = target_achieved;
         self.drinks_used = drinks_used;
         self.last_objective = Some(opts.objective);
+        self.last_budget_ms = Some(opts.budget_ms.max(10));
         self.last_has_drinks = Some(has_drinks);
 
         Ok(OpenDecision {
@@ -1260,20 +1269,39 @@ pub fn solve_open_snapshot(
     snap: &OpenBoardSnapshot,
     opts: &SolveOptions,
 ) -> R<(Engine, Vec<usize>, Cell)> {
+    solve_snapshot(master, snap, opts, VecDeque::new())
+}
+
+fn solve_snapshot(
+    master: &Arc<Master>,
+    snap: &OpenBoardSnapshot,
+    opts: &SolveOptions,
+    incumbent: VecDeque<PlannedMove>,
+) -> R<(Engine, Vec<usize>, Cell)> {
     let (board, drink_slot_map) = snap.build_engine(master)?;
     if board.is_finished() {
         return Err("exam already finished".into());
     }
     let root_filter = snap.build_root_filter(&drink_slot_map);
-    let cell = gnrpa_solve_board_with_options(
-        &board,
-        *opts,
-        if root_filter.is_empty() {
-            None
-        } else {
-            Some(&root_filter)
-        },
-    );
+    let root = crate::sim::FastEngine::try_from_engine_diag(&board)?;
+    let commands = incumbent
+        .into_iter()
+        .map(|m| {
+            // Hydration can compact drink slots after an earlier charge was consumed.
+            let action = if let Some(id) = m.drink_id {
+                let slot = drink_slot_map.iter().position(|&i| snap.drinks[i].id == id)?;
+                -2 - slot as i32
+            } else {
+                m.action_code
+            };
+            Some(RecordedCommand {
+                action,
+                selects: m.selects.into_iter().map(|s| s.indices).collect(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    let cell = super::solve_open_sim(&root, *opts, Some(&root_filter), commands);
     Ok((board, drink_slot_map, cell))
 }
 
@@ -2548,6 +2576,7 @@ mod tests {
         assert_eq!(d_max.action, OpenAction::Play { index: 0 });
         assert_eq!(d_max.expected_score, Some(90));
         assert_eq!(d_max.expected_stamina, Some(2));
+        assert_eq!(d_max.raw["provenOptimal"], true);
 
         // TargetScore(10): play cheap (+10, -1 stam -> 19), then SKIP turns 2 & 3 (+2 +2 -> 23)!
         let target_opts = SolveOptions {
@@ -2725,6 +2754,39 @@ mod tests {
         let d2 = sess.step(&master, &snap_t2, &opts).unwrap();
         assert_eq!(d2.source, OpenDecisionSource::PlanCache);
         assert_eq!(d2.elapsed_ms, 0.0);
+    }
+
+    #[test]
+    fn increasing_budget_reprices_cached_suffix_then_resumes_free_replay() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        let mut session = OpenGnrpaSession::new();
+        let mut opts = SolveOptions {
+            objective: SearchObjective::target_score(500),
+            budget_ms: 20,
+            ..Default::default()
+        };
+        let first = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(first.expected_score, Some(90));
+        snap.current_turn = 2;
+        snap.stamina = 14;
+        snap.score = 30;
+        snap.deck.truncate(2);
+        opts.budget_ms = 40;
+        let second = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(second.source, OpenDecisionSource::PlanReplan);
+        assert_eq!(second.drift_reason.as_deref(), Some("search budget increased"));
+        assert!(second.rollouts > 0);
+        assert_eq!(second.expected_score, Some(90));
+        snap.current_turn = 3;
+        snap.stamina = 8;
+        snap.score = 60;
+        snap.deck.clear();
+        opts.budget_ms = 20;
+        let last = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(last.source, OpenDecisionSource::PlanCache);
+        assert_eq!(last.action, OpenAction::Play { index: 0 });
+        assert_eq!(last.elapsed_ms, 0.0);
     }
 
     #[test]

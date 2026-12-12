@@ -2,6 +2,7 @@
 //! commands, not an estimate of future value. Checkpoints are private to one search/root.
 use super::*;
 
+pub(super) mod anytime;
 mod chokudai;
 mod waypoints;
 
@@ -118,21 +119,20 @@ impl Guide {
 
     // The unchanged prefix and its checkpoint were already verified on this root.
     // Re-execute only the new suffix with strict Selects; reject a mismatched price.
-    fn splice(&self, pivot: usize, legal: &[i32], suffix: &mut Vec<RecordedCommand>, rank: LineRank) -> Option<Self> {
-        self.splice_while(pivot, legal, suffix, rank, || true)
+    fn verify_suffix(&self, pivot: usize, legal: &[i32], suffix: &[RecordedCommand], rank: LineRank,
+                     before: &mut Vec<LiveSim>) -> Option<()> {
+        if pivot == 0 && !legal.contains(&suffix.first()?.action) { return None; }
+        let actual = Self::follow(&self.before[pivot], suffix, |b| {
+            before.push(b.clone_with_selector(live_selector(false)));
+        })?;
+        (actual == rank).then_some(())
     }
 
-    fn splice_while(&self, pivot: usize, legal: &[i32], suffix: &mut Vec<RecordedCommand>, rank: LineRank,
-                    mut admit: impl FnMut() -> bool) -> Option<Self> {
-        if pivot == 0 && !legal.contains(&suffix.first()?.action) { return None; }
+    fn splice(&self, pivot: usize, legal: &[i32], suffix: &mut Vec<RecordedCommand>, rank: LineRank) -> Option<Self> {
         let n = pivot + suffix.len();
         let mut before = Vec::with_capacity(n);
         before.extend_from_slice(&self.before[..pivot]);
-        if Self::follow_while(&self.before[pivot], suffix.iter(), |b| {
-            if !admit() { return false; }
-            before.push(b.clone_with_selector(live_selector(false)));
-            true
-        })? != rank { return None; }
+        self.verify_suffix(pivot, legal, suffix, rank, &mut before)?;
         let mut commands = Vec::with_capacity(n);
         commands.extend_from_slice(&self.commands[..pivot]);
         commands.append(suffix);
@@ -298,8 +298,8 @@ fn repair_with_stranding<const PROBE: bool>(g: &Guide, pivot: usize, window: usi
         if !hint.is_empty() {
             PICKS.with_borrow_mut(|p| p.hint.extend_from_slice(hint));
         }
-        if PROBE || bound.count_repair_steps() { stats.steps += 1; }
-        let ok = b.step(a).is_ok();
+        stats.steps += 1;
+        let ok = matches!(b.step(a), Ok(()) | Err(crate::sim::FastErr::ScoreLimit));
         let selects = if b.selector.select_fired || !hint.is_empty() {
             b.selector.select_fired = false;
             PICKS.with_borrow_mut(|p| { p.hint.clear(); std::mem::take(&mut p.actual) })

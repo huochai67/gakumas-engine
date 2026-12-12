@@ -651,12 +651,8 @@ impl<'a> WorkerCtx<'a> {
     ) -> FastLine {
         let mut global_best = FastLine::empty();
         let mut stale = 0usize;
-        let mut round = 0usize;
         self.policies[level].clear();
         loop {
-            if round > 0 && Instant::now() >= self.deadline {
-                break;
-            }
             self.nrpa::<HAS_TARGET>(level, n_iter);
             if self.hit_unsupported {
                 return global_best;
@@ -667,7 +663,9 @@ impl<'a> WorkerCtx<'a> {
             } else {
                 stale += 1;
             }
-            if Instant::now() >= self.deadline {
+            // A restart count is not a budget: shallow levels can do thousands of
+            // restarts before even a short deadline.
+            if self.root.is_finished() || Instant::now() >= self.deadline {
                 break;
             }
             if stale >= 3 {
@@ -675,10 +673,6 @@ impl<'a> WorkerCtx<'a> {
                 stale = 0;
             } else if !global_best.seq.menus.is_empty() {
                 Self::adapt(&mut self.policies[level], &global_best.seq, self.alpha * 0.5, &mut self.weights);
-            }
-            round += 1;
-            if round >= 1024 {
-                break;
             }
         }
         global_best
