@@ -407,6 +407,7 @@ struct OpeningCardInfo {
     dynamic_ids: Vec<Arc<str>>,
     entry_ids: Vec<Arc<str>>,
     growth_enchant_override: Option<u16>,
+    growth_progress: Option<(u16, crate::card::GrowthCounters)>,
     has_explicit_lesson_val: bool,
     has_explicit_lesson_hit: bool,
 }
@@ -851,23 +852,34 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     fn boot_arm_card_growth_one(&mut self, c: u16, bctx: &BootstrapCtx<'_>) -> R {
-        if let Some(ov_eidx) = bctx
-            .card_info
-            .get(c as usize)
-            .and_then(|info| info.growth_enchant_override)
-        {
+        let info = bctx.card_info.get(c as usize);
+        let idx = self.enchant_count();
+        if let Some(ov_eidx) = info.and_then(|info| info.growth_enchant_override) {
             if self.card_ref(c).growth_enchant != ov_eidx {
-                let idx = self.enchant_count();
                 if let Err(e) = self.register_enchant_for_card(ov_eidx, c) {
                     return Err(self.fast_err_to_string(e));
                 }
                 self.enchant_mut(idx).flags &= !ENC_PENDING;
                 self.card_mut(c).growth_enchant = ov_eidx;
             }
-            return Ok(());
+        } else {
+            self.arm_card_growth_one(c).map_err(|e| self.fast_err_to_string(e))?;
         }
-        self.arm_card_growth_one(c)
-            .map_err(|e| self.fast_err_to_string(e))
+        // The final sweep visits hand/deck again. Only initialize newly armed slots.
+        if let Some((id, progress)) = info.and_then(|info| info.growth_progress) {
+            if self.enchant_count() > idx && self.card_ref(c).growth_enchant == id {
+                let turn = self.st.turn;
+                let enchant = self.enchant_mut(idx);
+                if let Some(count) = progress.phase {
+                    enchant.count = count;
+                    enchant.count_turn = turn as i8;
+                }
+                if enchant.charges >= 0 {
+                    enchant.charges = (enchant.charges - progress.spent).max(0);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn boot_push_pile(&mut self, pile: usize, c: u16) {
@@ -1360,6 +1372,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             dynamic_ids,
             entry_ids: Vec::new(),
             growth_enchant_override,
+            growth_progress: row["growthProgress"]["id"].as_str().and_then(|id| {
+                let idx = *bctx.fm.enchant_by_id.get(id)?;
+                Some((idx, crate::card::GrowthCounters::read(&row["growthProgress"], id)))
+            }),
             has_explicit_lesson_val: !row["lessonValueAdd"].is_null(),
             has_explicit_lesson_hit: !row["lessonHitAdd"].is_null(),
         };

@@ -29,6 +29,15 @@ pub struct OpenGrowEffect {
     pub value: i32,
 }
 
+/// Native counters for one physical card, independent of its merged grow values.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenGrowthProgress {
+    pub id: String,
+    pub phase_count: Option<u16>,
+    pub spend_count: Option<u16>,
+}
+
 /// Single card entry in an [`OpenBoardSnapshot`] zone (`hand`, `deck`, `grave`, `lost`, `hold`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +67,8 @@ pub struct OpenCard {
     pub dynamic_grow_effects: Vec<OpenGrowEffect>,
     #[serde(default)]
     pub support_upgrade_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_progress: Option<OpenGrowthProgress>,
     #[serde(default)]
     pub lesson_value_add: i32,
     #[serde(default)]
@@ -306,7 +317,8 @@ pub struct OpenDecision {
     pub raw: Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CardSignature {
     id: String,
     upgrade_count: i32,
@@ -464,7 +476,7 @@ impl CardSignature {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct CardIdentity {
     guid: Option<String>,
     sig: CardSignature,
@@ -674,6 +686,7 @@ struct PlannedSelect {
 #[derive(Clone, Debug)]
 struct PlannedMove {
     expected_turn: i32,
+    expected_rng: u32,
     expected_hand: Vec<(String, i32)>,
     expected_hand_identities: Vec<CardIdentity>,
     expected_score_now: i32,
@@ -923,6 +936,7 @@ impl OpenGnrpaSession {
         opts: &SolveOptions,
     ) -> R<OpenDecision> {
         let mut drift_reason: Option<String> = None;
+        let mut hand_drift = None;
         let has_drinks = snap.drinks.iter().any(|d| !d.id.is_empty());
 
         if self.last_objective.is_some_and(|prev| prev != opts.objective) {
@@ -1085,6 +1099,23 @@ impl OpenGnrpaSession {
                     fmt_hand(&next.expected_hand),
                     fmt_hand(&live_sig),
                 ));
+                // Capture the old plan before invalidation. The new solve starts from
+                // live state, so its own first move cannot explain this mismatch.
+                hand_drift = Some(json!({
+                    "planned": next.expected_hand_identities,
+                    "live": live_identities,
+                    "plannedRandomState": next.expected_rng,
+                    "randomState": snap.random_state,
+                    "stepType": snap.step_type,
+                    "statusType": snap.status_type,
+                    "turnTargets": snap.turn_targets,
+                    "supportCards": snap.support_cards,
+                    "turnUsedSupportCardIds": snap.turn_used_support_cards,
+                    "supportUpgradeIds": snap.hand.iter().map(|c| &c.support_upgrade_ids).collect::<Vec<_>>(),
+                    "growthProgress": snap.hand.iter().map(|c| &c.growth_progress).collect::<Vec<_>>(),
+                    "deckCount": snap.deck.len(),
+                    "graveCount": snap.grave.len(),
+                }));
             }
             self.invalidate();
         } else {
@@ -1187,6 +1218,9 @@ impl OpenGnrpaSession {
         let source = if let Some(ref reason) = drift_reason {
             if let Some(obj) = raw.as_object_mut() {
                 obj.insert("driftReason".into(), Value::String(reason.clone()));
+                if let Some(details) = hand_drift {
+                    obj.insert("handDrift".into(), details);
+                }
             }
             OpenDecisionSource::PlanReplan
         } else {
@@ -1372,18 +1406,24 @@ impl OpenBoardSnapshot {
             )
         };
 
-        let mut turn_targets = self.turn_targets.clone();
-        if turn_targets.is_empty() {
-            let attr_name = match infer_lesson_attr(&self.step_type, &self.status_type) {
-                2 => "dance",
-                3 => "visual",
-                _ => "vocal",
-            };
-            turn_targets = vec![attr_name.to_string(); limit as usize];
-        }
+        // A lesson may expose a non-empty schedule of Unknown placeholders.
+        // Attribute 0 skips filtered supports entirely, including their RNG draws.
+        let turn_targets = if self.turn_targets.is_empty() {
+            let attr = infer_lesson_attr(&self.step_type, &self.status_type);
+            vec![attr.unwrap_or("vocal"); limit as usize]
+        } else {
+            let lesson = is_lesson && !self.step_type.contains("Audition");
+            self.turn_targets.iter().map(|target| {
+                if lesson && (target.is_empty() || target.eq_ignore_ascii_case("unknown")) {
+                    infer_lesson_attr(&self.step_type, &self.status_type).unwrap_or(target)
+                } else {
+                    target.as_str()
+                }
+            }).collect()
+        };
         let turn_permils: Vec<i32> = turn_targets
             .iter()
-            .map(|t| match t.as_str() {
+            .map(|&t| match t {
                 "vocal" => b_vo,
                 "dance" => b_da,
                 "visual" => b_vi,
@@ -1809,6 +1849,9 @@ fn card_to_engine_json(c: &OpenCard, current_turn: i32, master: &Master) -> Valu
     if !c.support_upgrade_ids.is_empty() {
         m.insert("supportUpgradeIds".into(), json!(c.support_upgrade_ids));
     }
+    if let Some(progress) = &c.growth_progress {
+        m.insert("growthProgress".into(), json!(progress));
+    }
     if has_explicit_lesson_val {
         m.insert("lessonValueAdd".into(), Value::from(lesson_val));
     }
@@ -1822,13 +1865,17 @@ fn short_enum(raw: &str) -> &str {
     raw.rsplit('_').next().unwrap_or(raw)
 }
 
-fn infer_lesson_attr(step_type: &str, status_type: &str) -> i32 {
-    if step_type.contains("Dance") || status_type.eq_ignore_ascii_case("Dance") {
-        2
-    } else if step_type.contains("Visual") || status_type.eq_ignore_ascii_case("Visual") {
-        3
+fn infer_lesson_attr(step_type: &str, status_type: &str) -> Option<&'static str> {
+    if step_type.contains("Dance") {
+        Some("dance")
+    } else if step_type.contains("Visual") {
+        Some("visual")
+    } else if step_type.contains("Vocal") {
+        Some("vocal")
     } else {
-        1
+        ["vocal", "dance", "visual"]
+            .into_iter()
+            .find(|attr| status_type.eq_ignore_ascii_case(attr))
     }
 }
 
@@ -2362,6 +2409,7 @@ fn build_planned_queue(board: &Engine, raw: &Value) -> VecDeque<PlannedMove> {
 
         queue.push_back(PlannedMove {
             expected_turn,
+            expected_rng: sim.rng,
             expected_hand,
             expected_hand_identities,
             expected_score_now,
@@ -3146,6 +3194,79 @@ mod tests {
     }
 
     #[test]
+    fn lesson_placeholders_roll_supports_without_overriding_explicit_targets() {
+        use crate::{data, master_pack::REQUIRED_TABLES};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceCard"] = data!([
+            {"id":"skill", "upgradeCount":1, "category":"MentalSkill", "playEffects":[]},
+            {"id":"skill", "upgradeCount":2, "category":"MentalSkill", "playEffects":[]}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({
+            "version": 2,
+            "rules": {"handLimit": 5, "fullPowerAutoEntry": 10},
+            "tables": tables
+        })).unwrap());
+        let card = OpenCard { upgrade_count: 1, ..make_card("skill") };
+        let mut snap = OpenBoardSnapshot {
+            step_type: "LegendLessonVisualSp".into(),
+            current_turn: 1,
+            limit_turn: 3,
+            stamina: 20,
+            max_stamina: 30,
+            random_state: 1,
+            hand: vec![card.clone()],
+            deck: vec![card; 6],
+            turn_targets: vec!["unknown".into(), "Unknown".into(), "dance".into()],
+            support_cards: vec![OpenSupportCard {
+                support_card_id: "visual_support".into(),
+                filter_parameter_type: Some("Visual".into()),
+                permil: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (mut board, _) = snap.build_engine(&master).unwrap();
+        board.step(-1).unwrap();
+        let mut rng = snap.random_state;
+        Engine::next_rand_u32(&mut rng, 1000);
+        assert_eq!(board.rng, rng);
+        assert_eq!(board.card_at(board.pools.hand[0]).upgrade_count(), 2);
+        board.step(-1).unwrap();
+        assert_eq!(board.rng, rng, "explicit dance turn must not roll Visual");
+        assert_eq!(board.card_at(board.pools.hand[0]).upgrade_count(), 1);
+
+        snap.step_type = "AuditionFinal".into();
+        snap.status_type = "Visual".into();
+        let (mut exam, _) = snap.build_engine(&master).unwrap();
+        exam.step(-1).unwrap();
+        assert_eq!(exam.rng, snap.random_state, "do not infer an audition schedule");
+    }
+
+    #[test]
+    fn hand_drift_reports_pre_replan_rng_and_hidden_growth() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        let (board, _) = snap.build_engine(&master).unwrap();
+        let mut session = OpenGnrpaSession::new();
+        session.plan = build_planned_queue(&board, &json!({"actions":[0]}));
+        snap.hand[0].lesson_value_add = 15;
+        snap.random_state = 7;
+        let decision = session.step(&master, &snap, &SolveOptions {
+            budget_ms: 80,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(decision.source, OpenDecisionSource::PlanReplan);
+        let drift = &decision.raw["handDrift"];
+        assert_eq!(drift["plannedRandomState"], board.rng);
+        assert_eq!(drift["randomState"], 7);
+        assert_eq!(drift["planned"][0]["sig"]["lessonValueAdd"], 0);
+        assert_eq!(drift["live"][0]["sig"]["lessonValueAdd"], 15);
+    }
+
+    #[test]
     fn lesson_zero_bonus_uses_1x_multiplier_not_10x() {
         let master = synthetic_master();
         let mut snap = sample_exam_snapshot(0, false);
@@ -3275,6 +3396,7 @@ mod tests {
 
         let pm = PlannedMove {
             expected_turn: 1,
+            expected_rng: 12345,
             expected_hand: vec![
                 ("card_heavy_score".into(), 0),
                 ("card_heavy_score".into(), 0),
@@ -3373,6 +3495,68 @@ mod tests {
         assert_eq!(baseline[0]["kind"], "antiDebuff");
         assert_eq!(baseline[0]["value"], 3);
         assert_eq!(baseline[0]["uses"], 3);
+    }
+
+    #[test]
+    fn replan_restores_per_copy_growth_intervals_and_exhausted_full_power() {
+        use crate::{data, master_pack::REQUIRED_TABLES};
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES {
+            tables[name] = data!([]);
+        }
+        tables["ProduceCard"] = data!([
+            {"id":"play","upgradeCount":0,"category":"ActiveSkill","playEffects":[]},
+            {"id":"interval","upgradeCount":0,"category":"ActiveSkill","produceCardStatusEnchantId":"every_two","playEffects":[]},
+            {"id":"stance","upgradeCount":0,"category":"ActiveSkill","produceCardStatusEnchantId":"once","playEffects":[]}
+        ]);
+        tables["ProduceCardStatusEnchant"] = data!([
+            {"id":"every_two","produceExamTriggerId":"two","produceCardGrowEffectIds":["add"],"triggerCount":3},
+            {"id":"once","produceExamTriggerId":"full","produceCardGrowEffectIds":["add"],"triggerCount":1}
+        ]);
+        tables["ProduceExamTrigger"] = data!([
+            {"id":"two","phaseTypes":["ProduceExamPhaseType_ExamPlayCountInterval"],"phaseValues":[2]},
+            {"id":"full","phaseTypes":["ProduceExamPhaseType_ExamStanceChangeFullPower"]}
+        ]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {"id":"add","effectType":"ProduceCardGrowEffectType_LessonAdd","value":15}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({
+            "version":2,"rules":{"fullPowerAutoEntry":10,"handLimit":5},"tables":tables
+        })).unwrap());
+        let grown = |card: &str, id: &str, count, spent| OpenCard {
+            growth_progress: Some(OpenGrowthProgress {
+                id: id.into(), phase_count: Some(count), spend_count: Some(spent),
+            }),
+            lesson_value_add: 18,
+            ..make_card(card)
+        };
+        let snap = OpenBoardSnapshot {
+            current_turn: 6, limit_turn: 10, stamina: 30, max_stamina: 32,
+            playable_value_add_count: 1,
+            hand: vec![make_card("play"), grown("interval", "every_two", 3, 1)],
+            grave: vec![grown("interval", "every_two", 5, 3)],
+            deck: vec![grown("stance", "once", 0, 1), grown("interval", "wrong", 1, 3)],
+            ..Default::default()
+        };
+        let (mut eng, _) = snap.build_engine(&master).unwrap();
+        let board = serde_json::from_value(snap.to_board_json(&master).0).unwrap();
+        let mut sim: crate::sim::SimCore =
+            crate::sim::SimCore::from_opening_cell(Arc::clone(&master), board).unwrap();
+        // Hand, then deck, then grave. A stale enchant ID must not override a new rule.
+        for (i, (count, left)) in [(3, 2), (0, 0), (0, 3), (5, 0)].into_iter().enumerate() {
+            assert_eq!(eng.enchantments[i].count, count);
+            assert_eq!(eng.enchantments[i].remaining_uses(), Some(left));
+            assert_eq!(sim.st.enchants[i].count as i32, count);
+            assert_eq!(sim.st.enchants[i].charges as i32, left);
+        }
+        let hand = eng.pools.hand[1];
+        let grave = eng.pools.grave[0];
+        eng.step(0).unwrap();
+        sim.play_card_inner(0, false, false, false).unwrap();
+        assert_eq!(CardIdentity::from_engine_card(eng.card(hand), 6).sig.lesson_value_add, 33);
+        assert_eq!(CardIdentity::from_engine_card(eng.card(grave), 6).sig.lesson_value_add, 18);
+        assert_eq!(sim.st.enchants[0].charges, 1);
+        assert_eq!(sim.st.enchants[3].charges, 0);
     }
 
     #[test]

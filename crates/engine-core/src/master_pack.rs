@@ -296,6 +296,24 @@ pub fn detect_source_format(dir: &Path) -> R<&'static str> {
     ))
 }
 
+// A reference to a card has neither its lottery weight nor its upgrade level.
+// Reject legacy bridge dumps instead of compiling an empty random search.
+fn validate_card_pool(row: &Value) -> R<()> {
+    let id = row["id"].as_str().unwrap_or("?");
+    let entries = row["produceCardRatios"].as_array()
+        .ok_or_else(|| format!("ProduceCardPool {id}: missing produceCardRatios"))?;
+    for (i, ticket) in entries.iter().enumerate() {
+        if ticket["ratio"].as_u64().is_none()
+            || !["id", "produceCardId"].iter().any(|&key| {
+                ticket[key].as_str().is_some_and(|s| !s.is_empty())
+            })
+        {
+            return Err(format!("ProduceCardPool {id} ticket {i}: missing card ID or ratio; re-export master data"));
+        }
+    }
+    Ok(())
+}
+
 fn load_table_file(
     dir: &Path,
     name: &str,
@@ -362,6 +380,9 @@ fn load_table_file(
     let is_enchant = name == "ProduceExamStatusEnchant" || name == "ProduceCardStatusEnchant";
     for row in &mut rows {
         normalize_value(row, ep);
+        if name == "ProduceCardPool" {
+            validate_card_pool(row)?;
+        }
         prune_row(row, is_enchant);
     }
     Ok(rows)
@@ -503,6 +524,25 @@ mod tests {
     use super::*;
     use crate::{data, Engine};
     use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+
+    #[test]
+    fn pool_dump_requires_weighted_forms_not_card_refs() {
+        let mut pool = serde_json::json!({
+            "Id": "ssr", "ProduceCardRatios": [{"__ref":"skill"}]
+        });
+        normalize_value(&mut pool, None);
+        assert!(validate_card_pool(&pool).unwrap_err().contains("ssr"));
+        let mut pool = serde_json::json!({
+            "Id": "ssr", "ProduceCardRatios": [
+                {"Id":"skill","UpgradeCount":1,"Ratio":2},
+                {"Id":"base","Ratio":25}
+            ]
+        });
+        normalize_value(&mut pool, None);
+        validate_card_pool(&pool).unwrap();
+        assert_eq!(pool["produceCardRatios"][0]["upgradeCount"], 1);
+        assert_eq!(pool["produceCardRatios"][1]["ratio"], 25);
+    }
 
     #[test]
     fn source_spellings_preserve_negated_trigger_semantics() {

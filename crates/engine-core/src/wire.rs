@@ -1603,6 +1603,7 @@ impl Engine {
                 continue;
             }
             let eid = Arc::clone(eid);
+            let initial = old.is_empty().then(|| card.initial_growth_counters(&eid));
             let old_count = n(&self.master.enchant(&old)["triggerCount"]);
             let mut prior = Enchant::default();
             if !old.is_empty() {
@@ -1623,8 +1624,19 @@ impl Engine {
                     ..Default::default()
                 },
             )? {
+                let turn = self.turn;
                 let ench = &mut self.enchantments[i];
-                ench.inherit_progress(&prior, old_count);
+                if let Some(progress) = initial {
+                    if let Some(count) = progress.phase {
+                        ench.count = i32::from(count);
+                        ench.count_turn = Some(turn);
+                    }
+                    if let Some(left) = &mut ench.charges {
+                        *left = (*left - i32::from(progress.spent)).max(0);
+                    }
+                } else {
+                    ench.inherit_progress(&prior, old_count);
+                }
                 ench.pending = false;
             }
             self.card_mut(c).set_growth_enchant(eid);

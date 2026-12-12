@@ -164,7 +164,31 @@ card_fields! {
     Supports supports: List = "supportUpgradeIds", Fresh fresh: bool = "fresh", Custom custom: bool = "custom",
 }
 
+/// Snapshot-only counters: never infer charges from summed lesson bonuses.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct GrowthCounters {
+    pub phase: Option<i16>,
+    pub spent: i16,
+}
+
+impl GrowthCounters {
+    pub fn read(progress: &Cell, enchant_id: &str) -> Self {
+        if enchant_id.is_empty() || progress["id"].as_str() != Some(enchant_id) {
+            return Self::default();
+        }
+        let counter = |key: &str| progress[key].as_u64().and_then(|v| i16::try_from(v).ok());
+        Self {
+            phase: counter("phaseCount"),
+            spent: counter("spendCount").unwrap_or(0),
+        }
+    }
+}
+
 impl Card {
+    pub(crate) fn initial_growth_counters(&self, enchant_id: &str) -> GrowthCounters {
+        GrowthCounters::read(&self.residual["growthProgress"], enchant_id)
+    }
+
     /// Sound gameplay equivalence for exact-tail symmetry pruning: ignores only
     /// per-copy identity/label metadata (`uid`, `guid`, `name`), requiring every
     /// physical card modifier, upgrade, grow, cost, and residual field to match.

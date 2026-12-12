@@ -282,6 +282,13 @@ impl Engine {
             e.apply_opening(&start, &entry, &items)?;
         } else if !capture.is_null() {
             e.restore_snapshot(&capture, &capture["pools"], false);
+            // These piles were added after the initial hand/deck were armed.
+            // Their card-owned triggers also observe plays before the next draw.
+            cards.clear();
+            cards.extend_from_slice(&e.pools.grave);
+            cards.extend_from_slice(&e.pools.lost);
+            cards.extend_from_slice(&e.pools.hold);
+            e.arm_card_growth(&cards)?;
             e.apply_entry_item_grows(&entry)?;
             e.apply_setup_dynamic_grows(&initial)?;
             if skip {
@@ -811,6 +818,35 @@ mod tests {
             board.tick_triggers("ProduceExamPhaseType_ExamEndTurn", &Cell::Null).unwrap();
             board.block
         })
+    }
+
+    #[test]
+    fn captured_grave_card_grows_before_it_is_redrawn() {
+        let mut tables = data!({});
+        for &name in crate::master_pack::REQUIRED_TABLES { tables[name] = data!([]); }
+        tables["ProduceCard"] = data!([
+            {"id":"play","upgradeCount":0,"category":"ActiveSkill","playEffects":[]},
+            {"id":"grow","upgradeCount":0,"category":"ActiveSkill","produceCardStatusEnchantId":"grow_once","playEffects":[]}
+        ]);
+        tables["ProduceCardStatusEnchant"] = data!([
+            {"id":"grow_once","produceExamTriggerId":"on_play","produceCardGrowEffectIds":["add"],"triggerCount":1}
+        ]);
+        tables["ProduceExamTrigger"] = data!([
+            {"id":"on_play","phaseTypes":["ProduceExamPhaseType_ExamPlayCountInterval"],"phaseValues":[1]}
+        ]);
+        tables["ProduceCardGrowEffect"] = data!([
+            {"id":"add","effectType":"ProduceCardGrowEffectType_LessonAdd","value":15}
+        ]);
+        let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+        let mut board = Engine::new(master, data!({
+            "skipInitialTurnStart":true,"startTurn":2,"limitTurn":4,"autoEndTurn":false,
+            "capture":{"pools":{"hand":[{"id":"play"}],"grave":[{"id":"grow"}]}}
+        })).unwrap();
+        let owner = board.pools.grave[0];
+        board.step(0).unwrap();
+        let card = board.card_at(owner);
+        let added: i32 = card.added_grows().iter().map(|g| n(&g["value"])).sum();
+        assert_eq!(card.lesson_value_add() + added, 15);
     }
 
     #[test]
