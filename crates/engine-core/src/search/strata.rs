@@ -1,6 +1,5 @@
-use super::sample_u32;
-#[cfg(test)]
-use super::Engine;
+use super::{sample_u32, Engine};
+use crate::sim::FastEngine;
 use crate::C;
 
 // Fisher-Yates over the planner xorshift's nonzero output range. Reject the short
@@ -16,6 +15,24 @@ fn shuffle<T>(xs: &mut [T], rng: &mut u32) {
         };
         xs.swap(end, pick);
     }
+}
+
+/// Sample verified hypotheses without replacement. Only the proposal indices
+/// are randomized: each simulator keeps its own deck layers and game RNG.
+pub(super) fn candidate_worlds(
+    proposals: &[Engine],
+    limit: usize,
+    rng: &mut u32,
+) -> Result<Vec<FastEngine>, String> {
+    if proposals.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut order: Vec<_> = (0..proposals.len()).collect();
+    shuffle(&mut order, rng);
+    order.into_iter().take(limit).map(|i| {
+        FastEngine::try_from_engine_diag(&proposals[i])
+            .map_err(|e| format!("ismcts: candidate {i} import failed: {e}"))
+    }).collect()
 }
 
 /// Randomized Latin blocks for one fixed public board. Rows in a block (and

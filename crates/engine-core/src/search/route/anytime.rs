@@ -2,11 +2,11 @@
 //! the requested duration. A longer run continues exploring, never discards its incumbent,
 //! and can use a partially completed generation. No independent per-phase clocks.
 use super::*;
-use std::sync::atomic::AtomicI32;
 
 pub(in crate::search) struct Rollout {
     pub(in crate::search) deadline: Instant,
     tempo: bool,
+    save_drinks: bool,
     dates: Option<drink_timing::Timing>,
 }
 
@@ -18,7 +18,16 @@ impl Rollout {
         } else {
             0.0
         };
-        tempo + self.dates.as_ref().map_or(0.0, |d| d.bias(b, a))
+        let hold = if self.save_drinks && a < -1 {
+            match b.limit_turn() - b.turn() {
+                5.. => -3.0,
+                ..=2 => 0.8,
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        hold + (tempo + self.dates.as_ref().map_or(0.0, |d| d.bias(b, a)))
     }
 }
 
@@ -67,7 +76,7 @@ struct Lane<'a> {
 impl Lane<'_> {
     // Cold restarts and forced root coverage alternate with warm, off-policy continuations.
     // A parent donates physical checkpoints; a policy only biases legal actions on that board.
-    fn discover<const CTX: u8>(
+    fn discover<const REMAINING: bool>(
         &mut self,
         bank: &Bank,
         generation: usize,
@@ -115,7 +124,7 @@ impl Lane<'_> {
                 self.siblings.retain(|&a| a != old.action);
             }
             for (b, c) in g.before[pivot..].iter().zip(&g.commands[pivot..]) {
-                let code = move_key_sim(b, c.action, move_context_mode::<CTX>(b));
+                let code = move_key_sim(b, c.action, move_context_mode::<REMAINING>(b));
                 prior.set_max(code, GUIDE_PICK_BIAS);
             }
         }
@@ -142,27 +151,24 @@ impl Lane<'_> {
             Some(dates)
         });
         let late = (lane + generation / 2 + generation / 4) % 2 == 1;
-        let hold = if late && dates.is_none() { -3.0 } else { 0.0 };
-        self.arena.scratch.open = Some(Rollout {
+        let rollout = Rollout {
             deadline: self.deadline,
-            tempo: CTX == 1 && self.opts.objective.is_max_score(),
+            tempo: REMAINING && self.opts.objective.is_max_score(),
+            save_drinks: late && dates.is_none(),
             dates,
-        });
-        let bias = if CTX == 0 { 0.45 } else { 1.0 };
-        nrpa_portfolio_rec_fast::<CTX>(
+        };
+        let bias = if REMAINING { 1.0 } else { 0.45 };
+        nrpa_portfolio_rec_fast::<REMAINING>(
             depth,
             board,
             &mut self.rng,
-            self.deadline,
+            &rollout,
             n,
             2,
             0.95,
             bias,
-            hold,
             Some(&self.siblings),
             &mut self.stats,
-            &AtomicI32::new(i32::MAX),
-            &mut |_| {},
             &mut self.arena,
         );
         let line = &mut self.arena.level_bests[lv];
@@ -315,9 +321,9 @@ impl Lane<'_> {
             let challenger = if generation % 4 == 3 && !bank.0.is_empty() {
                 self.perturb(&bank.0[0].1)
             } else if (generation + lane) % 3 == 0 {
-                self.discover::<0>(&bank, generation, lane)
+                self.discover::<false>(&bank, generation, lane)
             } else {
-                self.discover::<1>(&bank, generation, lane)
+                self.discover::<true>(&bank, generation, lane)
             };
             if let Some(mut guide) = challenger {
                 // Optimize even a losing challenger before admission: a good setup can have
@@ -388,6 +394,19 @@ pub(in crate::search) fn solve(
             },
         );
     }
+    if Instant::now() >= deadline {
+        // A just-expired warm solve still reprices the cached commands. No worker
+        // or checkpoint allocation is needed when there is no time for repair.
+        let mut best = BestLine::empty(-1);
+        if let Some(first) = incumbent.first().filter(|c| legal.contains(&c.action)) {
+            if let Some(rank) = Guide::follow(&root, &incumbent, |_| ()) {
+                best.rank = rank;
+                best.first_action = first.action;
+                best.commands = incumbent;
+            }
+        }
+        return (best, SearchStats { steps: 0, rollouts: 0 });
+    }
     let mut initial = Bank::default();
     if !incumbent.is_empty() {
         // Never carry a stale price across live snapshots. Revalidate on the new root.
@@ -395,7 +414,11 @@ pub(in crate::search) fn solve(
             initial.admit(g);
         }
     }
+    let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
     let run = |lane: usize, bank| {
+        // Live sampling, checkpoint repair, strict replay and exact tail probes
+        // all reconstruct selectors on the executing thread.
+        let _hold = AutoDeckHoldGuard::set(hosted);
         let arena = NrpaFastArena::new(&root, opts.level.min(3));
         Lane {
             root: &root,

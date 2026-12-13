@@ -38,11 +38,13 @@ gakumas-engine/
 
 | # | 路线名称 | `--mode` / `--pimc-mode` | 赛道 (`sees`) | 署名 | 核心思路 |
 |---|---|---|---|---|---|
-| **1** | **Seedlock-Fast（`seed` 唯一主力）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+ / v0.3.1`) | 公开观测锁种 + 100% Zero-NN + 正交双岛（无偏 vs 延迟饮料 L3/L4）+ 回合边界 Chokudai MAP-Elites + 首锁全根 Sequential Halving + L2 饮料日历 + 早期饮料局内复核 + 纯计算 ≤ 28s 预算管家 + 128-bit 精确置换表尾局 DFS（失锁自动退守 `ismcts`） |
+| **1** | **Seedlock-Fast（`seed`）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** | 锁种前由 ISMCTS 比较公开重放支持的候选世界；全池唯一认证后切换 OpenGNRPA，按回合滚动优化。失锁丢弃路线，退回纯 Screen。单局计算预算 28s。 |
 | **2** | **ISMCTS Dual-Track（`screen` 唯一主力）** | **`ismcts`** | **`screen`** | **Neon & Astra** (`v0.3.2`) | 拉丁方分层抽牌 `DrawStrata` + 并发筛选与统计早停 + Fan-Budget 动态扩时 + 无确认偏误 Top-Two/Three 深搜双轨 + `GKNet-v3` (`trunk=384`) 动作中立非全知续演与不确定度门控 + 128-bit `ExactTt` 精确尾局 / Belief-Expectimax |
 | **3** | **Pure NN（纯网络快打）** | **`nn`** | `screen` | **Neon** (`v3 / v0.3.2`) | 零搜索（`< 0.5 ms/step`），直接由 `GKNet` 反事实优势头与策略头选牌 |
 
 > 完整历史五路线对比数据（`v0.2.0`–`v0.3.2`）见 [docs/notes/algorithms.md](docs/notes/algorithms.md) 与 [docs/notes/seedlock-fast-v10.md](docs/notes/seedlock-fast-v10.md)。
+
+`seedlock-fast` 与 `ismcts` 共用盲牌求解器。没有足够候选（包括只抽样到一个）时，仍从公开牌堆分层采样，不会提前当作明牌。锁种后复用同一回合内的路线和二次选牌；新回合或需要重新评估的早期饮料节点，用剩余路线热启动明牌搜索。下文历史跑分不代表这一版的成绩。
 
 ---
 

@@ -213,7 +213,7 @@ enum GkbenchCmd {
         level: u8,
         #[arg(long, default_value_t = 20)]
         inner: usize,
-        /// Use v6 checkpoint route repair and verify every command through the local judge.
+        /// Solve an OpenGNRPA route and verify every command through the local judge.
         /// Requires a case list with explicit game seeds and writes a fresh JSONL with wire actions.
         #[arg(long, requires = "cases", conflicts_with = "resume")]
         route_repair: bool,
@@ -354,7 +354,7 @@ enum GkbenchCmd {
         /// Allow `core == true` problems (DEFAULT FALSE — never enable for Core-120 eval!)
         #[arg(long, default_value_t = false)]
         include_core: bool,
-        /// Use v0.3.1 strong multi-lane route solver (Chokudai + deferred drinks + ExactTt)
+        /// Use multiple OpenGNRPA workers per teacher episode.
         #[arg(long, default_value_t = false)]
         strong_route: bool,
         /// Output `.gkds` binary dataset path

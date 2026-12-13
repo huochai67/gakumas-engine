@@ -265,10 +265,10 @@ pub fn run_hosted_eval(
             )
         } else if pimc.mode == "seedlock-fast" {
             (
-                "Public replay seed inference, paired terminal root pricing and resource-timed route search",
+                "Public replay seed inference, ISMCTS before certification and OpenGNRPA after lock",
                 vec![
                     "Seed track. Blockwise schedule/hand matching and public replay only; no private judge handle.".to_owned(),
-                    format!("Independent deals confirm public root choices; locked workers cross setup/conversion policies and retime individual drink uses. Only replayed terminal routes are kept. Wall-clock admission includes transport; nominal {} ms, {} workers.", pimc.budget_ms, pimc.threads),
+                    format!("Replay-valid hypotheses inform ISMCTS. Only a verified singleton enables rolling OpenGNRPA; contradictions retire the model. Nominal {} ms, {} workers.", pimc.budget_ms, pimc.threads),
                 ],
             )
         } else {
@@ -365,7 +365,7 @@ pub fn run_hosted_eval(
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
         let mut tracked = ObsTracker::for_episode(ep_t0);
         if pimc.mode == "seedlock-fast" {
-            tracked.note_open_round_trip(open_elapsed);
+            tracked.note_round_trip(open_elapsed);
         }
         tracked.seed_tracker.online_hosted = true;
         // Public comparisons must not depend on an evaluation's slot number,

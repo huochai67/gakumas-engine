@@ -915,7 +915,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     /// Structural fingerprint for exact endgame pruning. Additive score may dominate only
     /// if rules cannot read it. In score-sensitive rounds (or with custom opening clauses)
     /// keep distinct scores distinct. Nonstandard/pending states bypass the TT entirely.
-    pub fn exact_tt_key(&self) -> Option<(u64, u64)> {
+    /// Hosted Hold breaks ties by physical handle, even for otherwise identical cards.
+    pub fn exact_tt_key(&self, track_card_handles: bool) -> Option<(u64, u64)> {
         if self.overflow.is_some()
             || self.st.limit_border > 0
             || self.round.judge_weights.is_some()
@@ -1087,14 +1088,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
 
         let ne = st.n_enchants as usize;
-        let mut has_bound_card = false;
-        for i in 0..ne {
-            let e = &st.enchants[i];
-            if (e.flags & ENC_DEAD) == 0 && e.owner_card != NONE8 {
-                has_bound_card = true;
-                break;
-            }
-        }
+        let include_handles = track_card_handles || st.enchants[..ne].iter().any(|e| {
+            (e.flags & ENC_DEAD) == 0 && e.owner_card != NONE8
+        });
 
         let pools: [&[u8]; 5] = [
             &st.hand[..st.hand_len as usize],
@@ -1107,7 +1103,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             feed(((pi as u64) << 32) | (pool.len() as u64));
             for &cid in *pool {
                 let ch = card_hash(&st.cards[cid as usize]);
-                if has_bound_card {
+                if include_handles {
                     feed(ch ^ ((cid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                 } else {
                     feed(ch);

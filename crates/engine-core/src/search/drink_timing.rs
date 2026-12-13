@@ -1,10 +1,7 @@
 //! Proposals over remaining physical charges. Calendars bias, never force, actions.
 //! A bundle holds several charges for one hand; available plays, hand room and repeat
 //! consumption determine whether the proposal prefers spending or playing the next card.
-use super::{
-    adapt, adapt_fast, playout_fast_with_extra, playout_with_bias, sample_u32, to_strict_sim,
-    BestLine, FastPlayoutScratch, Instant, LiveSim, PolicyMap, PortfolioFastPolicy, SearchStats,
-};
+use super::{sample_u32, LiveSim};
 
 const MAX: usize = 8;
 const DRAW: u8 = 1;
@@ -111,15 +108,6 @@ impl Timing {
             start = end;
         }
     }
-    pub(super) fn spread(&mut self, rng: &mut u32) {
-        self.window = None;
-        let span = (self.last - self.first + 1) as usize;
-        for i in 0..self.len {
-            self.due[i] = self.first + ((i * span + index(rng, span)) / self.len) as i32;
-        }
-        for i in (1..self.len).rev() { self.due.swap(i, index(rng, i + 1)); }
-        self.order_uses();
-    }
     pub(super) fn retime(&mut self, rng: &mut u32) {
         self.window = None;
         let a = index(rng, self.len);
@@ -130,14 +118,6 @@ impl Timing {
             self.due[a] = self.first + index(rng, (self.last - self.first + 1) as usize) as i32;
         }
         self.order_uses();
-    }
-
-    /// A verified prefix may be reused only up to the proposed hand and only
-    /// while it leaves every reserved charge available for its new date.
-    pub(super) fn keep_prefix(&self, b: &LiveSim, action: i32) -> bool {
-        let turn = b.turn();
-        self.window.is_some_and(|t| turn < t)
-            && self.use_at(b, action).is_none_or(|i| self.due[i] <= turn)
     }
 
     pub(super) fn bundle(&mut self, root: &LiveSim, guide: &[LiveSim], rng: &mut u32) -> Option<i32> {
@@ -191,84 +171,12 @@ impl Timing {
         self.window = Some(turn);
         Some(turn)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn refine_fast(&self, root: &LiveSim, best: &mut BestLine, policy: &mut PortfolioFastPolicy,
-        scratch: &mut FastPlayoutScratch, rng: &mut u32, stats: &mut SearchStats, cap: usize, deadline: Instant) {
-        let Some(turn) = self.window else { return; };
-        if best.commands.is_empty() || Instant::now() >= deadline { return; }
-        let mut b = to_strict_sim(root, false);
-        let mut within = index(rng, 3);
-        let mut cut = 0;
-        for c in &best.commands {
-            if b.turn() > turn || Instant::now() >= deadline { return; }
-            if b.turn() == turn {
-                if within == 0 && cut != 0 { break; }
-                within = within.saturating_sub(1);
-            }
-            if b.step_with_selects(c.action, c.selects.clone()).is_err() { return; }
-            cut += 1;
-        }
-        if cut == 0 || cut == best.commands.len() || b.turn() != turn { return; }
-        let live_b = b.clone_with_selector(super::live_selector(false));
-        let mut tail = BestLine::empty(-1);
-        for _ in 0..8 {
-            if Instant::now() >= deadline { break; }
-            if let Some((rank, first_act)) = playout_fast_with_extra::<0>(
-                &live_b, policy, rng, None, 1.0, |b, a| self.bias(b, a), stats, scratch,
-            ) {
-                if rank > tail.rank && cut + scratch.commands.len() <= cap {
-                    tail.copy_from_scratch(rank, first_act, scratch);
-                }
-            }
-            if !tail.seq.is_empty() { adapt_fast(policy, &tail.seq, 0.9); }
-        }
-        if tail.rank > best.rank {
-            best.rank = tail.rank;
-            best.commands.truncate(cut);
-            best.commands.append(&mut tail.commands);
-            best.seq = Default::default();
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn refine(&self, root: &LiveSim, best: &mut BestLine, policy: &mut PolicyMap,
-        rng: &mut u32, stats: &mut SearchStats, cap: usize, deadline: Instant) {
-        let Some(turn) = self.window else { return; };
-        if best.commands.is_empty() || Instant::now() >= deadline { return; }
-        let mut b = to_strict_sim(root, false);
-        let mut within = index(rng, 3);
-        let mut cut = 0;
-        for c in &best.commands {
-            if b.turn() > turn || Instant::now() >= deadline { return; }
-            if b.turn() == turn {
-                if within == 0 && cut != 0 { break; }
-                within = within.saturating_sub(1);
-            }
-            if b.step_with_selects(c.action, c.selects.clone()).is_err() { return; }
-            cut += 1;
-        }
-        if cut == 0 || cut == best.commands.len() || b.turn() != turn { return; }
-        let live_b = b.clone_with_selector(super::live_selector(false));
-        let mut tail = BestLine::empty(-1);
-        for _ in 0..8 {
-            if Instant::now() >= deadline { break; }
-            let line = playout_with_bias::<false>(&live_b, policy, rng, None, 1.0, stats, |b,a| self.bias(b,a));
-            if line.rank > tail.rank && cut + line.commands.len() <= cap { tail = line; }
-            if !tail.seq.is_empty() { adapt(policy, &tail.seq, 0.9); }
-        }
-        if tail.rank > best.rank {
-            best.rank = tail.rank;
-            best.commands.truncate(cut);
-            best.commands.append(&mut tail.commands);
-            best.seq = Default::default();
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{playout_with_bias, PolicyMap, SearchStats};
     use crate::{data, master_pack::REQUIRED_TABLES, Drink, Engine, Master};
     use std::sync::Arc;
 

@@ -14,7 +14,7 @@
 
 | # | 路线名称 | `--mode` / `--pimc-mode` | 赛道 (`sees`) | 署名 | 核心解题思路 |
 |---|---|---|---|---|---|
-| **1** | **Seedlock-Fast（`seed` 唯一主力）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** (`v6+ / v0.3.1`) | 公开观测锁种 + 100% Zero-NN + 正交双岛 + Chokudai MAP-Elites + 首锁 Sequential Halving + 128-bit `ExactTt` 精确尾局（失锁自动退守 `ismcts`） |
+| **1** | **Seedlock-Fast（`seed`）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** | 公开重放恢复牌序。锁种前 ISMCTS 使用多个候选世界，候选不足时按公开牌堆采样；唯一认证后用 OpenGNRPA 滚动重规划，失锁退回纯 Screen。 |
 | **2** | **ISMCTS Dual-Track（`screen` 唯一主力）** | **`ismcts`** | **`screen`** | **Neon & Astra** (`v0.3.2`) | `DrawStrata` 分层并发筛选 + Fan-Budget 动态扩时 + 无确认偏误双轨 Paired-CRN + `GKNet-v3` 中立续演与不确定度门控 + 128-bit `ExactTt` / Belief-Expectimax |
 | **3** | **Pure NN（纯网络快打）** | **`nn`** | `screen` | **Neon** (`v3 / v0.3.2`) | 零搜索（`< 0.5 ms/step`），直接由 `GKNet` 反事实优势头与策略头选牌 |
 

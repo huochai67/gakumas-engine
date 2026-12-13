@@ -22,7 +22,7 @@ pub struct GenDataConfig {
     pub threads: usize,
     pub include_core: bool,
     pub include_suboptimal_value_ratio: f32, // fraction of extra noisy episodes for Value diversity
-    pub strong_route: bool, // use v0.3.1 route::solve_opening (Chokudai + deferred drinks + ExactTt)
+    pub strong_route: bool, // allocate multiple OpenGNRPA workers per teacher episode
 }
 
 impl Default for GenDataConfig {

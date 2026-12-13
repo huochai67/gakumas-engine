@@ -27,7 +27,7 @@ fn wire_gauges(b: &Engine, hosted: bool) -> [i64; WIRE_GAUGES.len()] {
 
 fn sync_replay_tracker(idx: &BenchMasterIndex, loadout: &Value, obs: &Value, base: &Engine, tracked: &mut ObsTracker,
                        before_correction: impl FnOnce(&Engine)) -> bool {
-    tracked.seed_tracker.sync_obs(idx, obs, loadout, base, Some(700));
+    tracked.seed_tracker.sync_obs(idx, obs, loadout, 700, None);
     if !obs["status"].is_array() { return false; }
     if let Some(locked) = &tracked.seed_tracker.locked_engine { before_correction(locked); }
     tracked.seed_tracker.sync_public_gauges(base, obs["v"] == "uiobs.v2")
@@ -118,16 +118,13 @@ fn check_impl(idx: &BenchMasterIndex, loadout: &Value, replay: &Value, mode: Rep
             |e| prior_gauges = Some(wire_gauges(e, hosted_clock)));
         // Diagnose the same replay-valid proposals available to live play. Do not
         // promote a price-only world or feed a recorded future action to the search.
-        let mut proposals = if mode == ReplayModel::Fast && !tracked.seed_tracker.is_locked() {
+        let priced = if mode == ReplayModel::Fast && !tracked.seed_tracker.is_locked() {
             tracked.seed_tracker.public_worlds(&base, 16, PUBLIC_TAPE_START.wrapping_add(i as u32),
-                Instant::now() + Duration::from_millis(100))
-        } else { Vec::new() };
-        let priced = proposals.len();
+                Instant::now() + Duration::from_millis(100)).len()
+        } else { 0 };
         let mut public_probe = Some(base);
         let (mut model, source) = match &tracked.seed_tracker.locked_engine {
-            Some(e) => (e.clone(), if tracked.seed_tracker.reanchor_count == 0 { "locked" } else { "reanchored" }),
-            None if priced == 1 && tracked.seed_tracker.can_price_witness(&proposals[0], 0) =>
-                (proposals.pop().unwrap(), "price-witness"),
+            Some(e) => (e.clone(), "locked"),
             None => (public_probe.take().unwrap(), if screen { "screen-unordered" }
                 else if tracked.seed_tracker.failed { "retired" } else { "public-unordered" }),
         };
@@ -225,7 +222,7 @@ fn check_impl(idx: &BenchMasterIndex, loadout: &Value, replay: &Value, mode: Rep
         // A hydrated unordered board has synthetic card handles, not the
         // loadout's physical tie breakers. Forecast silent holds only from
         // replay-valid boards, without looking at the following observation.
-        let outcome = if choices.is_empty() && matches!(source, "locked" | "price-witness") {
+        let outcome = if choices.is_empty() && source == "locked" {
             if let Some(n) = tracked.seed_tracker.online_auto_deck_hold() {
                 engine_core::search::replay_hosted_command(&mut model, code, n, None).map(|used| {
                     if used.ranked_hold { row["hostedImplicitHold"] = true.into(); }
@@ -242,7 +239,7 @@ fn check_impl(idx: &BenchMasterIndex, loadout: &Value, replay: &Value, mode: Rep
             }
             row["error"] = Value::String(e);
         } else {
-            let certified = mode == ReplayModel::Fast && matches!(source, "locked" | "price-witness");
+            let certified = source == "locked";
             if screen || certified {
                 // A screen-only forecast is explicitly labelled as such; neither
                 // forecast may read or be corrected with the subsequent observation.

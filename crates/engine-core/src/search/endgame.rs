@@ -161,17 +161,22 @@ struct Walk<'a> {
     tt: ExactTt,
     shared_tt: Option<(&'a SharedExactTt, u64)>,
 }
-/// Soundly prune duplicate legal actions at a single decision node on `SimCore`.
-pub(super) fn dedup_equivalent_actions_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(
-    b: &SimCore<O, S>,
-    actions: &mut Vec<i32>,
-) {
+
+// A later DeckGrave -> Hold can distinguish copies by their initial deck
+// handles. Neither the TT nor sibling pruning may merge those histories.
+#[inline]
+fn tt_key(board: &EndgameSim) -> Option<(u64, u64)> {
+    board.exact_tt_key(board.selector().auto_deck_hold_init_len.is_some())
+}
+
+fn dedup_equivalent_actions_sim(b: &EndgameSim, actions: &mut Vec<i32>) {
     if actions.len() <= 2 { return; }
+    let hosted = b.selector().auto_deck_hold_init_len.is_some();
     let mut keep = 0usize;
     for i in 0..actions.len() {
         let a = actions[i];
         let mut dup = false;
-        if a >= 0 {
+        if a >= 0 && !hosted {
             let ca = b.hand_card_handle(a as usize);
             for &prev in &actions[..keep] {
                 if prev >= 0 && b.cards_equivalent_for_play(ca, b.hand_card_handle(prev as usize)) {
@@ -315,7 +320,7 @@ impl Walk<'_> {
                 } else {
                     let depth = self.path.len() as u8;
                     let sc = child.score_of();
-                    let pruned = if let Some(key) = child.exact_tt_key() {
+                    let pruned = if let Some(key) = tt_key(&child) {
                         if let Some((stt, epoch)) = self.shared_tt {
                             stt.probe_and_insert(epoch, key, sc, depth)
                         } else if let Some(&(prev_sc, prev_depth)) = self.tt.get(&key) {
@@ -580,7 +585,7 @@ impl LayerCollector {
     fn insert(&mut self, board: EndgameSim, prefix: Vec<RecordedCommand>, recycle: &mut Vec<EndgameSim>) -> bool {
         let sc = board.score_of();
         let depth = prefix.len() as u8;
-        let Some(key) = board.exact_tt_key() else {
+        let Some(key) = tt_key(&board) else {
             self.unkeyed.push(Task { board, prefix });
             self.live_count += 1;
             return true;
@@ -786,8 +791,7 @@ impl TurnWalk<'_> {
                 } else {
                     let depth = self.path.len() as u8;
                     let sc = child.score_of();
-                    let pruned = child
-                        .exact_tt_key()
+                    let pruned = tt_key(&child)
                         .is_some_and(|key| self.shared_tt.0.probe_and_insert(self.shared_tt.1, key, sc, depth));
                     if !pruned {
                         self.visit(&mut child);
@@ -880,7 +884,7 @@ fn expand_turn_parallel(
     let shared_tt = SharedExactTt::global();
     let epoch = shared_tt.next_epoch();
     for task in intra_tasks {
-        if let Some(key) = task.board.exact_tt_key() {
+        if let Some(key) = tt_key(&task.board) {
             shared_tt.probe_and_insert(epoch, key, task.board.score_of(), task.prefix.len() as u8);
         }
     }
@@ -1193,7 +1197,7 @@ fn forest_sim(
                     }
                     let mut w_idx = before;
                     for r_idx in before..next_layer.len() {
-                        let keep = if let Some(key) = next_layer[r_idx].board.exact_tt_key() {
+                        let keep = if let Some(key) = tt_key(&next_layer[r_idx].board) {
                             let sc = next_layer[r_idx].board.score_of();
                             let d = next_layer[r_idx].prefix.len() as u8;
                             match layer_tt.get(&key) {
@@ -1228,7 +1232,7 @@ fn forest_sim(
     // Pre-seed deduplicated frontier states into the shared TT so workers never re-expand
     // states that are already queued on another worker's frontier task at shallower/equal depth.
     for task in &frontier {
-        if let Some(key) = task.board.exact_tt_key() {
+        if let Some(key) = tt_key(&task.board) {
             shared_tt.probe_and_insert(epoch, key, task.board.score_of(), task.prefix.len() as u8);
         }
     }
@@ -1357,6 +1361,48 @@ mod tests {
             assert!(proven);
             assert_eq!((line.first_action, line.rank.score), (-3, 90));
         }
+    }
+
+    #[test]
+    fn hosted_hold_distinguishes_playing_identical_copies_before_drawing() {
+        let mut tables = data!({});
+        for &n in crate::master_pack::REQUIRED_TABLES { tables[n] = data!([]); }
+        tables["ProduceDrink"] = data!([{"id":"swap","produceDrinkEffectIds":["hold","draw"]}]);
+        tables["ProduceCardSearch"] = data!([{"id":"both","cardPositionType":"ProduceCardPositionType_DeckGrave"}]);
+        tables["ProduceExamEffect"] = data!([
+            {"id":"hold","effectType":"ExamCardMove","produceCardSearchId":"both","movePositionType":"ProduceCardMovePositionType_Hold","pickRangeType":"Select","pickCountMin":1,"pickCountMax":1,"effectCount":1},
+            {"id":"draw","effectType":"ExamCardDraw","effectValue1":1,"effectCount":1},
+            {"id":"win","effectType":"ExamAggressive","effectValue1":90,"effectCount":1}
+        ]);
+        tables["ProduceCard"] = data!([{"id":"blank"},{"id":"winner","playEffects":[{"produceExamEffectId":"win"}]}]);
+        let master = Master::from_pack(data!({"version":2,"rules":{"holdLimit":1,"handLimit":3},"tables":tables})).unwrap();
+        let mut root = Engine::empty(Arc::new(master), &mut data!({}));
+        root.turn = 1;
+        root.limit_turn = 1;
+        root.play_per_turn = 2;
+        root.drinks.push(Drink::new(data!("swap")).unwrap());
+        let early = root.add_card(data!({"id":"blank"}));
+        let winner = root.add_card(data!({"id":"winner"}));
+        let late = root.add_card(data!({"id":"blank"}));
+        root.pools.hand = vec![late, early];
+        root.pools.deck.push(winner);
+        // Playing slot 0 puts the later blank in the grave: Hold takes the
+        // winner instead. Only the earlier copy leaves the winner drawable.
+        let opts = SolveOptions { budget_ms: 500, ..Default::default() };
+        let result = solve_open_route(&root, opts, &[0, 1, -1], Vec::new(), Some(3)).unwrap();
+        assert!(result.exhaustive);
+        assert_eq!((result.commands[0].action, result.score), (1, 90));
+        assert_eq!(route::replay_route_score(&root, &result.commands, Some(3)), Some(90));
+
+        // Force the losing copy under TargetScore (no exact probe). A single
+        // worker treating Hold as interactive could incorrectly claim a win.
+        let opts = SolveOptions {
+            budget_ms: 100, threads: 3, objective: SearchObjective::target_score(90), ..opts
+        };
+        let result = solve_open_route(&root, opts, &[0], Vec::new(), Some(3)).unwrap();
+        assert!(!result.exhaustive);
+        assert_eq!((result.commands[0].action, result.score), (0, 0));
+        assert_eq!(route::replay_route_score(&root, &result.commands, Some(3)), Some(0));
     }
 
     #[test]
