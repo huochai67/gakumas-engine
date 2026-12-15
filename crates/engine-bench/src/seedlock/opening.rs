@@ -1,6 +1,6 @@
 //! Public opening schedule and hand constraints. Xorshift is linear over XOR, so
 //! one transformed block origin + a shared mask describe 512 candidate seeds.
-use super::{advance, bucket_seed_range, next_rand};
+use super::scan::{advance, bucket_seed_range, next_rand};
 
 mod expanded;
 pub(super) use expanded::Topup;
@@ -433,7 +433,7 @@ impl OpeningScan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seedlock::{check_schedule_from_step1, match_t1_hand_fast};
+    use crate::seedlock::scan::{check_schedule_from_step1, match_t1_hand_fast};
     use engine_core::{data, Cell, Engine, Master};
 
     fn grant_tables() -> Cell {
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn paid_buff_scalar_grant_preserves_deal() {
-        use crate::seedlock::instantiate_seed_engine;
+        use crate::seedlock::scan::instantiate_seed_engine;
         let bare = grant_template(grant_tables());
         let mut template = bare.clone();
         template.register_enchant("item", &data!({"fromItem":true,"charges":1})).unwrap().unwrap();
@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn oversubscribed_initial_hand_and_remainder_match_full_partition() {
-        use crate::seedlock::queue_after_burn;
+        use crate::seedlock::scan::queue_after_burn;
         let ids: Vec<_> = (1u16..=64).collect();
         let init: Vec<_> = ids.iter().map(|i| u8::from(*i % 3 != 0)).collect();
         let seed = 0x6a09_e667;

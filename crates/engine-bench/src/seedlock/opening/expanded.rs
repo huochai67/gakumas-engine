@@ -286,7 +286,7 @@ impl Topup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seedlock::instantiate_seed_engine;
+    use crate::seedlock::scan::instantiate_seed_engine;
     use engine_core::{data, Master};
     use serde_json::json;
     use std::sync::Arc;

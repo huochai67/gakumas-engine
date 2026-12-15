@@ -1,6 +1,7 @@
 //! First-cycle draw strips are cheap proposal keys, not proof that a command drew from the top.
 //! A tutor or a generated card can violate that assumption. Only full action replay accepts a key.
-use super::{advance, opening::Jump, queue_after_burn, ReplayScreen, SeedTracker};
+use super::scan::{advance, queue_after_burn};
+use super::{opening::Jump, ReplayScreen, SeedTracker};
 use rayon::prelude::*;
 use std::{sync::Arc, time::Instant};
 
