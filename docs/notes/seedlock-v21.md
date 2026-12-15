@@ -1,4 +1,4 @@
-# Seedlock-Fast v21 技术交接
+# Seedlock-Fast v21（`v0.6.0`）技术交接
 
 本文按一局真实执行的顺序介绍程序。成绩、每个版本用什么做对照、舍弃过哪些方案，见[实验记录](seedlock-short-budget.md)。阅读时建议同时打开[逐局对照](seedlock-hosted.csv)，或在仓库根目录运行 `python scripts/seedlock_view.py` 后用浏览器打开 `data/seedlock-results.html`。
 
