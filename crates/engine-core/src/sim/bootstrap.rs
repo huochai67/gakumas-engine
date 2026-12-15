@@ -441,7 +441,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     /// Construct `SimCore<O, S>` directly from an opening JSON/`Cell` without executing legacy `Engine`.
-    pub fn from_opening_cell(master: Arc<Master>, mut opts: Cell) -> R<Self> {
+    pub fn from_opening_cell(master: Arc<Master>, opts: Cell) -> R<Self> {
+        Self::boot_from_cell::<false>(master, opts).map(|(core, ..)| core)
+    }
+
+    pub(super) fn boot_from_cell<const TEMPLATE: bool>(
+        master: Arc<Master>,
+        mut opts: Cell,
+    ) -> R<(Self, Config, Cell, Cell)> {
         if !opts.is_object() {
             return Err("engine options must be an object".into());
         }
@@ -766,6 +773,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         // Hydrate passives (items / observed live statusEffects) and statuses/timers
         core.boot_hydrate_passives(&items, &statuses, skip, &bctx)?;
         core.boot_hydrate_statuses(&items, &statuses, &bctx)?;
+        // A fresh audition has subscriptions but no cards yet. Using
+        // skipInitialTurnStart here would mark StartPlay grants as spent.
+        if TEMPLATE {
+            return Ok((core, cfg, items, entry));
+        }
 
         // Arm card growth for hand + deck
         let init_cards: Vec<u16> = {
@@ -836,7 +848,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             core.boot_apply_opening(&start, &entry, &items, &mut bctx)?;
         } else if !capture.is_null() {
             core.boot_restore_snapshot(&capture, &capture["pools"], false, &mut bctx)?;
-            core.boot_apply_entry_item_grows(&entry, &mut bctx)?;
+            core.boot_apply_entry_item_grows::<false>(&entry, &mut bctx)?;
             core.boot_apply_setup_dynamic_grows(&initial, &mut bctx)?;
             if skip {
                 core.boot_apply_opening_item_grows(&items, &statuses, &mut bctx)?;
@@ -848,7 +860,41 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             core.boot_arm_card_growth_one(c, &bctx)?;
         }
 
-        Ok(core)
+        Ok((core, cfg, items, entry))
+    }
+
+    pub(super) fn boot_audition<'a>(
+        &mut self,
+        cfg: &Config,
+        deck: impl ExactSizeIterator<Item = &'a Cell>,
+        items: &Cell,
+        entry_grows: &Cell,
+    ) -> R {
+        let master = Arc::clone(&self.master);
+        let mut ctx = BootstrapCtx {
+            master: &master,
+            fm: master.fast(),
+            cfg,
+            card_info: Vec::with_capacity(deck.len()),
+            setup_dynamic_grows_from_initial: false,
+        };
+        for row in deck {
+            let c = self.boot_add_card(row, &mut ctx)?;
+            self.boot_push_pile(1, c);
+            self.boot_arm_card_growth_one(c, &ctx)?;
+        }
+        self.st.block = cfg.block;
+        self.boot_apply_entry_item_grows::<true>(entry_grows, &mut ctx)?;
+        for item in arr(items) {
+            // Explicit enchant lists are complete, including virtual buckets.
+            if !item["effects"].is_array() {
+                self.apply_item(item_id(item), item, true)
+                    .map_err(|e| self.fast_err_to_string(e))?;
+            }
+        }
+        self.apply_turn_gimmicks_inner(0, None, 0)
+            .and_then(|_| self.fire_opening_audition_entry())
+            .map_err(|e| self.fast_err_to_string(e))
     }
 
     fn boot_arm_card_growth_one(&mut self, c: u16, bctx: &BootstrapCtx<'_>) -> R {
@@ -1023,9 +1069,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 .as_deref()
                 .map_or(0, |o| o.extra_cards.len());
 
-        let round = Arc::make_mut(&mut self.round);
-
+        // Plain cards can share the template's compiled round unchanged.
         if bctx.cfg.auto_select {
+            let round = Arc::make_mut(&mut self.round);
             if round.card_custom_raw.len() <= card_idx {
                 round.card_custom_raw.resize(card_idx + 1, Cell::Null);
             }
@@ -1036,8 +1082,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
         let mut growth_enchant_override: Option<u16> = None;
         fc.added_grow_count = added_mods.len().min(GROW_COUNT_MASK as usize) as u8;
-        if !ambiguous {
-            round.bind_intrinsic_lesson(&mut fc, &custom_mods, s(&row["_customLessonModifierKey"]),
+        let old_key = s(&row["_customLessonModifierKey"]);
+        if !ambiguous && (!custom_mods.is_empty() || !old_key.is_empty()) {
+            Arc::make_mut(&mut self.round).bind_intrinsic_lesson(&mut fc, &custom_mods, old_key,
                 n(&row["_customLessonValueAdd"]), n(&row["_customLessonHitAdd"]));
         }
         if (!ambiguous && !custom_mods.is_empty())
@@ -1045,6 +1092,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             || !dynamic_ids.is_empty()
             || !captured_ids.is_empty()
         {
+            let round = Arc::make_mut(&mut self.round);
             fc.flags |= CARD_HAS_CUST_MOD;
             let mut has_rewrite = false;
             let mut has_add_only = false;
@@ -2256,7 +2304,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         res.map_err(|e| self.fast_err_to_string(e))
     }
 
-    fn boot_apply_entry_item_grows(
+    fn boot_apply_entry_item_grows<const BEFORE_DEAL: bool>(
         &mut self,
         entry_grows: &Cell,
         bctx: &mut BootstrapCtx<'_>,
@@ -2311,7 +2359,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 for c in pool {
                     for _ in 0..lines / copies {
                         for (gid, m) in &mods {
-                            if let Some(info) = bctx.card_info.get_mut(c as usize) {
+                            if BEFORE_DEAL {
+                                // Snapshots already have a hand. Fresh grants of
+                                // InitialAdd must participate in the native deal.
+                                if GrowKind::parse(s(&m["growType"])) == GrowKind::InitialAdd {
+                                    self.card_mut(c).flags |= CARD_INITIAL_GROW;
+                                    continue;
+                                }
+                            } else if let Some(info) = bctx.card_info.get_mut(c as usize) {
                                 if !info.entry_ids.contains(gid) {
                                     info.entry_ids.push(Arc::clone(gid));
                                 }
@@ -2563,7 +2618,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             }
         } else {
             self.boot_restore_snapshot(start, start, true, bctx)?;
-            self.boot_apply_entry_item_grows(entry_grows, bctx)?;
+            self.boot_apply_entry_item_grows::<false>(entry_grows, bctx)?;
             self.boot_apply_setup_dynamic_grows(&start["initialCards"], bctx)?;
             self.boot_apply_opening_item_grows(items, &start["statusEffects"], bctx)?;
         }

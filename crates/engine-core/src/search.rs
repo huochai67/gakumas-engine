@@ -13,6 +13,7 @@ pub(crate) mod strata;
 mod zeal;
 
 use rollout::Rollout;
+pub use rollout::evaluate_world;
 
 /// Optimization objective for exam and lesson search.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]

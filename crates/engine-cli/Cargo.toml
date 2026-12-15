@@ -15,6 +15,7 @@ windows-mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 engine-core = { path = "../engine-core" }
+engine-deck = { path = "../engine-deck" }
 engine-corpus = { path = "../engine-corpus" }
 engine-bench = { path = "../engine-bench" }
 clap.workspace = true

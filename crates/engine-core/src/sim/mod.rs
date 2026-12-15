@@ -7,6 +7,7 @@ pub mod observer;
 pub(crate) mod overflow;
 pub mod select;
 pub(crate) mod state;
+mod template;
 #[cfg(test)]
 mod tests;
 
@@ -26,3 +27,4 @@ pub use select::{
     SelectOutcome, SilentHostedSelect, WireSelectMode,
 };
 pub use state::{FastEngine, SimCore};
+pub use template::AuditionTemplate;

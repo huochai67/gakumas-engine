@@ -30,6 +30,7 @@ gakumas-engine/
 │   └── train_gknet.py          # GKNet 训练与导出脚本
 └── crates/
     ├── engine-core/            # 单内核 SimCore<O, S> 考试状态机（sim/ + wire 兼容门面）、MasterPack (.gkmp)、GKNet 推理、Seedlock/ISMCTS/GNRPA/Exact-DFS 求解器
+    ├── engine-deck/            # 培育技能卡奖励决策：对多套可能的终考卡组做配对 Mean 估值
     ├── engine-corpus/          # .gkc Zstd 语料容器、ProduceHistory protobuf 解码、开局提取与严格审计（直连 SimCore<AuditObserver, HistoryReplaySelect>）
     ├── engine-bench/           # gakumas-bench 盲牌评测套件（本地 Judge、策略调度、Oracle/对比器、Hosted 客户端）
     ├── engine-ffi/             # C ABI 动态库 (cdylib: gakumas_engine，热路径直连 SimCore)
@@ -116,6 +117,12 @@ cargo test --release -p engine-bench --test fast_differential fast_diff_full_571
 `open-bench` 按 ID 排序后固定种子抽取开局（默认至少 10 回合），不把人类操作或结算分交给搜索。`--jobs` 是并发局数，`-j` 是每局线程数；独立计时用 `--jobs 1`。标准输出为逐局 JSONL，标准错误输出首招变化、含二次选牌的路线变化、有效分胜负平及几何平均分比（分数加 1）。固定种子复现抽样和探索顺序，墙钟截止时的搜索量会浮动。
 
 `OpenGnrpaSession` 在预算不变或降低时沿用匹配的缓存路线；提高 `budget_ms` 会在下个决策点重新搜索。比较独立预算时请从同一个快照分别调用 `solve_open_snapshot` 或使用两个新会话。相同首招不代表相同终局分数；`provenOptimal` 只表示根局面已穷举证明。
+
+### 培育奖励选卡（`deck`）
+
+`gakumas deck reward.json -m data/master.gkmp --samples 144 -j 12 --budget-ms 8700` 对同一菜单的所有候选使用相同的未来抽取顺序、考试洗牌和探索随机数。输出 `choice` 为 `candidates` 的零基下标，`means` 为终考算术均分，`samples` 为完整配对数。预算耗尽只使用已完成的连续样本，不切换选卡算法。
+
+输入为 `engine_deck::Context`：`produceId`、发牌前的 `exam`、`deck`、`guaranteedCards`、`candidates`、`producerLevel`、本局禁用和排除的 `blocked` ID 数组，以及剩余机会 `future`（每天最多一个 `lesson`、`spLesson`、`event`、`shop` 或 `midterm`）。卡片给出 `id`、`upgradeCount`，有改造时附上 `customizeCount` 和 `customizeGrowEffectIds`。仅使用可见信息；剩余机会是构筑容量估计，不代表实际掉落。考试中饮料生成技能的规则与培育获取限制相互独立。
 
 ### 4. `gakumas-bench` 盲牌评测与 Hosted 客户端（`gkbench`）
 

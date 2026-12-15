@@ -6,6 +6,7 @@
 //!   - `solve`                        Open-info multi-threaded GNRPA solver
 //!   - `bench`                        Multi-threaded fork+step / fork+line throughput benchmark
 //!   - `open-bench`                   Paired, replay-checked open-information budget comparison
+mod deck;
 mod open_bench;
 
 // On Windows the last few milliseconds of a short parallel search were
@@ -42,6 +43,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Score visible card rewards against paired hypothetical final decks
+    Deck(deck::DeckArgs),
     /// Manage compiled `.gkmp` master rule packs
     Master {
         #[command(subcommand)]
@@ -565,6 +568,7 @@ enum CorpusCmd {
 fn run() -> R<i32> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Deck(args) => args.run(),
         Commands::Master { action } => match action {
             MasterCmd::Build { src, out, level } => {
                 let t0 = Instant::now();

@@ -46,12 +46,36 @@ impl WorldEvaluator {
         match self {
             Self::FastGnrpa { inner } => gnrpa_solve_fast_deadline(board, deadline, 2, inner, seed, Some(actions))
                 .map_or((i32::MIN, -1, 0, 0), |(rank, act, r, st)| (rank.score, act, r, st)),
-            Self::AnytimeVote { rounds } => vote(board, deadline, seed, actions, rounds),
+            Self::AnytimeVote { rounds } => vote(board, deadline, seed, Some(actions), rounds),
         }
     }
 }
 
-fn vote(board: &FastEngine, deadline: Instant, seed: u32, actions: &[i32], round_limit: usize)
+/// Price one already-dealt hypothetical exam. Same bounded, Select-aware
+/// portfolio as a short prelock vote, but without a forced opening move.
+/// Unlike an anytime vote, a truncated work unit must not enter a paired mean.
+pub fn evaluate_world(board: &FastEngine, seed: u32, deadline: Instant) -> R<Option<i32>> {
+    if board.is_unsupported() || board.unmodeled_len() != 0 {
+        return Err("unmodeled exam opening".into());
+    }
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    if board.is_finished() {
+        return Ok(Some(board.score_of()));
+    }
+    let _objective = ObjectiveGuard::enter(SearchObjective::MaxScore);
+    let (score, _, _, _) = vote(board, deadline, seed.max(1), None, 3);
+    if Instant::now() >= deadline {
+        Ok(None)
+    } else if score == i32::MIN {
+        Err("no complete terminal exam rollout".into())
+    } else {
+        Ok(Some(score))
+    }
+}
+
+fn vote(board: &FastEngine, deadline: Instant, seed: u32, actions: Option<&[i32]>, round_limit: usize)
     -> (i32, i32, u64, u64)
 {
     let root = board.clone_with_selector(live_selector(true));
@@ -73,7 +97,7 @@ fn vote(board: &FastEngine, deadline: Instant, seed: u32, actions: &[i32], round
         };
         let width = if round % 4 == 2 { 16 } else { 10 };
         nrpa_portfolio_rec_fast::<true>(
-            2, &root, &mut rng, &rollout, width, 1, 0.95, 1.0, Some(actions), &mut stats, &mut arena,
+            2, &root, &mut rng, &rollout, width, 1, 0.95, 1.0, actions, &mut stats, &mut arena,
         );
         let line = &arena.level_bests[2];
         if line.rank > rank {
