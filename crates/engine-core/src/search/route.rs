@@ -254,7 +254,7 @@ pub fn solve_opening(base: &mut Engine, budget_ms: u64, threads: usize, level: u
     let opts = SolveOptions {
         budget_ms, threads, level, inner_iter: inner, seed: search_seed, objective: SearchObjective::MaxScore,
     };
-    solve(base, opts, None, Vec::new(), nn)
+    solve(base, opts, None, Vec::new(), nn, None)
 }
 
 pub(super) fn solve(
@@ -263,6 +263,7 @@ pub(super) fn solve(
     legal: Option<&[i32]>,
     mut incumbent: Vec<RecordedCommand>,
     nn: Option<&NnGuidance<'_>>,
+    agreement: Option<&anytime::Agreement>,
 ) -> Option<RouteResult> {
     if base.is_finished() || !base.unsupported.is_empty() || (opts.budget_ms == 0 && incumbent.is_empty()) {
         return None;
@@ -273,7 +274,7 @@ pub(super) fn solve(
         let until = start + Duration::from_millis(opts.budget_ms) / 4;
         incumbent = teacher(&root, g, opts.seed, until).unwrap_or_default();
     }
-    let (line, stats, exhaustive) = search_open_sim(&root, opts, legal, incumbent, start);
+    let (line, stats, exhaustive) = search_open_sim(&root, opts, legal, incumbent, start, agreement);
     if line.commands.is_empty() { return None; }
     Some(RouteResult {
         commands: line.commands,

@@ -168,7 +168,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         } else {
             self.fm().forms[fc.form_idx as usize].play_trigger
         };
-        let usable = self.check_trigger_idx(tidx, None)?;
+        let usable = if interactive {
+            self.check_play_trigger(tidx)?
+        } else {
+            self.check_trigger_idx(tidx, None)?
+        };
         if interactive && !usable {
             return Err(FastErr::Illegal);
         }

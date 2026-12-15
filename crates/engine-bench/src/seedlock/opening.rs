@@ -159,7 +159,7 @@ struct Hand {
 impl Hand {
     fn new(ids: &[u16], up: &[i8], init: &[u8], obs: &[u16], obs_up: &[i8]) -> Self {
         let initial = init.iter().filter(|&&x| x != 0).count();
-        let take = initial.min(16).min(obs.len());
+        let take = initial.min(obs.len());
         let mut cards = [0; 64];
         let mut allowed = [0u64; 64];
         let mut impossible = false;
@@ -173,10 +173,10 @@ impl Hand {
                 }
             }
             impossible |= allowed[k] == 0;
-            // For <=16 initial cards, the drawn regular cards must all be in the
+            // When all initials fit in hand, drawn regular cards must be in the
             // first `draw` shuffled slots. Discarding their sole eligible physical
             // card while finalizing the tail invalidates this seed immediately.
-            if k >= take && initial <= 16 && allowed[k].is_power_of_two() {
+            if k >= take && allowed[k].is_power_of_two() {
                 cards[allowed[k].trailing_zeros() as usize] |= MUST_REMAIN;
             }
         }
@@ -192,11 +192,10 @@ impl Hand {
     fn matches(&self, mut rng: u32) -> bool {
         let mut order = self.cards;
         let mut seen_init = 0;
-        let skip = self.initial.saturating_sub(16);
-        let take = self.initial.min(16).min(self.draw);
-        // The v1 rule keeps the first 16 initial cards, then reverses them.
-        // For >16 initials, regular fillers need not be in the first `draw` slots.
-        let prefix = (self.draw + skip).min(self.deck_len);
+        let take = self.initial.min(self.draw);
+        // SimCore reverses the entire Initial partition, including cards that
+        // won't fit in the opening hand. The leftover initials precede the rest.
+        let prefix = self.draw.min(self.deck_len);
         if self.initial > 1 {
             // Descending Fisher-Yates emits each tail slot in its final position.
             // This is already the observed ordering of the initial cards.
@@ -205,10 +204,9 @@ impl Hand {
                 let card = order[j];
                 if card & MUST_REMAIN != 0 { return false; }
                 if card & INITIAL != 0 {
-                    if seen_init >= skip && seen_init < skip + take
-                        && !self.accepts(seen_init - skip, card) { return false; }
+                    if seen_init < take && !self.accepts(seen_init, card) { return false; }
                     seen_init += 1;
-                    if take == self.draw && seen_init == skip + take { return true; }
+                    if take == self.draw && seen_init == take { return true; }
                 }
                 order[j] = order[i];
             }
@@ -226,12 +224,12 @@ impl Hand {
             let j = next_rand(&mut rng, (i + 1) as u32) as usize;
             order.swap(i, j);
         }
-        if self.initial > 1 && seen_init < skip + take {
+        if self.initial > 1 && seen_init < take {
             for &card in order[..prefix].iter().rev() {
                 if card & INITIAL == 0 { continue; }
-                if seen_init >= skip && !self.accepts(seen_init - skip, card) { return false; }
+                if !self.accepts(seen_init, card) { return false; }
                 seen_init += 1;
-                if seen_init == skip + take { break; }
+                if seen_init == take { break; }
             }
         }
         let mut k = take;
@@ -246,7 +244,48 @@ impl Hand {
     }
 }
 
+// These 16 independent shuffles use equal bounds at each step, which lets
+// LLVM vectorize the multiply-high draws and the variable shifts. No CPU
+// feature is required for correctness.
+const DEAL_BATCH: usize = 16;
+
+struct TailFilter {
+    // Bit i marks a physical card that must remain in the shuffled prefix.
+    required: u32,
+    prefix: usize,
+    deck_len: usize,
+}
+
+impl TailFilter {
+    fn new(deck_len: usize, prefix: usize, required: u64) -> Option<Self> {
+        if deck_len > 32 || prefix >= deck_len || required == 0 {
+            return None;
+        }
+        Some(Self { required: required as u32, prefix, deck_len })
+    }
+
+    /// Skip the actual permutation. Once a required card is emitted in a
+    /// finalized tail slot i, no later shuffle step can bring it back. With
+    /// j <= i we only need to copy bit i into position j. OR suffices since
+    /// a set destination already disqualifies that lane. Bits above i are
+    /// never read again. Survivors still require the full hand check.
+    #[inline]
+    fn rejected(&self, mut rng: [u32; DEAL_BATCH]) -> [u32; DEAL_BATCH] {
+        let mut marks = [self.required; DEAL_BATCH];
+        let mut rejected = [0u32; DEAL_BATCH];
+        for i in (self.prefix..self.deck_len).rev() {
+            for k in 0..DEAL_BATCH {
+                let j = next_rand(&mut rng[k], (i + 1) as u32);
+                rejected[k] |= (marks[k] >> j) & 1;
+                marks[k] |= ((marks[k] >> i) & 1) << j;
+            }
+        }
+        rejected
+    }
+}
+
 pub(super) struct OpeningScan {
+    filter: Option<TailFilter>,
     stages: Vec<Stage>,
     first_variation: u32,
     burns: Vec<(u8, Jump)>,
@@ -284,7 +323,17 @@ impl OpeningScan {
             stages.push(Stage::new(lo, hi, &lanes));
             remaining[bucket] -= 1;
         }
-        Self { stages, first_variation, burns: burns.iter().map(|&n| (n, Jump::new(n as usize))).collect(), hand }
+        let filter = match &hand {
+            OpeningHand::Original(h) => {
+                let mut required = 0u64;
+                for (i, &card) in h.cards[..h.deck_len].iter().enumerate() {
+                    if card & MUST_REMAIN != 0 { required |= 1u64 << i; }
+                }
+                TailFilter::new(h.deck_len, h.draw, required)
+            }
+            OpeningHand::Expanded(topup) => topup.tail_filter(),
+        };
+        Self { stages, first_variation, burns: burns.iter().map(|&n| (n, Jump::new(n as usize))).collect(), hand, filter }
     }
 
     /// The caller supplies the first schedule bucket's seed interval, half-open
@@ -297,7 +346,53 @@ impl OpeningScan {
         }
     }
 
+    #[inline]
+    fn matches_schedule(&self, mut state: u32) -> bool {
+        self.stages.iter().all(|stage| {
+            advance(&mut state);
+            state.wrapping_sub(stage.lo) <= stage.hi - stage.lo
+        })
+    }
+
     fn scan_with(&self, start: u64, end: u64, found: &mut Vec<(u32, u8)>, matches: impl Fn(u32) -> bool) {
+        if let (Some(filter), [(burn, jump)]) = (&self.filter, self.burns.as_slice()) {
+            let mut seeds = [0; DEAL_BATCH];
+            let mut used = 0;
+            self.visit_bins(start, end, |seed| {
+                seeds[used] = seed;
+                used += 1;
+                if used == DEAL_BATCH {
+                    let states = seeds.map(|s| jump.state(s));
+                    let rejected = filter.rejected(states);
+                    for k in 0..DEAL_BATCH {
+                        if rejected[k] == 0 && matches(states[k]) && self.matches_schedule(seeds[k]) {
+                            found.push((seeds[k], *burn));
+                        }
+                    }
+                    used = 0;
+                }
+            });
+            for &seed in &seeds[..used] {
+                if self.matches_schedule(seed) && matches(jump.state(seed)) {
+                    found.push((seed, *burn));
+                }
+            }
+        } else {
+            self.visit_bins(start, end, |seed| {
+                if self.matches_schedule(seed) {
+                    for (burn, jump) in &self.burns {
+                        if matches(jump.state(seed)) { found.push((seed, *burn)); }
+                    }
+                }
+            });
+        }
+    }
+
+    // The high-byte bins are conservative at each interval edge. Both
+    // consumers must check all 32 bits before accepting a candidate.
+    #[inline]
+    fn visit_bins(&self, start: u64, end: u64, mut visit: impl FnMut(u32)) {
+        if start >= end { return; }
         let mut base = block_start(start);
         while base < end {
             let mut origin = base as u32;
@@ -327,17 +422,7 @@ impl OpeningScan {
                     let lane = w * 64 + hits.trailing_zeros() as usize;
                     hits &= hits - 1;
                     let seed = base as u32 | lane as u32;
-                    // The 8-bit bins are conservative at each interval edge;
-                    // check full 32-bit inequalities before testing the hand.
-                    let mut s = seed;
-                    if self.stages.iter().all(|stage| {
-                        advance(&mut s);
-                        s.wrapping_sub(stage.lo) <= stage.hi - stage.lo
-                    }) {
-                        for (burn, jump) in &self.burns {
-                            if matches(jump.state(seed)) { found.push((seed, *burn)); }
-                        }
-                    }
+                    visit(seed);
                 }
             }
             base += LANES as u64;
@@ -431,6 +516,84 @@ mod tests {
     }
 
     #[test]
+    fn oversubscribed_initial_hand_and_remainder_match_full_partition() {
+        use crate::seedlock::queue_after_burn;
+        let ids: Vec<_> = (1u16..=64).collect();
+        let init: Vec<_> = ids.iter().map(|i| u8::from(*i % 3 != 0)).collect();
+        let seed = 0x6a09_e667;
+        let mut rng = seed;
+        let mut order = ids.clone();
+        for i in (1..order.len()).rev() {
+            let j = next_rand(&mut rng, i as u32 + 1) as usize;
+            order.swap(i, j);
+        }
+        let dealt: Vec<_> = order.iter().rev().filter(|&i| i % 3 != 0)
+            .chain(order.iter().filter(|&i| i % 3 == 0)).copied().collect();
+        let hand = Hand::new(&ids, &[0;64], &init, &dealt[..3], &[0;3]);
+        assert!(hand.matches(seed));
+        assert!(!Hand::new(&ids, &[0;64], &init, &dealt[1..4], &[0;3]).matches(seed));
+        let (q, n, after) = queue_after_burn(seed, 64, &ids, &init, true, 3);
+        assert_eq!(after, rng);
+        assert_eq!(&q[..n], &dealt[3..]);
+    }
+
+    #[test]
+    fn batch_filter_matches_full_fisher_yates_tail() {
+        // Include the highest flag bit and both kinds of j == i. Move a
+        // required card repeatedly, including into another required slot.
+        for n in [2usize, 3, 8, 21, 31, 32] {
+            for draw in [1, 2, 4, n - 1] {
+                if draw >= n { continue; }
+                for required in [1u64, 1 << (n - 1), 1 | (1 << (n - 1)), (1 << n) - 1] {
+                    let filter = TailFilter::new(n, draw, required).unwrap();
+                    for batch in 1..=32u32 {
+                        let seeds = std::array::from_fn(|i| {
+                            (batch * DEAL_BATCH as u32 + i as u32).wrapping_mul(0x9e37_79b9)
+                        });
+                        let bad = filter.rejected(seeds);
+                        for (lane, mut rng) in seeds.into_iter().enumerate() {
+                            let mut order = std::array::from_fn::<_, 32, _>(|i| i);
+                            for i in (1..n).rev() {
+                                let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+                                order.swap(i, j);
+                            }
+                            let actual = order[draw..n].iter().any(|&i| required & (1u64 << i) != 0);
+                            assert_eq!(bad[lane] != 0, actual, "n={n} draw={draw} mask={required}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(TailFilter::new(33, 3, 1 << 32).is_none());
+        assert!(TailFilter::new(20, 3, 0).is_none());
+        assert!(TailFilter::new(3, 3, 1).is_none());
+    }
+
+    #[test]
+    fn single_burn_candidates_match_scalar_with_copies_and_short_chunks() {
+        let up = [0, 1, 0, 0, 1, 2, 0, 1];
+        let ids = [1, 1, 2, 3, 4, 4, 5, 6];
+        for (init, obs, level) in [
+            ([0; 8], [1, 4, 6], [1, 2, 1]), // ambiguous copies plus one mandatory card
+            ([1, 0, 0, 0, 0, 0, 0, 0], [1, 4, 1], [0, 1, 1]),
+            ([1, 1, 0, 0, 0, 0, 0, 0], [1, 1, 2], [1, 0, 0]),
+        ] {
+            let scan = OpeningScan::new([2, 0, 0], &[0, 0, 0], &[7], &ids, &up, &init, &obs, &level);
+            assert!(scan.filter.is_some());
+            let mut got = Vec::new();
+            let hi = 8192;
+            for edges in [1, 1, 2, 17, 33, 50, 495, 533, 4103, hi].windows(2) {
+                scan.scan(edges[0], edges[1], &mut got);
+            }
+            let reference: Vec<_> = (1..hi as u32).filter(|&seed| {
+                match_t1_hand_fast(seed, 7, ids.len(), &ids, &up, &init, init.contains(&1), &obs, &level, obs.len())
+            }).map(|s| (s, 7)).collect();
+            assert!(!reference.is_empty());
+            assert_eq!(got, reference);
+        }
+    }
+
+    #[test]
     fn opening_block_scan_matches_scalar_across_slices() {
         let burns = [0, 7, 33, 255];
         let ids = [1, 1, 2, 2, 1, 1, 2, 2];
@@ -492,6 +655,14 @@ mod tests {
                 }
                 assert!(expected.contains(&(anchor, 33)));
                 assert_eq!(got, expected);
+
+                let single = OpeningScan::new(remaining, &targets, &[33], &ids, &up, &init, &obs, &obs_up);
+                let mut one = Vec::new();
+                for pair in [lo, lo + 1, lo + 181, hi - 1, hi].windows(2) {
+                    single.scan(pair[0], pair[1], &mut one);
+                }
+                expected.retain(|&(_, burn)| burn == 33);
+                assert_eq!(one, expected);
             }
         }
     }

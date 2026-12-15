@@ -8,10 +8,17 @@
 //!   - `open-bench`                   Paired, replay-checked open-information budget comparison
 mod open_bench;
 
+// On Windows the last few milliseconds of a short parallel search were
+// dominated by concurrent destruction of the per-worker route checkpoints.
+// Keep this choice local to the CLI and leave embedders' allocators alone.
+#[cfg(all(windows, feature = "windows-mimalloc"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::{Parser, Subcommand};
 use engine_bench::{
     generate_adv_training_dataset, generate_cases, generate_corpus_training_dataset,
-    generate_training_dataset, load_cases, load_jsonl_rows, load_problems,
+    load_cases, load_jsonl_rows, load_problems,
     print_comparison_report, run_hosted_eval, run_offline_eval, run_offline_oracle,
     BenchMasterIndex, GenDataConfig, HostedConfig, NnBundle, PimcConfig, DEFAULT_BASE_URL,
 };
@@ -112,6 +119,10 @@ enum Commands {
     },
     /// `gakumas-bench` blind-play evaluation, oracle generator, comparator & hosted runner
     Gkbench {
+        /// Request Windows HighQoS for this process (useful for background benchmarks on hybrid CPUs)
+        #[cfg(windows)]
+        #[arg(long, global = true)]
+        high_qos: bool,
         #[command(subcommand)]
         action: GkbenchCmd,
     },
@@ -154,6 +165,9 @@ enum GkbenchCmd {
         /// Nominal think budget per step in ms (seedlock-fast defaults to 500, with episode admission control)
         #[arg(short, long, default_value_t = 300, default_value_if("mode", "seedlock-fast", "500"))]
         budget_ms: u64,
+        /// Total local compute budget per seedlock-fast episode, including seed recovery
+        #[arg(long, default_value_t = engine_bench::policy::DEFAULT_SEED_EPISODE_MS)]
+        episode_ms: u64,
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
         worlds: usize,
@@ -229,14 +243,14 @@ enum GkbenchCmd {
         #[arg(long)]
         resume: bool,
     },
-    /// Rejudge one completed local eval --trace against every recorded public screen.
+    /// Rejudge a completed local eval --trace against every recorded public screen.
     TraceCheck {
         trace: PathBuf,
         #[arg(short, long)]
         problems: PathBuf,
         #[arg(short, long)]
         master: PathBuf,
-        /// Exactly one locally specified case (id, slot and seed); never a Hosted run.
+        /// Explicit local cases (id, slot and seed) in the same order as the trace.
         #[arg(short, long)]
         cases: PathBuf,
     },
@@ -266,6 +280,28 @@ enum GkbenchCmd {
         #[arg(long)]
         screen: bool,
     },
+    /// Offline replay diagnosis. Default action prices may use a later lock.
+    ReplayValue {
+        replay: PathBuf,
+        #[arg(short, long)]
+        problems: PathBuf,
+        #[arg(short, long)]
+        master: PathBuf,
+        /// Zero-based replay step of a play, drink, or end command
+        #[arg(long)]
+        step: usize,
+        /// Search one unrestricted continuation, requiring a lock at this step
+        #[arg(long)]
+        joint: bool,
+        /// Before a lock, price all actions twice on up to N public hypotheses (2..32)
+        #[arg(long, conflicts_with = "joint")]
+        opening_worlds: Option<usize>,
+        /// Budget per solve. Opening mode uses 2 x actions x sampled worlds solves
+        #[arg(short, long, default_value_t = 250)]
+        budget_ms: u64,
+        #[arg(short = 'j', long, default_value_t = 16)]
+        threads: usize,
+    },
     /// Run online hosted evaluation against `https://gakumas.wiki` (requires GKBENCH_TOKEN env var)
     Hosted {
         #[arg(short, long)]
@@ -286,7 +322,7 @@ enum GkbenchCmd {
         #[arg(long, default_value = "gakumas-engine-pimc-v1")]
         label: String,
         /// Leaderboard family grouping
-        #[arg(long, default_value = "gakumas-engine-pimc")]
+        #[arg(long, default_value = "gakumas-engine-pimc", default_value_if("pimc_mode", "seedlock-fast", "gakumas-engine-seedlock"))]
         family: String,
         /// Seeds per problem (`formal` mode)
         #[arg(long, default_value_t = 8)]
@@ -318,6 +354,12 @@ enum GkbenchCmd {
         /// Nominal local think budget in ms (seedlock-fast defaults to 500; hosted also reserves RTT)
         #[arg(short, long, default_value_t = 3000, default_value_if("pimc_mode", "seedlock-fast", "500"))]
         budget_ms: u64,
+        /// Total seedlock-fast compute budget in ms, including search overlapped with HTTP
+        #[arg(long, default_value_t = engine_bench::policy::DEFAULT_SEED_EPISODE_MS)]
+        episode_ms: u64,
+        /// Optional seedlock-fast wall time target including HTTP. Enables search during requests (0 = off)
+        #[arg(long, default_value_t = 0)]
+        wall_ms: u64,
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
         worlds: usize,
@@ -327,7 +369,7 @@ enum GkbenchCmd {
         level: u8,
         #[arg(long, default_value_t = 20)]
         inner: usize,
-        /// Optional local JSONL log path
+        /// New JSONL log path, or an existing receipt log with the matching --resume ID
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
@@ -342,6 +384,9 @@ enum GkbenchCmd {
         /// Seeds per non-core problem
         #[arg(long, default_value_t = 32)]
         seeds: usize,
+        /// First locally generated training slot. Use disjoint ranges for successive teachers.
+        #[arg(long, default_value_t = 0)]
+        seed_offset: usize,
         /// Open-info oracle GNRPA budget per episode in ms
         #[arg(short, long, default_value_t = 160)]
         budget_ms: u64,
@@ -801,8 +846,32 @@ fn run() -> R<i32> {
             run_bench(&input, &master, openings, reps, &threads)?;
             Ok(0)
         }
-        Commands::Gkbench { action } => run_gkbench(action),
+        Commands::Gkbench { action, #[cfg(windows)] high_qos } => {
+            #[cfg(windows)]
+            if high_qos { request_high_qos()?; }
+            run_gkbench(action)
+        }
     }
+}
+
+#[cfg(windows)]
+fn request_high_qos() -> R<()> {
+    use windows_sys::Win32::System::Threading::*;
+    // Explicitly opt this process out of automatic execution-speed throttling.
+    // No priority, affinity, power plan or timer resolution changes.
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: GetCurrentProcess returns the calling process pseudo-handle and
+    // the initialized buffer remains valid for the synchronous call.
+    let ok = unsafe {
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+            std::ptr::from_ref(&state).cast(), std::mem::size_of_val(&state) as u32)
+    };
+    if ok == 0 { return Err(format!("HighQoS: {}", std::io::Error::last_os_error())); }
+    Ok(())
 }
 
 fn saved_replay(replay: &Path, problems: &Path, master: &Path) -> R<(BenchMasterIndex, serde_json::Value, serde_json::Value)> {
@@ -828,6 +897,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             nn_val_weight,
             nn_pol_weight,
             budget_ms,
+            episode_ms,
             worlds,
             threads,
             level,
@@ -858,6 +928,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             let cfg = PimcConfig {
                 mode,
                 budget_ms,
+                episode_ms,
                 worlds,
                 threads,
                 level,
@@ -959,11 +1030,21 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
         }
         GkbenchCmd::TraceCheck { trace, problems, master, cases } => {
             let cases = load_cases(&cases)?;
-            let [c] = cases.as_slice() else { return Err("trace-check needs exactly one explicit local case".into()); };
-            let problem = load_problems(&problems)?.into_iter().find(|p| p.id == c.id)
-                .ok_or_else(|| format!("unknown local problem {}", c.id))?;
+            let problems = load_problems(&problems)?;
             let idx = BenchMasterIndex::build(Arc::new(Master::open(&master)?));
-            println!("{}", engine_bench::runner::check_local_trace(&idx, &problem, c, &trace)?);
+            println!("{}", engine_bench::runner::check_local_traces(&idx, &problems, &cases, &trace)?);
+            Ok(0)
+        }
+        GkbenchCmd::ReplayValue { replay, problems, master, step, budget_ms, threads, joint, opening_worlds } => {
+            let (idx, loadout, replay) = saved_replay(&replay, &problems, &master)?;
+            use engine_bench::policy::replay_check::{price_opening, price_step, solve_step};
+            let values = if let Some(worlds) = opening_worlds {
+                price_opening(&idx, &loadout, &replay, step, budget_ms, threads, worlds)?
+            } else {
+                let run = if joint { solve_step } else { price_step };
+                run(&idx, &loadout, &replay, step, budget_ms, threads)?
+            };
+            println!("{values}");
             Ok(0)
         }
         GkbenchCmd::ReplayCheck { replay, problems, master, screen } => {
@@ -983,6 +1064,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             family,
             seeds,
             step_seconds,
+            wall_ms,
             max_episodes,
             only,
             resume,
@@ -991,6 +1073,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             nn_val_weight,
             nn_pol_weight,
             budget_ms,
+            episode_ms,
             worlds,
             threads,
             level,
@@ -1015,12 +1098,14 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 family,
                 seeds,
                 step_seconds,
+                wall_ms,
                 max_episodes,
                 only: only_vec,
                 resume_eval_id: resume,
                 pimc: PimcConfig {
                     mode: pimc_mode,
                     budget_ms,
+                    episode_ms,
                     worlds,
                     threads,
                     level,
@@ -1040,6 +1125,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
             problems,
             master,
             seeds,
+            seed_offset,
             budget_ms,
             threads,
             noisy_ratio,
@@ -1062,7 +1148,7 @@ fn run_gkbench(action: GkbenchCmd) -> R<i32> {
                 include_suboptimal_value_ratio: noisy_ratio,
                 strong_route,
             };
-            generate_training_dataset(&idx, &all_probs, &cfg, &out)?;
+            engine_bench::datagen::generate_training_dataset_from(&idx, &all_probs, &cfg, &out, seed_offset)?;
             Ok(0)
         }
         GkbenchCmd::GenCorpusData {
@@ -1397,6 +1483,39 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_hosted_defaults_use_the_seed_family_and_preserve_explicit_budgets() {
+        let args = ["gakumas", "gkbench", "hosted", "-m", "master.gkmp"];
+        for (mode, want) in [("seedlock-fast", "gakumas-engine-seedlock"), ("ismcts", "gakumas-engine-pimc")] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(["--pimc-mode", mode])).unwrap();
+            let Commands::Gkbench { action: GkbenchCmd::Hosted { family, episode_ms, budget_ms, .. }, .. } = cli.command
+                else { panic!("unexpected subcommand") };
+            assert_eq!(family, want);
+            assert_eq!(episode_ms, 5000);
+            assert_eq!(budget_ms, if mode == "seedlock-fast" { 500 } else { 3000 });
+        }
+        let cli = Cli::try_parse_from(args.into_iter().chain([
+            "--pimc-mode", "seedlock-fast", "--episode-ms", "4000", "--wall-ms", "5000"
+        ])).unwrap();
+        assert!(matches!(cli.command, Commands::Gkbench {
+            action: GkbenchCmd::Hosted { episode_ms: 4000, wall_ms: 5000, .. }, ..
+        }));
+    }
+
+    #[test]
+    fn opening_prices_cannot_be_mixed_with_locked_search() {
+        let args = [
+            "gakumas", "gkbench", "replay-value", "episode.json", "-p", "problems.json",
+            "-m", "master.gkmp", "--step", "1", "--opening-worlds", "4",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(cli.command, Commands::Gkbench {
+            action: GkbenchCmd::ReplayValue { opening_worlds: Some(4), joint: false, .. }, ..
+        }));
+        let err = Cli::try_parse_from(args.into_iter().chain(["--joint"])).err().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 
     fn reference() -> ParityReference {
         ParityReference { value: 3.0, logits: vec![1.0, 2.0], advs: Some(vec![-0.5, 0.0]) }

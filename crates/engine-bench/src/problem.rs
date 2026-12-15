@@ -388,6 +388,21 @@ fn triple_i32(val: Option<&Value>, def: i32) -> [i32; 3] {
 
 /// Build an initialized `Engine` for a `gakumas-bench` problem & seed (matches `hif-core-worker.cjs`).
 pub fn build_problem_engine(idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32) -> R<(Engine, ProblemRuntimeMeta)> {
+    // Native callers and archived rollouts can specify any valid subset.
+    build_with_select_limit(idx, problem, seed, 0)
+}
+
+/// A LocalJudge advertises only the first combinations in its public menu.
+/// Use the same bound when pricing a route that will be played by this judge.
+pub(crate) fn build_local_judge_engine(
+    idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32,
+) -> R<(Engine, ProblemRuntimeMeta)> {
+    build_with_select_limit(idx, problem, seed, crate::judge::SELECT_MENU_LIMIT)
+}
+
+fn build_with_select_limit(
+    idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32, limit: usize,
+) -> R<(Engine, ProblemRuntimeMeta)> {
     let lo = &problem.loadout;
     let prod_id = lo.get("produce_id").and_then(Value::as_str).unwrap_or("produce-008");
     let idol_id = lo.get("idol_card_id").and_then(Value::as_str).unwrap_or("");
@@ -602,6 +617,7 @@ pub fn build_problem_engine(idx: &BenchMasterIndex, problem: &BenchProblem, seed
         "maxStamina": max_stamina,
         "initialHand": [],
         "deck": shuffled,
+        "selectMenuLimit": limit,
         "items": items,
         "drinks": drinks,
         "supportCards": support_cards,
@@ -878,6 +894,7 @@ pub fn build_loadout_template_engine(
         "turnGimmicks": turn_gimmicks,
         "startTurn": 1,
         "hostedAudition": online_hosted,
+        "selectMenuLimit": if online_hosted { 0 } else { crate::judge::SELECT_MENU_LIMIT },
         "extendLastTurnTarget": online_hosted,
         "skipInitialTurnStart": false,
         "strict": true,

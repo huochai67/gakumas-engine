@@ -895,6 +895,7 @@ pub(crate) struct FastRound {
     pub reset_aggressive: bool,
     pub no_draw: bool,
     pub hosted_audition: bool,
+    pub select_menu_limit: u16,
     pub extend_last_target: bool,
     pub delay_mode: u8, // 0=off, 1=raw, 2=bonus, 3=add
     pub route_own: bool,
@@ -2339,6 +2340,7 @@ impl FastRound {
             reset_aggressive: cfg.reset_aggressive,
             no_draw: cfg.no_draw,
             hosted_audition: cfg.hosted_audition,
+            select_menu_limit: cfg.select_menu_limit,
             extend_last_target: cfg.extend_last_target,
             delay_mode,
             route_own: cfg.route_own,

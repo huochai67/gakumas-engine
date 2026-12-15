@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LARGE_REPLAY_BANK: usize = 2048;
+const OPENING_PASS_LIMIT: usize = 96 * 1024;
 const SELECT_AUDIT_SLICE: Duration = Duration::from_millis(6);
 // A forced three-Initial hand can leave >65k valid one-ticket votes. Keep
 // the complete opening bank (~2 MiB of keys), or abstain on overflow.
@@ -25,6 +26,51 @@ fn opening_trace() -> bool {
 #[inline]
 pub(crate) fn price_grid_slot(n: usize, offset: u32, attempts: usize, ordinal: usize) -> usize {
     (offset as usize % n + ordinal * n / attempts) % n
+}
+
+/// Workers claim disjoint consecutive ranges in increasing order. Within
+/// each range the scan emits ordered (seed, burn) pairs, or the verifier
+/// keeps a subsequence of an already ordered bank. Only the ranges need
+/// reordering after the workers finish.
+#[derive(Default)]
+struct CandidateRuns {
+    values: Vec<(u32, u8)>,
+    ends: Vec<usize>,
+}
+
+impl CandidateRuns {
+    fn finish_range(&mut self) {
+        if self.ends.last().copied().unwrap_or(0) != self.values.len() {
+            self.ends.push(self.values.len());
+        }
+    }
+
+    fn merge(parts: Vec<Self>, into: &mut Vec<(u32, u8)>) {
+        let count: usize = parts.iter().map(|p| p.values.len()).sum();
+        let ranges: usize = parts.iter().map(|p| p.ends.len()).sum();
+        // Sparse ranges often hold just one match. Sorting the values
+        // directly then costs less than allocating and sorting spans.
+        into.reserve(count);
+        let start = into.len();
+        if parts.len() == 1 || count < 4096 || ranges * 3 > count {
+            let multiple = parts.len() > 1;
+            for mut part in parts { into.append(&mut part.values); }
+            if multiple { into[start..].sort_unstable(); }
+        } else {
+            let mut runs = Vec::with_capacity(ranges);
+            for part in &parts {
+                let mut begin = 0;
+                for &end in &part.ends {
+                    runs.push(&part.values[begin..end]);
+                    begin = end;
+                }
+            }
+            runs.sort_unstable_by_key(|run| run[0]);
+            for run in runs { into.extend_from_slice(run); }
+        }
+        debug_assert_eq!(into.len() - start, count);
+        debug_assert!(into[start..].is_sorted());
+    }
 }
 
 mod deal_index;
@@ -132,17 +178,15 @@ fn match_t1_hand_fast(
         return true;
     }
 
-    let mut init_buf = [0u8; 16];
+    let mut init_buf = [0u8; 64];
     let mut init_n = 0usize;
-    let mut rest_buf = [0u8; 8];
+    let mut rest_buf = [0u8; 64];
     let mut rest_n = 0usize;
     for k in 0..deck_len {
         let idx = order[k] as usize;
         if is_initial[idx] != 0 {
-            if init_n < 16 {
-                init_buf[init_n] = idx as u8;
-                init_n += 1;
-            }
+            init_buf[init_n] = idx as u8;
+            init_n += 1;
         } else if rest_n < draw_count {
             rest_buf[rest_n] = idx as u8;
             rest_n += 1;
@@ -164,6 +208,67 @@ fn match_t1_hand_fast(
     true
 }
 
+/// Prefix of the ordinary-card sequence after all Initial cards fit
+/// in the opening draw. Zero is reserved for Initial cards. Actual card
+/// identifiers here are compact, one-based labels, including duplicates.
+struct QueuePrefix {
+    cards: [u16; 64],
+    need: [u16; 64],
+    length: usize,
+    limit: usize,
+    skip: usize,
+    take: usize,
+}
+
+impl QueuePrefix {
+    fn new(ids: &[u16], initial: &[u8], draw: usize,
+        strips: &[(usize, usize, [u16; 16])]) -> Option<Self> {
+        let length = ids.len();
+        if length > 64 || draw > length || initial.len() != length { return None; }
+        let skip = draw.checked_sub(initial.iter().filter(|&&b| b != 0).count())?;
+        let mut cards = [0; 64];
+        for (k, &code) in ids.iter().enumerate() {
+            if code == 0 { return None; }
+            if initial[k] == 0 { cards[k] = code; }
+        }
+        let mut take = 0;
+        let mut need = [0; 64];
+        for &(start, len, ref names) in strips {
+            if start != take || len > names.len() { return None; }
+            need.get_mut(take..take + len)?.copy_from_slice(&names[..len]);
+            take += len;
+        }
+        let limit = draw + take;
+        if take == 0 || limit > length { return None; }
+        Some(Self { cards, need, length, limit, skip, take })
+    }
+
+    #[inline]
+    fn matches(&self, mut rng: u32) -> bool {
+        // Finalized tail slots can't be among the first skip+take
+        // ordinary cards, even when every Initial falls in this prefix.
+        let mut order = self.cards;
+        for i in (self.limit..self.length).rev() {
+            let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+            order[j] = order[i];
+        }
+        for i in (1..self.limit).rev() {
+            let j = next_rand(&mut rng, (i + 1) as u32) as usize;
+            order.swap(i, j);
+        }
+        let mut k = 0;
+        let mut skip = self.skip;
+        for &card in &order[..self.limit] {
+            if card == 0 { continue; }
+            if skip > 0 { skip -= 1; continue; }
+            if card != self.need[k] { return false; }
+            k += 1;
+            if k == self.take { return true; }
+        }
+        false
+    }
+}
+
 #[inline]
 fn queue_after_burn(mut rng: u32, deck_len: usize, deck_id_idx: &[u16], is_initial: &[u8],
                     has_any_init: bool, draw_count: usize) -> ([u16; 64], usize, u32) {
@@ -183,13 +288,13 @@ fn queue_after_burn(mut rng: u32, deck_len: usize, deck_id_idx: &[u16], is_initi
             q_len += 1;
         }
     } else {
-        let mut init_buf = [0u8; 16];
+        let mut init_buf = [0u8; 64];
         let mut init_n = 0usize;
         let mut rest_buf = [0u8; 64];
         let mut rest_n = 0usize;
         for k in 0..deck_len {
             let idx = order[k] as usize;
-            if is_initial[idx] != 0 && init_n < 16 {
+            if is_initial[idx] != 0 {
                 init_buf[init_n] = idx as u8;
                 init_n += 1;
             } else {
@@ -361,18 +466,36 @@ struct Turn1ScanState {
 struct HistoryStep {
     action: i32,
     selects: Vec<Vec<usize>>,
+    // A hand hold can be released at the next turn start before there is a
+    // visible change in Hold. Classify the public play once, before scanning.
+    direct_hand_hold: bool,
     /// Cards newly observed in `obs.hold` immediately after an action that completed
     /// without emitting a `select` prompt (e.g. online auto-resolved Deck/DeckGrave holds).
     revealed_hold: Vec<(String, i32)>,
 }
 
 impl HistoryStep {
+    fn hand_hold_effect(master: &engine_core::Master, face: &ReplayFace) -> bool {
+        use engine_core::s;
+        let row = master.card(&face.id, face.up);
+        arr(&row["playEffects"]).iter().any(|play| {
+            let effect = master.effect(s(&play["produceExamEffectId"]));
+            s(&effect["movePositionType"]).rsplit('_').next() == Some("Hold")
+                && s(&master.search(s(&effect["produceCardSearchId"]))["cardPositionType"])
+                    .rsplit('_').next() == Some("Hand")
+        })
+    }
+
     // A reason to audit alternatives, never an answer. Another physical copy
     // or a later trigger could also explain the newly visible held face.
     fn possible_silent_hand_hold(&self, before: &ReplayScreen) -> bool {
-        let [(id, up)] = self.revealed_hold.as_slice() else { return false };
+        // A temporary support upgrade may expire while this play ends the
+        // turn. Match only the identity here. The full successor still has
+        // to match the exact observed upgrade and modifiers.
+        if self.direct_hand_hold { return true; }
+        let [(id, _)] = self.revealed_hold.as_slice() else { return false };
         self.action >= 0 && self.selects.is_empty() && before.hand.iter().enumerate()
-            .any(|(i, f)| i != self.action as usize && f.id.as_ref() == id && f.up == *up)
+            .any(|(i, f)| i != self.action as usize && f.id.as_ref() == id)
     }
 }
 
@@ -455,12 +578,12 @@ fn match_revealed_select_indices(prompt: &Value, revealed: &[(String, i32)]) -> 
 }
 
 /// A completed hosted command had either actual Select responses or none.
-/// Without a response, accept only a forced ordered answer or the known hosted
-/// Deck/DeckGrave -> Hold ranking; a held card may release before the next screen.
+/// Without a response accept only forced answers and ranked transfers.
+/// In bank verification newly observed hand transfers go through a separate audit.
 fn replay_step_resilient(eng: &mut Engine, step: &HistoryStep, hosted_deck_len: Option<usize>) -> bool {
     if let Some(n) = hosted_deck_len {
         return if step.selects.is_empty() {
-            engine_core::search::replay_hosted_command(eng, step.action, n, None).is_ok()
+            engine_core::search::replay_hosted_probe(eng, step.action, n).is_ok()
         } else {
             eng.step_with_selects(step.action, step.selects.clone()).is_ok()
         };
@@ -517,7 +640,7 @@ impl ReplayFace {
             up: match v.get("u") { Some(u) => i32::try_from(u.as_i64()?).ok()?, None => 0 }, custom, grows })
     }
 
-    fn matches(&self, card: &engine_core::Card) -> bool {
+    fn matches(&self, card: &engine_core::Card, master: &engine_core::Master) -> bool {
         self.id.as_ref() == card.id() && self.up == card.upgrade_count()
             && self.custom.len() == card.bench_customizes().len()
             && self.custom.iter().zip(card.bench_customizes()).all(|((id,n), pair)| {
@@ -525,7 +648,30 @@ impl ReplayFace {
                 p.first().and_then(|c| c.as_str()) == Some(id.as_ref())
                     && p.get(1).and_then(|c| c.as_i64()) == Some(i64::from(*n))
             })
-            && self.grows.iter().map(AsRef::as_ref).eq(card.visible_grow_ids())
+            && (self.grows.iter().map(AsRef::as_ref).eq(card.visible_grow_ids())
+                || self.same_additions(card.visible_grow_ids(), master))
+    }
+
+    // Hosted and native trigger batches can report simultaneous lesson gains in
+    // different order. Accept a permutation only within a contiguous run of
+    // positive LessonAdd grants. Preserve every other position and multiplicity.
+    #[cold]
+    fn same_additions<'a>(&self, actual: impl Iterator<Item = &'a str>, master: &engine_core::Master) -> bool {
+        let mut actual: Vec<_> = actual.collect();
+        if self.grows.len() != actual.len() { return false; }
+        let addition = |id: &str| {
+            let row = master.grow(id);
+            engine_core::s(&row["growType"]).rsplit('_').next() == Some("LessonAdd")
+                && engine_core::n(&row["value"]) > 0
+        };
+        for (i, want) in self.grows.iter().enumerate() {
+            if actual[i] == want.as_ref() { continue; }
+            if !addition(want) { return false; }
+            let Some(j) = actual[i..].iter().take_while(|id| addition(id))
+                .position(|&id| id == want.as_ref()) else { return false; };
+            actual.swap(i, i + j);
+        }
+        true
     }
 }
 
@@ -542,9 +688,9 @@ pub(crate) fn public_face_difference(e: &Engine, obs: &Value) -> Option<Value> {
         for (pos, raw) in wire.iter().enumerate() {
             let want = ReplayFace::read(raw)?;
             let hit = if name == "hand" {
-                want.matches(e.card(pile[pos])).then_some(pos)
+                want.matches(e.card(pile[pos]), &e.master).then_some(pos)
             } else {
-                pile.iter().enumerate().position(|(i,&c)| !used[i] && want.matches(e.card(c)))
+                pile.iter().enumerate().position(|(i,&c)| !used[i] && want.matches(e.card(c), &e.master))
             };
             if let Some(i) = hit { used[i] = true; continue; }
             let alternatives: Vec<_> = pile.iter().map(|&c| e.card(c)).filter(|c| c.id() == want.id.as_ref())
@@ -570,31 +716,38 @@ struct SimScreenCheck {
     turn: i32,
     counters: [i32; 5],
     hand: Vec<(u64, i32)>,
+    hold: Vec<(u64, i32)>,
     pile_lens: [usize; 4],
     drinks_rem: i32,
 }
 
+type ReplaySim = engine_core::sim::SimCore<
+    engine_core::sim::NoopObserver,
+    engine_core::sim::ExplicitQueueSelect,
+>;
+
 impl SimScreenCheck {
     fn from_screen(s: &ReplayScreen) -> Self {
-        let hand = s.hand.iter().map(|f| {
+        let face = |f: &ReplayFace| {
             let mut h: u64 = 0xcbf29ce484222325;
             for &byte in f.id.as_bytes() {
                 h ^= byte as u64;
                 h = h.wrapping_mul(0x100000001b3);
             }
             (h, f.up)
-        }).collect();
+        };
         Self {
             turn: s.turn,
             counters: s.counters,
-            hand,
+            hand: s.hand.iter().map(face).collect(),
+            hold: s.piles[2].iter().map(face).collect(),
             pile_lens: [s.piles[0].len(), s.piles[1].len(), s.piles[2].len(), s.piles[3].len()],
             drinks_rem: s.drinks.len() as i32,
         }
     }
 
     #[inline]
-    fn matches(&self, sim: &engine_core::sim::SimCore<engine_core::sim::NoopObserver, engine_core::sim::ExplicitQueueSelect>) -> bool {
+    fn matches(&self, sim: &ReplaySim) -> bool {
         if sim.turn() != self.turn
             || sim.score_of() != self.counters[0]
             || sim.stamina() != self.counters[1]
@@ -616,7 +769,48 @@ impl SimScreenCheck {
                 return false;
             }
         }
-        true
+        // Hold order is not public. Compare counts of each distinct face
+        // without sorting or copying the entire simulated card pool.
+        self.hold.iter().enumerate().all(|(i, &face)| {
+            self.hold[..i].contains(&face) ||
+                (0..sim.hold_len()).filter(|&slot| sim.held_card_face(slot) == Some(face)).count()
+                    == self.hold[i..].iter().filter(|&&f| f == face).count()
+        })
+    }
+
+    /// A drink can tutor a card or a play can move it to Hold. Audit the
+    /// missing answer in the simulator, independently of its predicted
+    /// ranking. None keeps this seed for the full audit. Only a uniquely
+    /// matching physical branch may be used to filter later draws.
+    fn try_transfer(&self, sim: &mut ReplaySim, action: i32) -> Option<bool> {
+        use engine_core::sim::FastErr;
+        let parent = sim.clone();
+        sim.selector_mut().set_choices(Vec::new());
+        match sim.step(action) {
+            Ok(()) | Err(FastErr::ScoreLimit) => {
+                return (sim.unmodeled_len() == 0).then(|| self.matches(sim));
+            }
+            Err(FastErr::SelectRequired) if sim.unmodeled_len() == 0 => {}
+            Err(_) => return None,
+        }
+        let count = sim.selector().pending_single_count()?;
+        if !(1..=64).contains(&count) { return None; }
+        let mut hit = None;
+        for index in 0..count {
+            sim.reset_state_from(&parent);
+            sim.step_with_selects(action, vec![vec![index]]).ok()?;
+            if sim.unmodeled_len() != 0 { return None; }
+            if self.matches(sim) {
+                if hit.is_some() { return None; }
+                hit = Some(sim.clone());
+            }
+        }
+        if let Some(next) = hit {
+            *sim = next;
+            Some(true)
+        } else {
+            Some(false)
+        }
     }
 }
 
@@ -639,7 +833,7 @@ impl ReplayScreen {
     fn matches(&self, e: &Engine) -> bool {
         if self.turn != e.turn || self.counters != [e.score_of(), e.stamina, e.block, e.play_count, e.remaining_plays()]
             || self.hand.len() != e.pools.hand.len()
-            || !self.hand.iter().zip(&e.pools.hand).all(|(f,&c)| f.matches(e.card(c)))
+            || !self.hand.iter().zip(&e.pools.hand).all(|(f,&c)| f.matches(e.card(c), &e.master))
             || self.drinks.len() != e.drinks.iter().map(|d| d.uses.max(0) as usize).sum::<usize>()
             || !self.drinks.chunk_by(|a,b| a == b).all(|stock| {
                 e.drinks.iter().filter(|d| d.id() == stock[0].as_ref()).map(|d| d.uses.max(0) as usize).sum::<usize>() == stock.len()
@@ -655,13 +849,13 @@ impl ReplayScreen {
                     let lo = faces.partition_point(|f| f.id.as_ref() < card.id());
                     for (i, f) in faces.iter().enumerate().skip(lo).take_while(|(_,f)| f.id.as_ref() == card.id()) {
                         let bit = 1u128 << i;
-                        if used & bit == 0 && f.matches(card) { used |= bit; return true; }
+                        if used & bit == 0 && f.matches(card, &e.master) { used |= bit; return true; }
                     }
                     false
                 })
             } else {
                 faces.chunk_by(|a,b| a == b).all(|group| {
-                    pile.iter().filter(|&&c| group[0].matches(e.card(c))).count() == group.len()
+                    pile.iter().filter(|&&c| group[0].matches(e.card(c), &e.master)).count() == group.len()
                 })
             }
         })
@@ -764,6 +958,10 @@ impl SeedTracker {
         self.locked_engine.is_some()
     }
 
+    pub(crate) fn waiting_for_select(&self) -> bool {
+        self.locked_missing_prompt.is_some()
+    }
+
     pub(crate) fn online_auto_deck_hold(&self) -> Option<usize> {
         (self.online_hosted && self.deck_len > 0).then_some(self.deck_len)
     }
@@ -800,12 +998,33 @@ impl SeedTracker {
         } else { Vec::new() };
         let mut seeds = Vec::with_capacity(count.min(n));
         let mut worlds = Vec::with_capacity(count.min(n));
+        let mut opening = if n > OPENING_PASS_LIMIT && self.history.is_empty() {
+            let check = SimScreenCheck::from_screen(&self.replay_screens[0]);
+            self.template.as_ref().and_then(|tpl| {
+                engine_core::sim::SimCore::try_from_engine_with(
+                    tpl, engine_core::sim::NoopObserver, engine_core::sim::ExplicitQueueSelect::default()
+                ).ok().map(|sim| (sim.clone(), sim, check))
+            })
+        } else { None };
         let mut sample = |bank: &[(u32, u8)]| {
-            let attempts = bank.len().min(count * 4);
+            // A support upgrade on the first hand can leave only a tiny
+            // fraction of the schedule/face matches. Spend the sample slice
+            // on cheap rejections and keep the full verifier for positives.
+            let attempts = bank.len().min(count * if opening.is_some() { 512 } else { 4 });
             for i in 0..attempts {
                 if worlds.len() == count || Instant::now() >= until { break; }
-                let key = bank[price_grid_slot(bank.len(), offset, attempts, i)];
+                let ordinal = if attempts == count * 512 {
+                    (i % count) * 512 + i / count
+                } else { i };
+                let key = bank[price_grid_slot(bank.len(), offset, attempts, ordinal)];
                 if seeds.contains(&key) { continue; }
+                if let Some((root, work, check)) = opening.as_mut() {
+                    work.reset_state_from(root);
+                    let mut rng = key.0.max(1);
+                    for _ in 0..key.1 { advance(&mut rng); }
+                    work.shuffle_deck_with_rng(rng);
+                    if work.fire_opening_audition_entry().is_err() || !check.matches(work) { continue; }
+                }
                 if let Ok(e) = self.replay_public_checked(key.0, key.1, Some(until)) {
                     seeds.push(key);
                     worlds.push(e);
@@ -1058,47 +1277,46 @@ impl SeedTracker {
         let cursor = AtomicU64::new(first_block);
         let threads = ((end - first_block) / chunk + 1).min(24) as usize;
         let kernel = st.kernel.as_ref();
-        let batch_start = self.candidates.len();
-        std::thread::scope(|sc| {
+        let parts = std::thread::scope(|sc| {
             let mut workers = Vec::with_capacity(threads);
             for _ in 0..threads {
                 let cursor = &cursor;
                 let count = count.as_ref();
                 workers.push(sc.spawn(move || {
-                    let mut local = Vec::new();
+                    let mut local = CandidateRuns::default();
                     while Instant::now() < deadline {
                         if count.is_some_and(|n| n.load(Ordering::Relaxed) > MAX_EXPANDED) { break; }
                         let lo = cursor.fetch_add(chunk, Ordering::Relaxed);
                         if lo > end {
                             break;
                         }
-                        let before = local.len();
-                        kernel.scan(lo.max(start), (lo + chunk).min(end + 1), &mut local);
+                        let before = local.values.len();
+                        kernel.scan(lo.max(start), (lo + chunk).min(end + 1), &mut local.values);
                         if let Some(count) = count {
-                            let n = (local.len() - before) as u64;
+                            let n = (local.values.len() - before) as u64;
                             if n != 0 && count.fetch_add(n, Ordering::Relaxed) + n > MAX_EXPANDED {
-                                local.truncate(before);
+                                local.values.truncate(before);
                                 break;
                             }
                         }
+                        local.finish_range();
                     }
                     local
                 }));
             }
-            for worker in workers {
-                self.candidates.append(&mut worker.join().unwrap());
-            }
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
         });
         let reached = cursor.load(Ordering::Relaxed).max(start);
-        self.scan_ms += t0.elapsed().as_secs_f64() * 1000.0;
         if count.is_some_and(|n| n.into_inner() > MAX_EXPANDED) {
+            self.scan_ms += t0.elapsed().as_secs_f64() * 1000.0;
             eprintln!("  [seedlock] expanded opening exceeds candidate bank; retiring to public play");
             self.scan_state = None;
             self.candidates.clear();
             self.failed = true;
             return false;
         }
-        self.candidates[batch_start..].sort_unstable();
+        CandidateRuns::merge(parts, &mut self.candidates);
+        self.scan_ms += t0.elapsed().as_secs_f64() * 1000.0;
         if reached > end {
             if opening_trace() { eprintln!("  [seedlock] opening scan complete: {} candidates", self.candidates.len()); }
             self.scan_state = None;
@@ -1146,16 +1364,33 @@ impl SeedTracker {
         if !opening.matches(board) { return Err((0, Rejected("opening screen"))); }
         let hosted = self.online_auto_deck_hold();
         for (i, (step, screen)) in self.history.iter().zip(after).enumerate() {
-            if let Some(n) = hosted.filter(|_| step.possible_silent_hand_hold(&self.replay_screens[i])) {
+            let before = &self.replay_screens[i];
+            // Some hosted drinks silently tutor a card directly into the hand.
+            // Audit the completed command, including all physical alternatives.
+            let transfer = step.action < -1 && step.selects.is_empty() && screen.hand.len() > before.hand.len();
+            if let Some(n) = hosted.filter(|_| transfer || step.possible_silent_hand_hold(before)) {
                 let parent = board.clone();
-                if let Err(error) = engine_core::search::replay_hosted_command(board, step.action, n, None) {
+                let result = if transfer {
+                    // A forecast is never evidence for eliminating another seed.
+                    board.step_with_selects(step.action, Vec::new())
+                } else {
+                    engine_core::search::replay_hosted_probe(board, step.action, n)
+                };
+                if let Err(error) = result {
                     let cap = Instant::now() + SELECT_AUDIT_SLICE;
                     let until = deadline.map_or(cap, |d| d.min(cap));
-                    *board = audit_one_select(&parent, step.action, &error, screen, 8, until)
+                    *board = audit_one_select(&parent, step.action, &error, screen, if transfer { 64 } else { 8 }, until)
                         .map_err(|e| (i + 1, e))?.0;
                     continue;
                 }
                 if !board.unsupported.is_empty() { return Err((i + 1, Unproven)); }
+            } else if let Some(n) = hosted.filter(|_| step.selects.is_empty()) {
+                if let Err(err) = engine_core::search::replay_hosted_probe(board, step.action, n) {
+                    // An unclassified prompt (e.g. from a triggered effect)
+                    // cannot eliminate a deal solely because it needs a choice.
+                    let issue = if err.starts_with("SELECT_REQUIRED ") { Unproven } else { Rejected("command") };
+                    return Err((i + 1, issue));
+                }
             } else if !replay_step_resilient(board, step, hosted) {
                 return Err((i + 1, Rejected("command/Select")));
             }
@@ -1169,6 +1404,21 @@ impl SeedTracker {
         let mut board = tpl.clone();
         self.replay_public_checked_into(tpl, &mut board, seed, burn, None, deadline)?;
         Ok(board)
+    }
+
+    /// Consumes the tracker so a board reconstructed using *later* evidence
+    /// cannot advance the live policy. Used only by offline replay diagnosis.
+    pub(crate) fn diagnostic_root(mut self, prefix: usize, obs: &Value) -> Option<Engine> {
+        if self.failed || !self.is_locked() || self.history.len() < prefix { return None; }
+        let screen = ReplayScreen::read(obs)?;
+        let board = if prefix == self.history.len() {
+            self.locked_engine.take()?
+        } else {
+            self.history.truncate(prefix);
+            self.replay_screens.truncate(prefix + 1);
+            self.replay_public_checked(self.locked_seed?, self.locked_burn?, None).ok()?
+        };
+        screen.matches(&board).then_some(board)
     }
 
     fn retire_replay(&mut self) {
@@ -1281,7 +1531,7 @@ impl SeedTracker {
                     let Some(code) = code_of(face.id.as_ref()) else { ok = false; break; };
                     strip_ids[slot] = code;
                     let found = (slot..board.pools.deck.len())
-                        .find(|&pos| face.matches(board.card(board.pools.deck[pos])))
+                        .find(|&pos| face.matches(board.card(board.pools.deck[pos]), &board.master))
                         .or_else(|| allow_sup_up.then(|| {
                             (slot..board.pools.deck.len()).find(|&pos| {
                                 let card = board.card(board.pools.deck[pos]);
@@ -1355,6 +1605,9 @@ impl SeedTracker {
         let is_init_flags = &self.is_init_flags;
         let has_any_init = self.has_any_init;
         let draw_cnt = self.draw_cnt;
+        let prefix = if topup.is_none() {
+            QueuePrefix::new(deck_id_idx, is_init_flags, draw_cnt, &strips)
+        } else { None };
         let filtered: Vec<(u32, u8)> = self.candidates.par_iter().with_min_len(2048).copied().filter(|&(seed, burn)| {
             let rng = if let Some((_, j)) = jumps.iter().find(|(jb, _)| *jb == burn) {
                 j.state(seed.max(1))
@@ -1363,6 +1616,7 @@ impl SeedTracker {
                 for _ in 0..burn { advance(&mut r); }
                 r
             };
+            if let Some(prefix) = &prefix { return prefix.matches(rng); }
             let (q, n) = if let Some(tu) = topup {
                 tu.remaining_queue(rng)
             } else {
@@ -1409,11 +1663,11 @@ impl SeedTracker {
             if self.candidates.is_empty() { self.retire_replay(); return; }
         }
         let generation = self.replay_screens.len();
-        // Certifying tens of thousands of identical opening hands before a
-        // second informative screen biases the price sample toward the start
-        // of the seed interval and delays real evidence. No lock is at stake.
+        // An upgraded opening hand can be highly informative even without
+        // another draw. Filter mid-sized banks on the compact simulator first.
+        // For a very large bank wait for evidence from another command.
         let deadline = if self.candidates.len() > LARGE_REPLAY_BANK {
-            if self.history.is_empty() { return; }
+            if self.history.is_empty() && self.candidates.len() > OPENING_PASS_LIMIT { return; }
             // Once T2+ public hand evidence is available, grant a larger slice (up to 550ms)
             // so thread-detached zero-alloc replay finishes certifying large non-top-draw banks
             // (e.g. T1 DeckRandom inserts) on T2/T3 instead of dragging across 6 turns.
@@ -1481,12 +1735,17 @@ impl SeedTracker {
             };
             let sim_tpl_ref = sim_tpl.as_ref();
             let sim_screens_ref = &sim_screens;
+            // A compact pass can rule out hypotheses, never certify them.
+            // Avoid a full wire reconstruction for thousands of matching but
+            // uninformative deals. Recheck a narrowed bank below, including
+            // *every* survivor when it becomes small enough to be actionable.
+            let compact_only = end > LARGE_REPLAY_BANK && sim_tpl_ref.is_some();
             let worker = || {
-                let local_tpl = if end - start >= 64 { Some(tpl.detach_for_thread()) } else { None };
+                let local_tpl = if !compact_only && end - start >= 64 { Some(tpl.detach_for_thread()) } else { None };
                 let use_tpl = local_tpl.as_ref().unwrap_or(tpl);
                 let mut board = use_tpl.clone();
                 let mut sim_work = sim_tpl_ref.cloned();
-                let mut hits = Vec::new();
+                let mut hits = CandidateRuns::default();
                 while Instant::now() < deadline {
                     let lo = cursor.fetch_add(batch_sz, Ordering::Relaxed) as usize;
                     if lo >= end { break; }
@@ -1494,6 +1753,8 @@ impl SeedTracker {
                         let jump = jumps.iter().find(|(jb, _)| *jb == burn).map(|(_, j)| j);
                         if let (Some(tpl_s), Some(sw)) = (sim_tpl_ref, sim_work.as_mut()) {
                             sw.reset_state_from(tpl_s);
+                            // An interrupted Select may have left its queue armed.
+                            *sw.selector_mut() = Default::default();
                             let rng = if let Some(j) = jump {
                                 j.state(seed.max(1))
                             } else {
@@ -1508,16 +1769,25 @@ impl SeedTracker {
                                     continue;
                                 }
                                 let mut sim_rejected = false;
-                                for (si, (step, scr)) in self.history.iter().zip(&sim_screens_ref[1..]).enumerate() {
-                                    if (hosted.is_some() && (step.selects.is_empty() || step.possible_silent_hand_hold(&self.replay_screens[si])))
-                                        || !step.revealed_hold.is_empty()
-                                    {
-                                        break; // conservative handoff to full Engine replay
-                                    }
-                                    sw.selector_mut().auto_deck_hold_init_len = hosted;
+                                for (step, scr) in self.history.iter().zip(&sim_screens_ref[1..]) {
+                                    let held = !step.revealed_hold.is_empty();
+                                    if held && hosted.is_none() { break; }
+                                    // A response-free command usually has no Select at all.
+                                    // Try strict execution first. Any missing hosted answer
+                                    // goes through the silent-choice audit, never a rejection.
+                                    sw.selector_mut().auto_deck_hold_init_len = None;
                                     sw.selector_mut().verify_hosted_hold = false;
+                                    if hosted.is_some() && step.selects.is_empty()
+                                        && (held || step.direct_hand_hold || step.action < -1 && scr.hand.len() > sw.hand_len()) {
+                                        match scr.try_transfer(sw, step.action) {
+                                            Some(true) => continue,
+                                            Some(false) => sim_rejected = true,
+                                            None => {}
+                                        }
+                                        break;
+                                    }
                                     let step_ok = sw.step_with_selects(step.action, step.selects.clone()).is_ok();
-                                    if sw.unmodeled_len() != 0 {
+                                    if sw.unmodeled_len() != 0 || (!step_ok && hosted.is_some()) {
                                         break; // conservative handoff
                                     }
                                     if !step_ok || !scr.matches(sw) {
@@ -1530,26 +1800,28 @@ impl SeedTracker {
                                 }
                             }
                         }
-                        if !matches!(self.replay_public_checked_into(use_tpl, &mut board, seed, burn, jump, Some(deadline)), Err((_, ReplayIssue::Rejected(_)))) {
-                            hits.push((seed, burn));
+                        if compact_only || !matches!(self.replay_public_checked_into(use_tpl, &mut board, seed, burn, jump, Some(deadline)), Err((_, ReplayIssue::Rejected(_)))) {
+                            hits.values.push((seed, burn));
                         }
                     }
+                    hits.finish_range();
                 }
                 hits
             };
             let threads = (end - start).div_ceil(8).min(24);
-            let mut hits = if threads == 1 { worker() } else {
+            let parts = if threads == 1 { vec![worker()] } else {
                 std::thread::scope(|s| {
                     let workers: Vec<_> = (1..threads).map(|_| s.spawn(&worker)).collect();
-                    let mut hits = worker();
-                    for w in workers { hits.append(&mut w.join().unwrap()); }
-                    hits
+                    let mut parts = Vec::with_capacity(threads);
+                    parts.push(worker());
+                    parts.extend(workers.into_iter().map(|w| w.join().unwrap()));
+                    parts
                 })
             };
             self.replay_cursor = (cursor.into_inner() as usize).min(end);
             if self.replay_cursor == start { return; }
             if start == 0 { self.replay_pass_screens = generation; }
-            self.replay_hits.append(&mut hits);
+            CandidateRuns::merge(parts, &mut self.replay_hits);
             if self.replay_cursor < end { return; }
             // Every survivor was checked through at least the first screen of
             // this pass. On a mixed-generation pass, refresh older survivors.
@@ -1564,9 +1836,11 @@ impl SeedTracker {
             self.deal_index = None; // Index offsets referred to the preceding bank.
             self.replay_hits.clear();
             self.replay_fresh_start = 0;
-            self.candidates.sort_unstable();
+            debug_assert!(self.candidates.is_sorted());
             if self.candidates.is_empty() { self.retire_replay(); return; }
-            if self.candidates.len() == 1 { self.replay_pass_screens = 0; }
+            if self.candidates.len() == 1 || (compact_only && self.candidates.len() <= LARGE_REPLAY_BANK) {
+                self.replay_pass_screens = 0;
+            }
         }
     }
 
@@ -1577,7 +1851,7 @@ impl SeedTracker {
     pub(crate) fn finish_probe_audit(&mut self, obs: &Value, deadline: Instant) {
         while !self.failed && !self.is_locked() && Instant::now() < deadline {
             if self.scan_state.is_none() &&
-                ((self.history.is_empty() && self.candidates.len() > LARGE_REPLAY_BANK)
+                ((self.history.is_empty() && self.candidates.len() > OPENING_PASS_LIMIT)
                 || (self.replay_cursor == 0 && self.replay_pass_screens == self.replay_screens.len())) {
                 break;
             }
@@ -1603,7 +1877,10 @@ impl SeedTracker {
             let revealed_hold = if selects.is_empty() {
                 diff_added_faces(&self.prev_obs_hold_faces, &hold)
             } else { Vec::new() };
-            let step = HistoryStep { action, selects, revealed_hold };
+            let direct_hand_hold = self.online_hosted && !self.is_locked() && action >= 0 && selects.is_empty()
+                && self.replay_screens.last().and_then(|s| s.hand.get(action as usize))
+                    .is_some_and(|face| HistoryStep::hand_hold_effect(&idx.master, face));
+            let step = HistoryStep { action, selects, revealed_hold, direct_hand_hold };
             let expected = issued.filter(|c| c.action == action).map(|c| c.selects);
             if let Some(missing) = self.locked_missing_prompt.take() {
                 let cap = Instant::now() + SELECT_AUDIT_SLICE;
@@ -1642,8 +1919,17 @@ impl SeedTracker {
         });
         match engine_core::search::replay_hosted_command(&mut trial, step.action, n, expected) {
             Ok(facts) => {
+                // The server's final tie break can differ on generated copies.
+                // Reconstruct the already completed pick only when exactly one
+                // physical branch matches the whole received screen. Retire
+                // the old suffix even on a score tie.
+                let ranked = facts.ranked_hold || facts.ranked_tutor;
+                if ranked && !ReplayScreen::read(obs)?.matches(&trial) {
+                    let (actual, _) = resolve_past_select(parent, step.action, missing, obs, until)?;
+                    return Some((actual, CommandReceipt::Unmatched));
+                }
                 let receipt = if facts.matched_issued {
-                    let extended = facts.ranked_hold || facts.prompts > 1;
+                    let extended = ranked || facts.prompts > 1;
                     CommandReceipt::Implicit { prompts: if extended { facts.prompts } else { 0 } }
                 } else { CommandReceipt::Unmatched };
                 Some((trial, receipt))
@@ -1701,6 +1987,24 @@ impl SeedTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_lesson_adds_commute_only_within_their_batch() {
+        use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+        let mut tables = data!({});
+        for &table in REQUIRED_TABLES { tables[table] = data!([]); }
+        tables["ProduceCardGrowEffect"] = data!([
+            {"id":"a","effectType":"LessonAdd","value":3},
+            {"id":"b","effectType":"LessonAdd","value":30},
+            {"id":"c","effectType":"CostAdd","value":1}
+        ]);
+        let master = Master::from_pack(data!({"version":2,"tables":tables,"rules":{}})).unwrap();
+        let face = ReplayFace::read(&serde_json::json!({"id":"p","g":["a","c","a","b","a"]})).unwrap();
+        assert!(face.same_additions(["a","c","b","a","a"].into_iter(), &master));
+        for bad in [["a","c","b","b","a"], ["a","a","c","b","a"], ["b","c","a","a","a"]] {
+            assert!(!face.same_additions(bad.into_iter(), &master));
+        }
+        assert!(!face.same_additions(["a","c","a","b"].into_iter(), &master));
+    }
     use crate::policy::{open_plan::OpenPlan, ObsTracker, PimcConfig};
 
     fn session_with_route(tracker: SeedTracker, commands: Vec<RecordedCommand>, score: i32) -> ObsTracker {
@@ -1717,6 +2021,96 @@ mod tests {
         let issued = session.open_plan.issued.take();
         let receipt = session.seed_tracker.sync_obs(idx, obs, lo, 0, issued);
         session.open_plan.confirm(receipt);
+    }
+
+    #[test]
+    fn queue_prefix_matches_a_full_shuffle_and_initial_partition() {
+        let mut rng = 0x918d_a271;
+        for length in [4, 8, 16, 23, 32, 64] {
+            let ids = (0..length).map(|i| 1 + (i % 9) as u16).collect::<Vec<_>>();
+            for count in 0..=4 {
+                let flags = (0..length).map(|i| u8::from(i < count)).collect::<Vec<_>>();
+                for draw in [1, 3, 4] {
+                    for _ in 0..60 {
+                        advance(&mut rng);
+                        let (q, n, _) = queue_after_burn(rng, length, &ids, &flags, count != 0, draw);
+                        let mut strips = Vec::new();
+                        for i in (0..n).step_by(8) {
+                            let take = (n - i).min(8);
+                            let mut labels = [0; 16];
+                            labels[..take].copy_from_slice(&q[i..i + take]);
+                            strips.push((i, take, labels));
+                            let prefix = QueuePrefix::new(&ids, &flags, draw, &strips);
+                            if count > draw {
+                                assert!(prefix.is_none());
+                                continue;
+                            }
+                            let prefix = prefix.unwrap();
+                            assert!(prefix.matches(rng));
+                            let other = rng ^ 0x7ac4_52e1;
+                            let (r, _, _) = queue_after_burn(other, length, &ids, &flags, count != 0, draw);
+                            assert_eq!(prefix.matches(other), q[..i+take] == r[..i+take]);
+                            let mut false_strip = strips.clone();
+                            false_strip.last_mut().unwrap().2[take - 1] += 1;
+                            assert!(!QueuePrefix::new(&ids, &flags, draw, &false_strip).unwrap().matches(rng));
+                        }
+                    }
+                }
+            }
+        }
+        let compile = |ids: &[u16], start, take| QueuePrefix::new(ids, &[0; 5], 3, &[(start,take,[1;16])]);
+        assert!(compile(&[1;5], 1, 1).is_none());
+        assert!(compile(&[1;5], 0, 3).is_none());
+        assert!(compile(&[0;5], 0, 1).is_none());
+        assert!(compile(&[1;5], 0, 0).is_none());
+    }
+
+    #[test]
+    fn merging_candidate_ranges_preserves_duplicates_burn_order_and_resumption() {
+        // Include sparse and dense claims, empty ranges and chunks that split
+        // a sequence of equal seeds with different burn counts.
+        for width in [1usize, 2, 3, 4, 37, 256, 8192] {
+            let mut oracle = vec![(1u32, 3u8)];
+            let mut joined = oracle.clone();
+            for pass in 0..3 {
+                let mut parts: Vec<_> = (0..7).map(|_| CandidateRuns::default()).collect();
+                let mut rng = 1234;
+                for i in 0..(8192usize.div_ceil(width) + 1) {
+                    advance(&mut rng);
+                    let p = &mut parts[rng as usize % 7];
+                    if i % 5 != 1 {
+                        for value in i * width..((i + 1) * width).min(8192) {
+                            let seed = 2 + pass * 2048 + value as u32 / 4;
+                            let pair = (seed, [2, 4, 4, 9][value % 4]);
+                            oracle.push(pair);
+                            p.values.push(pair);
+                        }
+                    }
+                    p.finish_range();
+                }
+                CandidateRuns::merge(parts, &mut joined);
+                assert_eq!(oracle, joined);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_candidate_chunks_match_a_scalar_scan_on_adjacent_intervals() {
+        let kernel = Arc::new(opening::OpeningScan::new(
+            [1, 0, 0], &[0, 0], &[3, 7], &[1, 2], &[0, 0], &[1, 0], &[1], &[0],
+        ));
+        let mut tracker = SeedTracker::default();
+        let mut expected = Vec::new();
+        for (lo, hi) in [(3, 70_519), (70_519, 245_010), (u64::from(u32::MAX) - 98_000, 1 << 32)] {
+            kernel.scan(lo, hi, &mut expected);
+            tracker.scan_state = Some(Turn1ScanState {
+                next_seed: lo, end_seed: hi - 1, kernel: Arc::clone(&kernel),
+            });
+            assert!(!tracker.advance_turn1_scan(Instant::now()));
+            assert_eq!(tracker.scan_state.as_ref().unwrap().next_seed, lo);
+            assert!(tracker.advance_turn1_scan(Instant::now() + Duration::from_secs(5)));
+            assert_eq!(tracker.candidates, expected);
+        }
     }
 
     #[test]
@@ -1796,6 +2190,15 @@ mod tests {
         wrong["hand"][0]["g"] = json!(["unobserved-growth"]);
         contradicted.sync_obs(&idx, &wrong, &lo, 500, None);
         assert!(contradicted.failed && !contradicted.is_locked());
+        let mut different = active.clone();
+        let mut alternate = crate::judge::LocalJudge::new(&idx, &problem, 25).unwrap();
+        alternate.step(&play).unwrap();
+        alternate.step(&json!(["select",[other]])).unwrap();
+        let different_screen = alternate.public_obs();
+        let planned = RecordedCommand { action: 0, selects: vec![vec![pick]] };
+        let receipt = different.sync_obs(&idx, &different_screen, &lo, 500, Some(planned));
+        assert!(matches!(receipt, CommandReceipt::Unmatched));
+        assert_eq!(different.locked_engine.as_ref().unwrap().pools.hand, explicit.locked_engine.as_ref().unwrap().pools.hand);
         for tracker in [&mut active, &mut bank] {
             tracker.sync_obs(&idx, &next, &lo, 500, None);
             assert_eq!(tracker.locked_seed, Some(25));
@@ -1874,6 +2277,7 @@ mod tests {
                 stage:String::new(), turns:9, seeds:Vec::new(), loadout:lo.clone(), raw:Value::Null };
             let mut judge = crate::judge::LocalJudge::new(&idx, &p, 25).unwrap();
             let before = judge.public_obs();
+            let parent = judge.engine_ref().clone();
             let mut tracker = SeedTracker { online_hosted:true, ..Default::default() };
             tracker.setup_turn1_scan(&idx, &before, &lo);
             tracker.scan_state = None;
@@ -1887,6 +2291,19 @@ mod tests {
             judge.step(&json!(["select",[1]])).unwrap(); // only the judge gets the choice
             let after = judge.public_obs();
             assert_eq!(after["hold"].as_array().unwrap().len(), 1, "this case requires a still-visible held card");
+            let held = extract_pool_faces(&after, "hold");
+            let mut previous = ReplayScreen::read(&before).unwrap();
+            // A turn-end support upgrade may expire after the selection.
+            for face in &mut previous.hand { face.up += 1; }
+            assert!(HistoryStep::hand_hold_effect(&idx.master, &ReplayScreen::read(&before).unwrap().hand[0]));
+            let step = HistoryStep { action:0, selects:Vec::new(), revealed_hold:held, direct_hand_hold:false };
+            assert!(step.possible_silent_hand_hold(&previous));
+            let released = HistoryStep { revealed_hold: Vec::new(), direct_hand_hold:true, ..step };
+            assert!(released.possible_silent_hand_hold(&previous));
+            let mut sim = ReplaySim::try_from_engine_with(&parent,
+                engine_core::sim::NoopObserver, Default::default()).unwrap();
+            let screen = SimScreenCheck::from_screen(&ReplayScreen::read(&after).unwrap());
+            assert_eq!(screen.try_transfer(&mut sim, 0), (!twins).then_some(true));
             tracker.sync_obs(&idx, &after, &lo, 0, None);
             assert!(!tracker.is_locked());
             tracker.finish_probe_audit(&after, Instant::now() + Duration::from_secs(1));
@@ -1900,6 +2317,10 @@ mod tests {
                 let actual = judge.engine_ref();
                 assert_eq!(tracker.locked_seed, Some(25));
                 assert_eq!(proven.rng, actual.rng);
+                let original = tracker.clone().diagnostic_root(0, &before).unwrap();
+                assert_eq!(original.rng, parent.rng);
+                assert!(tracker.clone().diagnostic_root(1, &before).is_none());
+                assert!(tracker.clone().diagnostic_root(2, &after).is_none());
                 // Arena handles are local to each constructor. With distinct
                 // cards, face order identifies the exact next draws and held card.
                 for (a, b) in [(&proven.pools.hold,&actual.pools.hold), (&proven.pools.deck,&actual.pools.deck),
@@ -1954,6 +2375,12 @@ mod tests {
             if explicit { session.record_action(&prompt, &answer); }
             judge.step(&answer).unwrap();
             let next = judge.public_obs();
+            let compact = ReplaySim::try_from_engine_with(&parent,
+                engine_core::sim::NoopObserver, Default::default()).unwrap();
+            let mut screen = SimScreenCheck::from_screen(&ReplayScreen::read(&next).unwrap());
+            assert_eq!(screen.try_transfer(&mut compact.clone(), -2), (!ambiguous).then_some(true));
+            screen.counters[0] += 1;
+            assert_eq!(screen.try_transfer(&mut compact.clone(), -2), Some(false));
             settle(&mut session, &idx, &next, &lo);
             let tracker = &session.seed_tracker;
             if ambiguous {
@@ -1989,6 +2416,105 @@ mod tests {
         assert!(picks.forced && !picks.ranked_hold);
         assert_eq!(one.pools.hand.last(), Some(&physical));
     }
+
+    #[test]
+    fn pondered_routes_require_the_actual_receipt_legal_menu_and_terminal_price() {
+        use engine_core::{data, master_pack::REQUIRED_TABLES, search::route::RouteResult, Master};
+        use serde_json::json;
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES { tables[name] = data!([]); }
+        tables["ProduceDrink"] = data!([{"id":"water"}, {"id":"gain","produceDrinkEffectIds":["score"]}]);
+        tables["ProduceExamEffect"] = data!([{"id":"score","effectType":"ExamAggressive","effectValue1":75,"effectCount":1}]);
+        let idx = BenchMasterIndex::build(Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap()));
+        let lo = json!({"deck_cards":[],"drink_ids":["water","gain"],"parameters":[300,200,100]});
+        let problem = crate::problem::BenchProblem { id:String::new(), name:String::new(), core:false, plan:"PLAN1".into(),
+            stage:String::new(), turns:3, seeds:Vec::new(), loadout:lo.clone(), raw:Value::Null };
+        let mut judge = crate::judge::LocalJudge::new(&idx, &problem, 25).unwrap();
+        let before = judge.public_obs();
+        let root = judge.engine_ref().clone();
+        let cmd = |action| RecordedCommand { action, selects:Vec::new() };
+        let route = |actions: &[i32], score| RouteResult {
+            commands: actions.iter().map(|&a| cmd(a)).collect(), score, rollouts:1, exhaustive:false,
+        };
+        let cfg = PimcConfig { mode:"seedlock-fast".into(), threads:1, ..Default::default() };
+        let mut session = ObsTracker::default();
+        session.seed_tracker = SeedTracker { initialized:true, online_hosted:true, deck_len:3,
+            locked_seed:Some(25), locked_burn:Some(7), lock_turn:Some(1),
+            replay_screens:vec![ReplayScreen::read(&before).unwrap()], locked_engine:Some(root),
+            ..Default::default() };
+        session.open_plan = OpenPlan::new(route(&[-2,-1,-1,-1], 0), 1);
+        assert!(session.ponder_job(&cfg, 20, 3).is_none());
+        let first = session.decide_open(&before, before["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now()).unwrap();
+        session.record_action(&before, &first.action);
+        judge.step(&first.action).unwrap();
+        let next = judge.public_obs();
+        assert!(session.ponder_job(&cfg, 0, 3).is_none());
+        assert!(session.ponder_job(&cfg, 20, 3).is_some());
+        let mut waiting = session.clone();
+        waiting.seed_tracker.locked_missing_prompt = Some("SELECT_REQUIRED".into());
+        assert!(waiting.ponder_job(&cfg, 20, 3).is_none());
+        let line = [-3,-1,-1,-1];
+        let price = engine_core::search::route::replay_route_score(judge.engine_ref(), &route(&line, 0).commands, Some(3)).unwrap();
+        assert!(price > 0);
+        // A tied vote never substitutes its own commands. Only suppress
+        // further background jobs if the original suffix still checks out.
+        for fault in ["none", "no-vote", "price", "parent", "observation", "correction"] {
+            let mut t = session.clone();
+            let old_score = price + i32::from(fault == "price");
+            let parent = if fault == "parent" { -1 } else { -2 };
+            t.open_plan = OpenPlan::new(route(&line, old_score), 1);
+            t.open_plan.issued = Some(cmd(parent));
+            t.open_plan.offer(route(&[-1, -3, -1, -1], old_score), fault != "no-vote");
+            settle(&mut t, &idx, &next, &lo);
+            if fault == "correction" { t.open_plan.invalidate_price(); }
+            let mut obs = next.clone();
+            if fault == "observation" { obs["num"]["block"] = json!(-1); }
+            let d = t.decide_open(&obs, next["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now());
+            if fault != "none" {
+                assert!(d.is_none_or(|d| d.meta["ponderPaused"] != true), "{fault}");
+                continue;
+            }
+            let d = d.unwrap();
+            assert_eq!(d.action, json!(["drink",0]));
+            assert_eq!(d.meta["ponderPaused"], true);
+            assert_eq!(d.meta["provenOptimal"], false);
+            assert_ne!(d.meta["independentAgreement"], true);
+            t.record_action(&obs, &d.action);
+            assert!(!t.skipped_ponder(0));
+            assert!(t.skipped_ponder(30));
+            assert!(t.ponder_job(&cfg, 30, 1).is_none());
+            t.open_plan.invalidate_price();
+            assert!(!t.skipped_ponder(30));
+            assert!(t.ponder_job(&cfg, 30, 1).is_some());
+        }
+        for fault in ["none","menu","observation","price","parent","truncated","correction"] {
+            let mut t = session.clone();
+            let mut obs = next.clone();
+            let mut legal = next["legal"].as_array().unwrap().clone();
+            let mut trial = route(&line, price);
+            match fault {
+                "menu" => legal.retain(|a| a[0] != "drink"),
+                "observation" => obs["num"]["block"] = json!(-1),
+                "price" => trial.score += 1,
+                "parent" => t.open_plan.issued.as_mut().unwrap().action = 0,
+                "truncated" => { trial.commands.pop(); }
+                _ => (),
+            }
+            t.open_plan.offer(trial, true);
+            settle(&mut t, &idx, &next, &lo);
+            if fault == "correction" { t.open_plan.invalidate_price(); }
+            let d = t.decide_open(&obs, &legal, 0, &cfg, &mut 1, Instant::now());
+            if fault == "none" {
+                let received = d.unwrap();
+                assert_eq!(received.action, json!(["drink",0]));
+                assert_eq!(received.meta["ponderImproved"], true);
+                assert_eq!(received.meta["planScore"], price);
+            } else {
+                assert!(d.is_none_or(|choice| choice.action == json!(["end"])), "{fault}");
+            }
+        }
+    }
+
 
     #[test]
     fn corrected_route_reprices_only_a_complete_legal_consumed_suffix() {

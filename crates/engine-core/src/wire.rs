@@ -956,11 +956,14 @@ pub(crate) fn exec_replay_hosted_via_sim(
     action: i32,
     initial_deck_len: usize,
     issued: Option<Vec<Vec<usize>>>,
+    audit_hand: bool,
 ) -> R<crate::search::HostedPicks> {
     if action < -1 && (-2_i64 - action as i64) as usize >= e.drinks.len() {
         return Err("invalid drink slot".into());
     }
-    let sel = WireSelectMode::SilentHosted(SilentHostedSelect::new(initial_deck_len, issued));
+    let mut driver = SilentHostedSelect::new(initial_deck_len, issued);
+    driver.audit_hand = audit_hand;
+    let sel = WireSelectMode::SilentHosted(driver);
     e.transition(sel, |sim| {
         match step_action(sim, action) {
             Ok(()) | Err(FastErr::ScoreLimit) => (),
@@ -2175,7 +2178,7 @@ mod tests {
         let expected = Cell::array(root.pools.deck.iter().map(|&c| root.card(c).to_cell()).collect());
         for error in [
             missing.apply_command(&prompt).unwrap_err(),
-            exec_replay_hosted_via_sim(&mut root.clone(), 1, root.pools.deck.len(), None).unwrap_err(),
+            exec_replay_hosted_via_sim(&mut root.clone(), 1, root.pools.deck.len(), None, false).unwrap_err(),
         ] {
             let menu: Cell = serde_json::from_str(error.strip_prefix("SELECT_REQUIRED ").unwrap()).unwrap();
             assert_eq!(menu["candidates"], expected);

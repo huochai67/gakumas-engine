@@ -135,7 +135,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let opening = (e.flags & ENC_IS_OPENING) != 0;
             return self.check_clause_span(start..start + def.clauses_len as usize,
                 |core, k| if opening { core.round.opening_enchant_clauses[k] } else { core.fm().clauses[k] },
-                evt.has_gate.then_some(&evt.gate), false);
+                evt.has_gate.then_some(&evt.gate), false, false);
         }
         Ok(true)
     }

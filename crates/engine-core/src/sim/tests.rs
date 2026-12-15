@@ -22,6 +22,29 @@ fn make_master(tables: Cell, rules: Cell) -> Arc<Master> {
     Arc::new(Master::from_pack(data!({"version": 2, "rules": rules, "tables": tables})).unwrap())
 }
 
+#[test]
+fn opening_deal_matches_partition_with_inline_and_overflow_pools() {
+    let mut tables = empty_tables();
+    tables["ProduceCard"] = data!([{"id":"a","isInitial":true},{"id":"b"}]);
+    let master = make_master(tables, data!({}));
+    for size in [1, 5, MAX_CARDS, MAX_CARDS + 17] {
+        let mut e = Engine::empty(master.clone(), &mut data!({}));
+        e.draw_per_turn = 3;
+        for i in 0..size {
+            let c = e.add_card(data!({"id": if i % 3 == 0 { "b" } else { "a" }}));
+            e.pools.deck.push(c);
+        }
+        let mut sim = FastEngine::try_from_engine(&e).unwrap();
+        sim.fire_opening_audition_entry().unwrap();
+        let expected: Vec<_> = (0..size).rev().filter(|i| i % 3 != 0)
+            .chain((0..size).filter(|i| i % 3 == 0)).collect();
+        assert_eq!(sim.hand_len(), size.min(3));
+        let actual: Vec<_> = (0..=1).flat_map(|pi| (0..sim.pool_len(pi))
+            .map(|i| sim.pool_card_at(pi, i) as usize).collect::<Vec<_>>()).collect();
+        assert_eq!(actual, expected);
+    }
+}
+
 fn replay_and_verify_cell(root: &Engine, sol: &Cell, root_filter: Option<&[i32]>) {
     let acts = crate::arr(&sol["actions"]);
     let sels = crate::arr(&sol["selects"]);
@@ -1501,6 +1524,28 @@ fn p4_wire_facade_lossless_residual_and_snapshot_keys() {
 // Behavioral rule regression tests migrated from retired turn/effects/gauges/growth modules
 // (all executing exclusively on SimCore!)
 // ============================================================================
+
+#[test]
+fn hosted_turn_progress_gate_waits_for_completed_turns_only_in_manual_play() {
+    let mut tables = empty_tables();
+    tables["ProduceCard"] = data!([{"id":"support","playProduceExamTriggerId":"after-two"}]);
+    tables["ProduceExamTrigger"] = data!([{"id":"after-two",
+        "fieldStatusTypes":["ProduceExamFieldStatusType_TurnProgressUp"],"fieldStatusValues":[2]}]);
+    let master = Arc::new(Master::from_pack(data!({"version":2,"rules":{},"tables":tables})).unwrap());
+    for hosted in [false, true] {
+        for turn in 1..=3 {
+            let mut e = Engine::new(Arc::clone(&master), data!({
+                "hostedAudition":hosted,"skipInitialTurnStart":true,"stamina":20,"maxStamina":20,
+                "startTurn":turn,"limitTurn":5,"initialHand":[{"id":"support"}]
+            })).unwrap();
+            let allowed = turn >= if hosted { 3 } else { 2 };
+            assert_eq!(e.can_play_card(0).unwrap(), allowed);
+            let mut forced = e.clone();
+            forced.play_card_forced_test(0).unwrap();
+            assert_eq!(e.step(0).is_ok(), allowed);
+        }
+    }
+}
 
 #[test]
 fn hosted_manual_wallet_admission_matches_payment_not_a_clamped_debit() {

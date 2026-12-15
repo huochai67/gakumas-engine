@@ -138,6 +138,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let f = self.fm().forms[fc.form_idx as usize];
         Some((h, f.id_hash, fc.up, fc.cust_count, f.flags))
     }
+    /// Public part of a held card's identity for the replay prefilter.
+    #[inline]
+    pub fn held_card_face(&self, slot: usize) -> Option<(u64, i32)> {
+        if slot >= self.hold_len() { return None; }
+        let card = self.card_ref(self.pool_card_at(4, slot));
+        Some((self.fm().forms[card.form_idx as usize].id_hash, i32::from(card.up)))
+    }
     #[inline(always)]
     pub(crate) fn drink_id_hash(&self, slot: usize) -> u64 {
         self.round.drink_hash(slot)
@@ -212,6 +219,46 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         r
     }
+    /// Inspect direct card effects without re-parsing strings at each move.
+    pub(crate) fn visit_play_effects(&self, h: u16, mut visit: impl FnMut(FastEffect)) {
+        let fm = self.fm();
+        let form = fm.forms[self.card_ref(h).form_idx as usize];
+        let start = form.plays_start as usize;
+        for link in &fm.play_links[start..start + form.plays_len as usize] {
+            if link.effect_idx != NONE16 {
+                visit(self.get_effect(link.effect_idx).0);
+            }
+        }
+    }
+
+    pub(crate) fn extra_turn_drink(&self, slot: usize) -> bool {
+        if slot >= self.drinks_len() { return false; }
+        let (start, len) = self.round.drink_span(slot);
+        self.fm().drink_effect_ids[start as usize..start as usize + len as usize].iter()
+            .any(|&idx| idx != NONE16 && self.get_effect(idx).0.op == EffectOp::ExamExtraTurn)
+    }
+
+    /// A late review conversion can read the entire consumption history.
+    /// Check actual effects in the live pools, independent of benchmark tags.
+    pub(crate) fn has_review_conversion(&self) -> bool {
+        let fm = self.fm();
+        for pool in [0, 1, 2, 4] {
+            for i in 0..self.pool_len(pool) {
+                let card = self.card_ref(self.pool_card_at(pool, i));
+                let form = fm.forms[card.form_idx as usize];
+                let start = form.plays_start as usize;
+                for link in &fm.play_links[start..start + form.plays_len as usize] {
+                    if link.effect_idx != NONE16 && matches!(self.get_effect(link.effect_idx).0.op,
+                        EffectOp::ExamReviewDependReviewConsumptionSum | EffectOp::ExamLessonDependExamReview)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Diversity bucket for the Open-GNRPA setup bank.
     pub(crate) fn waypoints_niche(&self) -> u64 {
         fn band(n: i32) -> u32 {
@@ -292,8 +339,11 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             self.fire_phase(PhaseKind::ExamStartExam, EVT_NONE)?;
             let count = self.st.draw_per_turn.max(1) as usize;
             let deck_len = self.deck_len();
-            let mut initials: Vec<u16> = Vec::with_capacity(deck_len);
-            let mut rest: Vec<u16> = Vec::with_capacity(deck_len);
+            // Seed recovery can deal the same template millions of times.
+            // Keep both partitions inline on ordinary boards, including the
+            // ordered hand slice passed to the support-card roll.
+            let mut order = SmallU16::new();
+            let mut rest = SmallU16::new();
             for i in 0..deck_len {
                 let c = self.pool_card_at(1, i);
                 let fc = self.card_ref(c);
@@ -301,20 +351,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 let is_init = (form.flags & FORM_IS_INITIAL) != 0
                     || (fc.flags & CARD_INITIAL_GROW) != 0;
                 if is_init {
-                    initials.push(c);
+                    order.push(c);
                 } else {
                     rest.push(c);
                 }
             }
-            initials.reverse();
-            let take_init = initials.len().min(count);
-            let fill = (count - take_init).min(rest.len());
-            let mut hand = Vec::with_capacity(take_init + fill);
-            hand.extend_from_slice(&initials[..take_init]);
-            hand.extend_from_slice(&rest[..fill]);
-            let mut new_deck = Vec::with_capacity(initials.len() - take_init + rest.len() - fill);
-            new_deck.extend_from_slice(&initials[take_init..]);
-            new_deck.extend_from_slice(&rest[fill..]);
+            order.as_mut_slice().reverse();
+            for &c in rest.as_slice() { order.push(c); }
+            let (hand, new_deck) = order.as_slice().split_at(count.min(deck_len));
             if self.has_pool_overflow()
                 || hand.len() > self.st.hand.len()
                 || new_deck.len() > self.st.deck.len()
@@ -323,8 +367,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             {
                 self.promote_pools_to_overflow();
                 let p = self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap();
-                p.hand = hand.clone();
-                p.deck = new_deck;
+                p.hand.clear();
+                p.hand.extend_from_slice(hand);
+                p.deck.clear();
+                p.deck.extend_from_slice(new_deck);
             } else {
                 for (i, &c) in hand.iter().enumerate() {
                     self.st.hand[i] = c as u8;
@@ -336,13 +382,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.st.deck_len = new_deck.len() as u8;
             }
             if !hand.is_empty() && !self.round.supports.is_empty() {
-                self.check_support_upgrades(&hand)?;
+                self.check_support_upgrades(hand)?;
             }
             if self.round.hosted_audition {
                 self.tick_phase(PhaseKind::StartPlay, EVT_NONE)?;
             }
             // Fire ExamStartTurn / ExamTurnTimer / StartExamPlay in registration order (matching Engine::fire_phase_enchants).
-            let mut opening_cands: Vec<u16> = Vec::new();
+            let mut opening_cands = SmallU16::new();
             let ne = self.enchant_count();
             for i in 0..ne {
                 let ph = self.enchant_ref(i).phase;
@@ -359,8 +405,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     opening_cands.push(i as u16);
                 }
             }
-            if !opening_cands.is_empty() {
-                self.activate_batch(&opening_cands, true)?;
+            if !opening_cands.as_slice().is_empty() {
+                self.activate_batch(opening_cands.as_slice(), true)?;
             }
             Ok(())
         })();

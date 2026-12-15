@@ -49,11 +49,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     pub(super) fn check_clauses(&mut self, clauses: &[FastClause], gate: Option<&FastGate>, use_effect_gate: bool) -> FR<bool> {
-        self.check_clause_span(0..clauses.len(), |_, k| clauses[k], gate, use_effect_gate)
+        self.check_clause_span(0..clauses.len(), |_, k| clauses[k], gate, use_effect_gate, false)
     }
 
     pub(super) fn check_clause_span(&mut self, span: std::ops::Range<usize>,
         read_clause: impl Fn(&Self, usize) -> FastClause, gate: Option<&FastGate>, use_effect_gate: bool,
+        completed_turns: bool,
     ) -> FR<bool> {
         for k in span {
             let cl = read_clause(self, k);
@@ -123,7 +124,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 ClauseKind::ParameterBuffMultiplePerTurnUp => {
                     gate.map_or_else(|| self.layer_turns(StatusKind::parameterBuffPerTurn), |g| g.parameter_buff_per_turn) as f64
                 }
-                ClauseKind::TurnProgressUp => self.st.turn as f64,
+                // Hosted manual card gates count completed turns. For
+                // example a threshold of two is first playable on T3.
+                ClauseKind::TurnProgressUp => f64::from(self.st.turn) - f64::from(u8::from(completed_turns)),
                 ClauseKind::RemainingTurn => {
                     let limit = if (self.st.in_turn_start || self.st.in_turn_start_seq) && self.st.turn_start_limit_turn >= 0 {
                         self.st.turn_start_limit_turn as i32
@@ -183,17 +186,23 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         if tidx == NONE16 {
             return Ok(true);
         }
-        self.check_trigger_idx_slow(tidx, gate)
+        self.check_trigger_idx_slow(tidx, gate, false)
     }
 
-    pub(super) fn check_trigger_idx_slow(&mut self, tidx: u16, gate: Option<&FastGate>) -> FR<bool> {
+    #[inline]
+    pub(super) fn check_play_trigger(&mut self, tidx: u16) -> FR<bool> {
+        if tidx == NONE16 { return Ok(true); }
+        self.check_trigger_idx_slow(tidx, None, self.round.hosted_audition)
+    }
+
+    fn check_trigger_idx_slow(&mut self, tidx: u16, gate: Option<&FastGate>, completed_turns: bool) -> FR<bool> {
         let fm = self.fm();
         let tr = fm.triggers[tidx as usize];
         if tr.clauses_len == 0 {
             return Ok(true);
         }
         let s = tr.clauses_start as usize;
-        self.check_clause_span(s..s + tr.clauses_len as usize, |core, k| core.fm().clauses[k], gate, true)
+        self.check_clause_span(s..s + tr.clauses_len as usize, |core, k| core.fm().clauses[k], gate, true, completed_turns)
     }
 
     // ------------------------------------------------------------------
@@ -865,7 +874,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             if !self.can_pay(&stats, req) {
                 return Ok(false);
             }
-            self.check_trigger_idx(tidx, None)
+            self.check_play_trigger(tidx)
         })()
         .unwrap_or(false);
         self.st.rng = saved_rng;

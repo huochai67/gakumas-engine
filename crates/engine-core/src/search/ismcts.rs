@@ -155,25 +155,18 @@ impl<'a> WorldBatch<'a> {
     }
 }
 
-/// FastEngine has no Select hook. Hosted games need the live selector to
-/// distinguish silent Deck/DeckGrave holds from interactive Select menus.
+/// Seed mode always uses the live Select driver, even in local evaluation.
+/// Screen retains its independent rollout implementation.
 fn search_world(
     board: &FastEngine,
     deadline: Instant,
     inner: usize,
     seed: u32,
     actions: &[i32],
-    hosted: Option<usize>,
+    vote_rounds: Option<usize>,
 ) -> (i32, i32, u64, u64) {
-    if hosted.is_some() {
-        if Instant::now() >= deadline {
-            return (i32::MIN, -1, 0, 0);
-        }
-        let live = board.clone_with_selector(live_selector(true));
-        let (line, stats) = search_world_gnrpa_cfg::<false>(
-            &live, seed, deadline, 2, inner, 1.0, Some(actions), None,
-        );
-        (line.rank.score, line.first_action, stats.rollouts, stats.steps)
+    if let Some(limit) = vote_rounds {
+        route::anytime::vote(board, deadline, seed, actions, limit)
     } else {
         gnrpa_solve_fast_deadline(board, deadline, 2, inner, seed, Some(actions))
             .map_or((i32::MIN, -1, 0, 0), |(rank, act, r, st)| (rank.score, act, r, st))
@@ -390,6 +383,11 @@ fn solve_core(
     let base_budget_ms = if prelock.is_some() { budget_ms } else { budget_ms.max(40) };
     let workers = threads.clamp(1, 24);
     let rem_turns = (base.limit_turn - base.turn).max(0);
+    // A short pre-lock comparison uses at most 10² + 10² + 16² samples
+    // per job, under the existing deadline. This limits how much more work
+    // a cheap action or fast core can do and saves time for the first plan.
+    // Apply the same ceiling in both stages. Screen uses a separate solver.
+    let vote_rounds = prelock.map(|_| if base_budget_ms <= 90 { 3 } else { usize::MAX });
     let hosted = prelock.and_then(|p| p.hosted);
     let mut rng = if seed == 0 { 0x9e37_79b9 } else { seed };
     let proposals = prelock.map(|p| p.candidates).unwrap_or_default();
@@ -455,8 +453,13 @@ fn solve_core(
     let option_ln = if prelock.is_some() {
         let max_draw = actions.iter().filter(|&&a| a >= 0)
             .map(|&a| super::card_draw_amount(base, a as usize)).max();
+        let short = route::anytime::opening_multipliers(root_sim);
         actions.iter().map(|&a| {
-            super::prelock_multiplier(base, a, max_draw.is_some(), max_draw.unwrap_or(0)).ln()
+            if (0..64).contains(&a) && short & (1 << a) != 0 {
+                0.86_f64.ln()
+            } else {
+                super::prelock_multiplier(base, a, max_draw.is_some(), max_draw.unwrap_or(0)).ln()
+            }
         }).collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -490,7 +493,7 @@ fn solve_core(
         let s1_res = bounded_world_map(s1.boards.len(), workers, |wi| {
             let _hold = AutoDeckHoldGuard::set(hosted);
             let world_dl = (Instant::now() + world_slice).min(stage1_dl);
-            search_world(&s1.boards[wi], world_dl, 14, s1.seeds[wi] ^ 0x2468_ace0, &actions, hosted)
+            search_world(&s1.boards[wi], world_dl, 14, s1.seeds[wi] ^ 0x2468_ace0, &actions, vote_rounds)
         });
 
         let mut votes = vec![0u32; na];
@@ -692,7 +695,7 @@ fn solve_core(
                     let seed = worlds_ref.seeds[wi] ^ 0x55aa_33cc;
                     let act = fin_ref[fi];
                     let j_dl = (now + per_job).min(track1_dl);
-                    let search = || search_world(w, j_dl, 16, seed, &[act], hosted);
+                    let search = || search_world(w, j_dl, 16, seed, &[act], vote_rounds);
                     let (sc, r, s) = if rem_turns == 0 {
                         let (line, st, proven) = endgame::fixed_before_sim(w, 20_000, j_dl, Some(&[act]));
                         if proven && line.rank.score > i32::MIN {
@@ -1206,6 +1209,22 @@ mod tests {
             }
             assert_eq!(mode, "ismcts-exact-belief");
         }
+    }
+
+    #[test]
+    fn short_prelock_votes_bound_work_without_extending_the_deadline() {
+        let b = last_turn_draw_board(false);
+        let sim = FastEngine::try_from_engine(&b).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        for actions in [&[-1, -2][..], &[-1], &[-2]] {
+            let run = || search_world(&sim, until, 16, 7, actions, Some(3));
+            let result = run();
+            assert_eq!(result.2, 10 * 10 + 10 * 10 + 16 * 16);
+            assert!(result.0 >= 0 && actions.contains(&result.1));
+            assert_eq!(result, run());
+        }
+        let expired = search_world(&sim, Instant::now(), 16, 7, &[-1, -2], Some(3));
+        assert_eq!(expired, (i32::MIN, -1, 0, 0));
     }
 
     #[test]

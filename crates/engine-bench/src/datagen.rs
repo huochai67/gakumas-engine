@@ -697,6 +697,18 @@ pub fn generate_training_dataset(
     cfg: &GenDataConfig,
     out_path: &Path,
 ) -> R<(u64, usize)> {
+    generate_training_dataset_from(idx, problems, cfg, out_path, 0)
+}
+
+/// Generate a disjoint range of local teacher games while retaining the
+/// standard non-core filter and deterministic per-problem training tape.
+pub fn generate_training_dataset_from(
+    idx: &BenchMasterIndex,
+    problems: &[BenchProblem],
+    cfg: &GenDataConfig,
+    out_path: &Path,
+    offset: usize,
+) -> R<(u64, usize)> {
     let t0 = Instant::now();
     let vocab = Arc::new(NnVocab::from_master(&idx.master));
     let filtered: Vec<&BenchProblem> = problems
@@ -711,13 +723,18 @@ pub fn generate_training_dataset(
     let extra_noisy = ((cfg.seeds_per_problem as f32) * cfg.include_suboptimal_value_ratio)
         .round()
         .max(0.0) as usize;
+    if cfg.seeds_per_problem == 0 || offset.checked_add(cfg.seeds_per_problem.max(extra_noisy))
+        .is_none_or(|n| n > u32::MAX as usize)
+    {
+        return Err("need a positive training count and an offset within the u32 seed tape".into());
+    }
     for (pi, p) in filtered.iter().enumerate() {
         for slot in 0..cfg.seeds_per_problem {
-            let sd = deterministic_train_seed(&p.id, slot, 0x1111_2222);
+            let sd = deterministic_train_seed(&p.id, offset + slot, 0x1111_2222);
             tasks.push((pi, sd, cfg.oracle_budget_ms, 1.0));
         }
         for slot in 0..extra_noisy {
-            let sd = deterministic_train_seed(&p.id, slot, 0x9999_aaaa);
+            let sd = deterministic_train_seed(&p.id, offset + slot, 0x9999_aaaa);
             // Very short 15ms noisy trajectory: teaches Value head suboptimal states (pol_weight=0.0).
             tasks.push((pi, sd, 15, 0.0));
         }

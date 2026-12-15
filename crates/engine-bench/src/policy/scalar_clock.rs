@@ -3,7 +3,7 @@
 use engine_core::{Engine, Status};
 
 pub(super) fn uses_boundaries(kind: &str) -> bool {
-    matches!(kind, "parameterBuffPerTurn" | "staminaConsumptionAdd" | "staminaConsumptionDown")
+    matches!(kind, "parameterBuffPerTurn" | "staminaConsumptionAdd" | "staminaConsumptionDown" | "blockRestriction")
 }
 
 pub(super) fn boundaries(st: &Status, turn: i32) -> i32 {
@@ -69,6 +69,17 @@ mod tests {
         for b in [&mut locked, &mut expected] { b.tick_statuses(); b.turn += 1; }
         assert_eq!(turns(&locked, kind, true), 5);
         assert!(!correct_public_gauges(&mut locked, &expected, true));
+        // A two-turn block restriction granted by a manual card shows
+        // three upcoming boundaries on UIObs v2, including this turn end.
+        let mut blocked = blank.clone();
+        let restriction = "blockRestriction";
+        blocked.apply_status_enchant("manual", 1, 2, restriction, &Cell::Null).unwrap();
+        assert_eq!(turns(&blocked, restriction, false), 2);
+        assert_eq!(turns(&blocked, restriction, true), 3);
+        assert_eq!(decode(3, 6, restriction, Some(&blocked)), (2, 6, false));
+        blocked.tick_statuses();
+        blocked.turn += 1;
+        assert_eq!(turns(&blocked, restriction, true), 2);
         let mut item = blank;
         item.apply_status_enchant("cost", 1, 2, "staminaConsumptionAdd", &data!({"itemGrant":true})).unwrap();
         assert_eq!(decode(2, 6, "staminaConsumptionAdd", Some(&item)), (2, 6, true));

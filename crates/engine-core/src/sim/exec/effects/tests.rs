@@ -20,6 +20,38 @@ fn opening() -> Cell {
 }
 
 #[test]
+fn concentration_layers_that_expire_together_keep_the_judges_rounding_order() {
+    let master = master(tables());
+    let kind = StatusKind::lessonBuffMultiple;
+    for hosted in [false, true] {
+        // Match two distinct durations, then let the older row tick down.
+        // All three products are exact integers in decimal arithmetic.
+        for (old, new, push, native, online) in [
+            (200, 50, 50, 183, 182),
+            (500, 100, 50, 231, 232),
+            (200, 200, 0, 197, 197),
+        ] {
+            let mut opts = opening();
+            opts["hostedAudition"] = data!(hosted);
+            let mut sim = FastEngine::from_opening_cell(master.clone(), opts).unwrap();
+            sim.st.concentration = 140;
+            sim.apply_status(kind, old, 2, 0, 0, 0, NONE16).unwrap();
+            sim.st.turn += 1;
+            sim.apply_status(kind, new, 1, 0, 0, 0, NONE16).unwrap();
+            sim.tick_statuses();
+            if push != 0 {
+                sim.apply_status(kind, push, 1, 0, 0, 0, NONE16).unwrap();
+            }
+            assert_eq!(sim.layer_count(), 2);
+            let rows = (sim.layer_ref(0).value, sim.layer_ref(1).value);
+            assert_eq!(rows, if hosted { (old + push, new) } else { (old, new + push) });
+            let gain = sim.calc_add_param(0, ParamOpts::default());
+            assert_eq!(gain, if hosted { online } else { native }, "hosted={hosted}, rows={rows:?}");
+        }
+    }
+}
+
+#[test]
 fn unresolved_children_report_in_execution_order_in_master_and_inline_chains() {
     for (op, phase, delay) in [("ExamChainEffect", None, 0), ("ExamEffectTimer", Some(0), 40_003), ("ExamEffectTimerEndTurn", Some(1), 1)] {
         let root = data!({"id":"parent","effectType":op,"effectValue1":1,"effectTurn":40_003,
@@ -229,6 +261,33 @@ fn due_timer_batch_finishes_neighboring_effects_before_score_limit() {
         core.apply_effect_idx(m.effect_index("timer").unwrap() as u16, NONE16).unwrap();
         assert_eq!(core.fire_scheduled(1), Err(FastErr::ScoreLimit));
         assert_eq!((core.score_of(), core.st.block), (10, 3 * blocks as i32));
+    }
+}
+
+#[test]
+fn single_pick_matches_ranked_shuffle_and_consumes_both_final_draws() {
+    let mut t = tables();
+    t["ProduceCardSearch"] = data!([{"id":"pool","cardPositionType":"Deck","orderType":"Random","limitCount":1}]);
+    let mut sim = SimCore::<NoopObserver, EndgameCaptureSelect>::from_opening_cell(master(t), opening()).unwrap();
+    let sr = sim.fm().searches[0];
+    assert_eq!(sr.order, SearchOrder::Random);
+    for n in [1usize, 2, 3, 34, 38, 64, 65, 129] {
+        for seed in [0, 1, 12345, 1 << 31, u32::MAX] {
+            sim.st.rng = seed;
+            sim.selector.used_rng = false;
+            let mut slow = sim.clone();
+            for _ in 0..n { slow.next_key(); }
+            let mut keys: Vec<_> = (0..n).map(|i| (slow.next_key() as i32, i)).collect();
+            keys.sort_unstable();
+            slow.next_rand(1);
+            slow.next_key();
+            let mut candidates = SmallU16::new();
+            for i in 0..n { candidates.push(i as u16); }
+            sim.pick_random_range(&mut candidates, sr, 1, 1, 1, false);
+            assert_eq!(candidates.as_slice(), &[keys[0].1 as u16]);
+            assert_eq!(sim.rng(), slow.rng());
+            assert!(sim.selector.used_rng);
+        }
     }
 }
 

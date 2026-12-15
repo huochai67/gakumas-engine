@@ -542,6 +542,9 @@ impl Engine {
     pub fn has_support_upgrade_cards(&self) -> bool {
         !self.config.support_cards.is_empty()
     }
+    pub fn plan_type(&self) -> &str {
+        &self.config.plan_type
+    }
     #[inline]
     pub(crate) fn next_key(&mut self) -> u32 {
         if !self.x.in_support_upgrade_roll {

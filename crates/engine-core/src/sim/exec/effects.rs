@@ -1366,6 +1366,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             is_deck_hold: eff.op == EffectOp::ExamCardMove
                 && eff.move_pos == MovePos::Hold
                 && matches!(sr.pos, SearchPos::Deck | SearchPos::DeckGrave),
+            is_hand_hold: eff.op == EffectOp::ExamCardMove
+                && eff.move_pos == MovePos::Hold
+                && sr.pos == SearchPos::Hand
+                && lo == 1 && hi == 1,
+            is_deck_tutor: eff.op == EffectOp::ExamCardMove
+                && eff.move_pos == MovePos::Hand
+                && sr.pos == SearchPos::DeckGrave
+                && lo == 1 && hi == 1,
             destructive: matches!(eff.move_pos, MovePos::Grave | MovePos::Lost | MovePos::Deck),
         };
         let outcome = self.selector.select_indexes(
@@ -1377,6 +1385,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         )?;
         match outcome {
             SelectOutcome::Picked(indexes) => {
+                let limit = self.round.select_menu_limit;
+                if limit != 0 && !crate::sim::select::in_menu(cands.len(), hi, &indexes, limit) {
+                    return Err(FastErr::InvalidSelect);
+                }
                 let n = indexes.len();
                 // Drivers return validated, sorted indices, so compaction never
                 // overwrites an unread candidate.
@@ -1597,6 +1609,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     /// It orders fresh forms and breaks ties for cards outside a physical pile.
     fn pick_random_range(&mut self, out: &mut SmallU16, sr: FastSearch, min: i32, max: i32, limit: usize, ordered: bool) {
         let n = out.len();
+        // One slot survives the first shuffle. Its minimum key is enough,
+        // but both the fixed pick count and the one-element shuffle still
+        // draw a word. Preserve audit and Select callbacks on every draw.
+        if limit == 1 && min == 1 && max == 1 && sr.order == SearchOrder::Random && !ordered && n != 0 {
+            let at = first_random_index(n, || self.draw_rng_word());
+            out.as_mut_slice()[0] = out.as_slice()[at];
+            out.truncate(1);
+            return;
+        }
         let mut inline = [(0i32, 0usize, 0usize, 0u16); MAX_CARDS];
         let mut spill;
         let ranked = if n <= MAX_CARDS {
@@ -1638,6 +1659,26 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
     }
 
+}
+
+#[inline]
+pub(super) fn first_random_index(n: usize, mut word: impl FnMut() -> u32) -> usize {
+    debug_assert!(n > 0);
+    for _ in 0..n { word(); }
+    // next_key() flips the sign bit before comparing as i32. Comparing
+    // the original words as u32 gives the same order, including ties.
+    let mut first = 0;
+    let mut lowest = word();
+    for i in 1..n {
+        let value = word();
+        if value < lowest {
+            first = i;
+            lowest = value;
+        }
+    }
+    word();
+    word();
+    first
 }
 
 #[cfg(test)]

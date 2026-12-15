@@ -61,7 +61,17 @@ pub struct SelectMeta {
     pub turn: i32,
     pub effect_tag: u64,
     pub is_deck_hold: bool,
+    pub is_hand_hold: bool,
+    pub is_deck_tutor: bool,
     pub destructive: bool,
+}
+
+impl SelectMeta {
+    // In hosted play the same priority order resolves these transfers.
+    // Local and interactive games still receive a normal choice.
+    pub(crate) fn hosted_ranked(self) -> bool {
+        self.is_deck_hold || self.is_deck_tutor || self.is_hand_hold
+    }
 }
 
 /// Captured pending Select prompt for `EndgameCaptureSelect`.
@@ -176,11 +186,14 @@ pub trait SelectDriver: Clone + Default {
     }
 }
 
-/// Deterministic `gakumas.wiki` auto-selection rule for unprompted `Deck`/`DeckGrave -> Hold`
-/// effects (used by `ExplicitQueueSelect` & `EndgameCaptureSelect` when hosted auto-hold is armed).
+/// Hosted transfers prefer higher upgrades. Ties appear to follow newest
+/// generated card first, then initial loadout order, even for trouble cards.
+/// Fill all available slots even when the last choice is a trouble card.
+/// Keep menu order within the chosen subset. The next screen can still
+/// invalidate the forecast, especially on ties between generated copies.
 pub fn pick_auto_deck_hold(
     cands: &[SelectCand],
-    min_u: usize,
+    _min_u: usize,
     max_u: usize,
     init_len: usize,
 ) -> Vec<usize> {
@@ -194,21 +207,48 @@ pub fn pick_auto_deck_hold(
     order.sort_by_key(|&i| {
         let c = cands[i];
         let is_init = (c.handle as usize) < init_len;
-        (c.is_trouble, std::cmp::Reverse(c.up), is_init, c.handle)
+        let order = if is_init { c.handle } else { u16::MAX - c.handle };
+        (std::cmp::Reverse(c.up), is_init, order)
     });
-    let mut picks = Vec::with_capacity(max_u);
-    for i in order {
-        if picks.len() >= max_u {
-            break;
-        }
-        if cands[i].is_trouble && picks.len() >= min_u {
-            break;
-        }
-        picks.push(i);
-    }
-    picks.sort_unstable();
-    picks
+    order.truncate(max_u);
+    order.sort_unstable();
+    order
 }
+
+/// Is an otherwise valid ordered subset in a truncated public Select menu?
+/// LocalJudge lists larger subsets first, lexicographically within a size.
+/// Count only enough preceding combinations to decide whether the limit is
+/// reached. A zero limit leaves native and hosted protocols unrestricted.
+pub fn in_menu(n: usize, hi: usize, picks: &[usize], limit: u16) -> bool {
+    if limit == 0 { return true; }
+    if picks.len() > hi || hi > n || picks.last().is_some_and(|&i| i >= n) { return false; }
+    let mut remaining = u64::from(limit);
+    let mut skip = |size: usize, take: usize| {
+        // SimCore has u16 card handles. Stop while the accumulator still
+        // fits in u16, before multiplication by the next pool length.
+        let mut count = 1_u64;
+        for j in 1..=take.min(size - take) {
+            count = count.saturating_mul((size - j + 1) as u64) / j as u64;
+            if count >= remaining { return false; }
+        }
+        if count >= remaining { return false; }
+        remaining -= count;
+        true
+    };
+    for k in (picks.len()+1..=hi).rev() {
+        if !skip(n, k) { return false; }
+    }
+    let mut start = 0;
+    for (j, &i) in picks.iter().enumerate() {
+        if i < start || n - i < picks.len() - j { return false; }
+        for earlier in start..i {
+            if !skip(n - earlier - 1, picks.len() - j - 1) { return false; }
+        }
+        start = i + 1;
+    }
+    true
+}
+
 
 fn validate_choice(
     choice: &[usize],
@@ -448,6 +488,13 @@ pub struct ExplicitQueueSelect {
 }
 
 impl ExplicitQueueSelect {
+    /// Enumerate all interpretations of a missing single answer without
+    /// projecting the candidate faces to JSON. Excludes follow-up prompts.
+    pub fn pending_single_count(&self) -> Option<usize> {
+        let p = self.pending.as_ref()?;
+        (p.ordinal == 0 && p.min == 1 && p.max == 1).then_some(p.cards.len())
+    }
+
     pub fn new(choices: Vec<Vec<usize>>) -> Self {
         Self {
             choices: Some(choices),
@@ -496,7 +543,7 @@ impl SelectDriver for ExplicitQueueSelect {
         let ordinal = self.cursor;
         let Some(choice) = choices.get(self.cursor) else {
             if !self.verify_hosted_hold {
-                if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+                if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.hosted_ranked()) {
                     let pick = pick_auto_deck_hold(cands, min_count, max_count, init_len);
                     if let Err(e) = validate_choice(&pick, cands.len(), min_count, max_count, ordinal) {
                         self.last_error = Some(e);
@@ -515,11 +562,11 @@ impl SelectDriver for ExplicitQueueSelect {
         let mut sorted = choice.clone();
         sorted.sort_unstable();
         if self.verify_hosted_hold {
-            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.hosted_ranked()) {
                 let expected = pick_auto_deck_hold(cands, min_count, max_count, init_len);
                 if sorted != expected {
                     self.last_error = Some(format!(
-                        "stale hosted deck-hold Select {ordinal}: got {sorted:?}, expected {expected:?}"
+                        "stale hosted deck Select {ordinal}: got {sorted:?}, expected {expected:?}"
                     ));
                     return Err(FastErr::InvalidSelect);
                 }
@@ -611,7 +658,7 @@ impl SelectDriver for LiveSamplingSelect {
         let min_count = (min.max(0) as usize).min(max_count);
         let mut choice = if let Some(f) = self.sampler {
             f(self.ctx, cands, min_count, max_count, meta, self.auto_deck_hold_init_len)
-        } else if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+        } else if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.hosted_ranked()) {
             pick_auto_deck_hold(cands, min_count, max_count, init_len)
         } else {
             (0..max_count).collect()
@@ -723,7 +770,7 @@ impl SelectDriver for EndgameCaptureSelect {
             return Ok(SelectOutcome::Picked(sorted));
         }
         self.captured = Some(
-            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+            if let Some(init_len) = self.auto_deck_hold_init_len.filter(|_| meta.hosted_ranked()) {
                 CapturedSelect::Fixed(pick_auto_deck_hold(cands, min_count, max_count, init_len))
             } else {
                 CapturedSelect::Menu {
@@ -755,6 +802,7 @@ pub struct SilentHostedSelect {
     pub remaining: Option<Vec<Vec<usize>>>,
     pub rem_cursor: usize,
     pub facts: crate::search::HostedPicks,
+    pub(crate) audit_hand: bool,
     pub last_error: Option<String>,
     pending: Option<PendingPrompt>,
 }
@@ -766,6 +814,7 @@ impl SilentHostedSelect {
             remaining: issued,
             rem_cursor: 0,
             facts: crate::search::HostedPicks::default(),
+            audit_hand: false,
             last_error: None,
             pending: None,
         }
@@ -940,8 +989,9 @@ impl SelectDriver for WireSelectMode {
                 let pick = if let Some(answer) = fixed {
                     sh.facts.forced = true;
                     answer.to_vec()
-                } else if meta.is_deck_hold {
-                    sh.facts.ranked_hold = true;
+                } else if meta.hosted_ranked() && !(sh.audit_hand && (meta.is_hand_hold || meta.is_deck_tutor)) {
+                    sh.facts.ranked_hold |= meta.is_deck_hold || meta.is_hand_hold;
+                    sh.facts.ranked_tutor |= meta.is_deck_tutor;
                     pick_auto_deck_hold(cands, lo, hi, sh.deck_len)
                 } else {
                     sh.pending = Some(PendingPrompt::capture(sh.facts.prompts, min, max, cands, form_ids));

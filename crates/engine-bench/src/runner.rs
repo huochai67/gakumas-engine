@@ -199,19 +199,49 @@ fn traced_action<'a>(c: &BenchCase, obs: &Value, row: &'a Value) -> R<&'a Value>
 /// The seed belongs to the explicit local case, never to a player or trace.
 pub fn check_local_trace(idx: &BenchMasterIndex, problem: &BenchProblem, c: &BenchCase, path: &Path) -> R<Value> {
     if problem.id != c.id { return Err("problem and case differ".into()); }
+    check_local_traces(idx, std::slice::from_ref(problem), std::slice::from_ref(c), path)
+}
+
+/// Stream one uninterrupted local evaluation in the same order as its cases.
+/// Do not allow a missing suffix, a second episode for the same key, or
+/// extra rows that the caller omitted from the case list.
+pub fn check_local_traces(idx: &BenchMasterIndex, problems: &[BenchProblem], cases: &[BenchCase], path: &Path) -> R<Value> {
+    if cases.is_empty() { return Err("trace-check requires at least one explicit local case".into()); }
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut rows = serde_json::Deserializer::from_reader(BufReader::new(f)).into_iter::<Value>();
+    let by_id: HashMap<_, _> = problems.iter().map(|p| (p.id.as_str(), p)).collect();
+    let mut seen = HashSet::new();
+    let mut checked = Vec::with_capacity(cases.len());
+    for c in cases {
+        if !seen.insert((&c.id, c.slot)) { return Err(format!("duplicate case {}#{}", c.id, c.slot)); }
+        let problem = by_id.get(c.id.as_str()).ok_or_else(|| format!("unknown local problem {}", c.id))?;
+        checked.push(rejudge_one(idx, problem, c, &mut rows).map_err(|e| format!("{}#{}: {e}", c.id, c.slot))?);
+    }
+    if rows.next().is_some() { return Err("trace continues past final case".into()); }
+    if checked.len() == 1 {
+        return Ok(checked.pop().unwrap());
+    }
+    Ok(serde_json::json!({"schema":"local-blind-traces.v1", "episodes":checked}))
+}
+
+fn rejudge_one(
+    idx: &BenchMasterIndex,
+    problem: &BenchProblem,
+    c: &BenchCase,
+    rows: &mut impl Iterator<Item = serde_json::Result<Value>>,
+) -> R<Value> {
     let mut judge = LocalJudge::new(idx, problem, c.seed)?;
     let (mut steps, mut selects) = (0usize, 0usize);
-    for row in serde_json::Deserializer::from_reader(BufReader::new(f)).into_iter::<Value>() {
-        let row = row.map_err(|e| format!("trace at step {steps}: {e}"))?;
-        if judge.is_finished() { return Err(format!("trace continues past terminal at step {steps}")); }
+    while !judge.is_finished() {
+        let row = rows.next().ok_or_else(|| format!("trace ends before terminal after {steps} steps"))?
+            .map_err(|e| format!("trace at step {steps}: {e}"))?;
         let obs = judge.public_obs();
         let action = traced_action(c, &obs, &row).map_err(|e| format!("step {steps}: {e}"))?;
         judge.step(action).map_err(|e| format!("step {steps}: {e}"))?;
         selects += usize::from(action[0] == "select");
         steps += 1;
     }
-    if steps == 0 || !judge.is_finished() { return Err(format!("trace ends before terminal after {steps} steps")); }
+    if steps == 0 { return Err("empty episode in trace".into()); }
     Ok(serde_json::json!({"schema":"local-blind-trace.v1","id":c.id,"slot":c.slot,
         "steps":steps,"selects":selects,"score":judge.score()}))
 }
@@ -243,7 +273,7 @@ pub fn run_offline_eval(
         Some((nn_prefix_turns, PimcConfig {
             mode: "nn".into(), budget_ms: 10, worlds: 1, threads: 1, level: 1, inner_iter: 1,
             nn_val_weight: cfg.nn_val_weight, nn_pol_weight: cfg.nn_pol_weight, nn: cfg.nn.clone(),
-            step_cap_ms: 0,
+            step_cap_ms: 0, episode_ms: cfg.episode_ms,
         }))
     };
     let mut trace = trace_path.map(|p| open_trace(p, out_path)).transpose()?;
@@ -673,6 +703,53 @@ mod tests {
             assert!(err.contains(message), "{err}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multi_trace_checks_each_terminal_and_rejects_extras_reordering_or_missing_rows() {
+        use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+        use serde_json::json;
+        let mut tables = data!({});
+        for &key in REQUIRED_TABLES { tables[key] = data!([]); }
+        tables["ProduceCard"] = data!([{"id":"a","upgradeCount":0}]);
+        let idx = BenchMasterIndex::build(std::sync::Arc::new(
+            Master::from_pack(data!({"version":2,"tables":tables,"rules":{"handLimit":5}})).unwrap()));
+        let problem = BenchProblem {
+            id:"synthetic".into(), name:String::new(), core:false, plan:"PLAN1".into(),
+            stage:String::new(), turns:3, seeds:Vec::new(),
+            loadout:json!({"deck_cards":["a","a","a","a"],"parameters":[100,120,130]}), raw:Value::Null,
+        };
+        let cases = [0, 1].map(|slot| BenchCase {
+            id:problem.id.clone(), slot, seed:12 + slot as u32, plan:problem.plan.clone(), stage:String::new(),
+        });
+        let mut trace = Vec::new();
+        let mut ends = Vec::new();
+        let dec = Decision {
+            action:json!(["end"]), meta:Value::Null, elapsed_ms:0.0, rollouts:0, early_stop:true,
+        };
+        for c in &cases {
+            let mut judge = LocalJudge::new(&idx, &problem, c.seed).unwrap();
+            while !judge.is_finished() {
+                assert!(trace.len() < 100_000);
+                write_trace_step(&mut trace, &c.id, c.slot, "test", &judge.public_obs(), &dec).unwrap();
+                judge.step(&dec.action).unwrap();
+            }
+            ends.push(trace.len());
+        }
+        let path = std::env::temp_dir().join(format!("multi-trace-{}-{}.jsonl", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let check = |list: &[BenchCase]| check_local_traces(&idx, std::slice::from_ref(&problem), list, &path);
+        fs::write(&path, &trace).unwrap();
+        let full = check(&cases).unwrap();
+        assert_eq!(full["episodes"].as_array().unwrap().len(), 2);
+        assert_eq!(full["episodes"][1]["slot"], 1);
+        assert!(check(&cases[..1]).unwrap_err().contains("past final case"));
+        assert!(check(&cases[1..]).unwrap_err().contains("not for the supplied case"));
+        assert!(check(&[cases[0].clone(), cases[0].clone()]).unwrap_err().contains("duplicate"));
+        fs::write(&path, &trace[..ends[0]]).unwrap();
+        assert!(check(&cases).unwrap_err().contains("before terminal"));
+        assert_eq!(check_local_trace(&idx, &problem, &cases[0], &path).unwrap(), full["episodes"][0]);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

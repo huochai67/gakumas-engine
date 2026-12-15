@@ -83,6 +83,18 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         let ku = k as u8;
         let mut m = 1.0f32;
+        // Hosted concentration bonuses accumulate from the newest row.
+        // (1 + 0.10) + 0.55 and (1 + 0.55) + 0.10 give different ceil
+        // results at 140 concentration, so preserve the f32 addition order.
+        if k == StatusKind::lessonBuffMultiple && self.round.hosted_audition {
+            for i in (0..self.layer_count()).rev() {
+                let l = self.layer_ref(i);
+                if l.kind == ku && (!live || l.turns > 0) {
+                    m += p(l.value);
+                }
+            }
+            return m;
+        }
         for i in 0..self.st.n_layers as usize {
             let l = &self.st.layers[i];
             if l.kind == ku && (!live || l.turns > 0) {
@@ -482,7 +494,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             | StatusKind::concentrationLessonAdditive
             | StatusKind::lessonParameterMultiple => {
                 if self.has_layer(kind) {
-                    for i in (0..self.layer_count()).rev() {
+                    // A countdown can make two previously distinct layers
+                    // expire at the same time. The hosted concentration
+                    // increment goes into the first such row in the UI.
+                    let first = kind == StatusKind::lessonBuffMultiple && self.round.hosted_audition;
+                    let count = self.layer_count();
+                    for offset in 0..count {
+                        let i = if first { offset } else { count - 1 - offset };
                         let l = self.layer_mut(i);
                         if l.kind == ku
                             && (l.turns as i32 == duration || (l.turns >= 900 && duration >= 900))

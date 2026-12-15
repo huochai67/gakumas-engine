@@ -5,6 +5,8 @@ mod drink_timing;
 pub(crate) mod endgame;
 pub mod ismcts;
 pub mod open;
+mod prefix;
+mod prior;
 pub mod route;
 pub(crate) mod strata;
 
@@ -570,7 +572,7 @@ impl PolicySequence {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecordedCommand {
     pub action: i32,
     pub selects: Vec<Vec<usize>>,
@@ -912,6 +914,7 @@ impl Drop for AutoDeckHoldGuard {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct HostedPicks {
     pub ranked_hold: bool,
+    pub ranked_tutor: bool,
     pub forced: bool,
     pub prompts: usize,
     /// The entire issued transcript agreed with independently chosen answers.
@@ -919,10 +922,16 @@ pub struct HostedPicks {
 }
 
 /// Replay a completed command with no explicit Select. Do not consult a later
-/// observation or choose among multiple answers except for the known hold rule.
+/// observation. Only forced answers and hosted ranked transfers are predicted.
 pub fn replay_hosted_command(e: &mut Engine, action: i32, initial_deck_len: usize,
                              issued: Option<Vec<Vec<usize>>>) -> R<HostedPicks> {
-    crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, issued)
+    crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, issued, false)
+}
+
+/// When eliminating possible deals, request evidence for an unobserved
+/// hand transfer. Ranking the choices cannot resolve a physical ambiguity.
+pub fn replay_hosted_probe(e: &mut Engine, action: i32, initial_deck_len: usize) -> R<()> {
+    crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, None, true).map(|_| ())
 }
 
 struct LiveSelectGuard;
@@ -949,7 +958,7 @@ fn sample_select_live_sim(
     auto_deck_hold_init_len: Option<usize>,
 ) -> Vec<usize> {
     let k = candidates.len();
-    if let Some(init_len) = auto_deck_hold_init_len.filter(|_| meta.is_deck_hold) {
+    if let Some(init_len) = auto_deck_hold_init_len.filter(|_| meta.hosted_ranked()) {
         let picked = crate::sim::pick_auto_deck_hold(candidates, min_u, max_u, init_len);
         let mut recorded_in_live = false;
         LIVE_SELECT.with(|slot| {
@@ -1416,6 +1425,7 @@ fn move_context_mode<const REMAINING: bool>(e: &LiveSim) -> u64 {
 }
 
 struct FastPlayoutScratch {
+    cache: prefix::PrefixCache,
     work: LiveSim,
     actions: Vec<i32>,
     commands: Vec<RecordedCommand>,
@@ -1425,6 +1435,7 @@ struct FastPlayoutScratch {
 impl FastPlayoutScratch {
     fn new(root: &LiveSim) -> Self {
         Self {
+            cache: prefix::PrefixCache::default(),
             work: root.clone(),
             actions: Vec::with_capacity(24),
             commands: Vec::with_capacity(64),
@@ -1437,20 +1448,34 @@ impl FastPlayoutScratch {
 }
 
 impl BestLine {
-    fn copy_from_line(&mut self, other: &Self) {
-        self.rank = other.rank;
-        self.first_action = other.first_action;
-        self.commands.clone_from(&other.commands);
-        self.seq.options.clone_from(&other.seq.options);
-        self.seq.ends.clone_from(&other.seq.ends);
-    }
-
-    fn copy_from_scratch(&mut self, rank: LineRank, first_action: i32, scratch: &FastPlayoutScratch) {
+    // The next playout clears each buffer before use. Exchange ownership so
+    // the winner keeps its exact Selects and menus without cloning them.
+    fn take_sample(&mut self, rank: LineRank, first_action: i32, scratch: &mut FastPlayoutScratch) {
         self.rank = rank;
         self.first_action = first_action;
-        self.commands.clone_from(&scratch.commands);
-        self.seq.options.clone_from(&scratch.seq.options);
-        self.seq.ends.clone_from(&scratch.seq.ends);
+        std::mem::swap(&mut self.commands, &mut scratch.commands);
+        std::mem::swap(&mut self.seq, &mut scratch.seq);
+    }
+}
+
+/// These are the policy-independent terms of one menu. The caller must
+/// look up the evolving GNRPA weight each time the choice is sampled.
+#[inline]
+fn menu_logits<'a, const REMAINING: bool>(
+    board: &'a LiveSim,
+    has_card: bool,
+    rollout: &'a route::anytime::Rollout,
+    bias_scale: f32,
+) -> impl Fn(i32) -> (u64, f32) + 'a {
+    let mctx = move_context_mode::<REMAINING>(board);
+    let context = rollout.prior.map(|_| prior::Context::new(board));
+    move |a| {
+        let code = move_key_sim(board, a, mctx);
+        let prior = rollout.prior.and_then(|(model, scale)|
+            context.as_ref()?.logit(model, board, a).map(|v| v * scale));
+        let bias = prior.unwrap_or_else(|| move_bias_sim(board, a, has_card) * bias_scale)
+            + rollout.bias(board, a);
+        (code, bias)
     }
 }
 
@@ -1466,7 +1491,6 @@ fn playout_portfolio_fast<const REMAINING: bool>(
     scratch: &mut FastPlayoutScratch,
 ) -> Option<(LineRank, i32)> {
     stats.rollouts += 1;
-    scratch.work.reset_state_from(root);
     scratch.work.selector = live_selector(true);
     scratch.actions.clear();
     scratch.commands.clear();
@@ -1480,11 +1504,13 @@ fn playout_portfolio_fast<const REMAINING: bool>(
     });
     let _guard = LiveSelectGuard;
 
-    let mut first_action = -1;
-    let mut depth = 0usize;
-    let mut ok_terminal = true;
+    let mut ok_terminal = scratch.fork::<REMAINING>(
+        root, policy, prng, root_filter, bias_scale, rollout, stats,
+    );
+    let mut first_action = scratch.commands.first().map_or(-1, |c| c.action);
+    let mut depth = scratch.commands.len();
 
-    while !scratch.work.is_finished() {
+    while ok_terminal && !scratch.work.is_finished() {
         // Long exams may exceed 120 commands, but a partial line is never a price.
         if depth >= 120 && depth % 120 == 0 && Instant::now() >= rollout.deadline {
             break;
@@ -1500,7 +1526,7 @@ fn playout_portfolio_fast<const REMAINING: bool>(
             acts => LIVE_SELECT.with_borrow_mut(|slot| {
                 let ctx = slot.as_mut().unwrap();
                 let seq = ctx.seq.as_mut().unwrap();
-                let mctx = move_context_mode::<REMAINING>(&scratch.work);
+                let quote = menu_logits::<REMAINING>(&scratch.work, has_card, rollout, bias_scale);
                 let n = acts.len();
                 let mut stack_w = [0.0f32; 32];
                 let weights: &mut [f32] = if n <= 32 {
@@ -1511,9 +1537,7 @@ fn playout_portfolio_fast<const REMAINING: bool>(
                 };
                 let mut max_w = f32::NEG_INFINITY;
                 for (slot_w, &a) in weights.iter_mut().zip(acts.iter()) {
-                    let code = move_key_sim(&scratch.work, a, mctx);
-                    let bias = move_bias_sim(&scratch.work, a, has_card) * bias_scale
-                        + rollout.bias(&scratch.work, a);
+                    let (code, bias) = quote(a);
                     let w = policy.get(code) + bias;
                     if w > max_w {
                         max_w = w;
@@ -1582,6 +1606,27 @@ fn nrpa_portfolio_rec_fast<const REMAINING: bool>(
     stats: &mut SearchStats,
     arena: &mut NrpaFastArena,
 ) {
+    // L1 is used for short beam expansions. There are too few samples
+    // there to pay back a cache, even when the root move is fixed.
+    arena.scratch.cache.start(if level >= 2 { 120 } else { 0 });
+    nrpa_level::<REMAINING>(level, root, prng, rollout, n_iter, stab, alpha,
+        bias_scale, root_filter, stats, arena);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nrpa_level<const REMAINING: bool>(
+    level: u8,
+    root: &LiveSim,
+    prng: &mut u32,
+    rollout: &route::anytime::Rollout,
+    n_iter: usize,
+    stab: usize,
+    alpha: f32,
+    bias_scale: f32,
+    root_filter: Option<&[i32]>,
+    stats: &mut SearchStats,
+    arena: &mut NrpaFastArena,
+) {
     let deadline = rollout.deadline;
     let lv = level as usize;
     arena.level_bests[lv].rank = LineRank::MIN;
@@ -1603,7 +1648,7 @@ fn nrpa_portfolio_rec_fast<const REMAINING: bool>(
             );
             if let Some((rank, first_action)) = res {
                 if rank > arena.level_bests[0].rank {
-                    arena.level_bests[0].copy_from_scratch(rank, first_action, &arena.scratch);
+                    arena.level_bests[0].take_sample(rank, first_action, &mut arena.scratch);
                 }
             }
         }
@@ -1619,7 +1664,7 @@ fn nrpa_portfolio_rec_fast<const REMAINING: bool>(
         if i > 0 && Instant::now() >= deadline {
             break;
         }
-        nrpa_portfolio_rec_fast::<REMAINING>(
+        nrpa_level::<REMAINING>(
             level - 1,
             root,
             prng,
@@ -1633,11 +1678,14 @@ fn nrpa_portfolio_rec_fast<const REMAINING: bool>(
             arena,
         );
         if arena.level_bests[lv - 1].rank > arena.level_bests[lv].rank {
-            let (low, high) = arena.level_bests.split_at_mut(lv);
-            high[0].copy_from_line(&low[lv - 1]);
+            // This child is consumed. Its next invocation resets the rank.
+            arena.level_bests.swap(lv - 1, lv);
         }
-        if i + 1 < iters && !arena.level_bests[lv].seq.is_empty() && Instant::now() < deadline {
-            adapt_fast(&mut arena.policies[lv], &arena.level_bests[lv].seq, alpha);
+        // A rejected batch can leave a previous generation's menus in the
+        // spare storage. Only learn from a line priced by *this* invocation.
+        let best = &arena.level_bests[lv];
+        if i + 1 < iters && best.rank != LineRank::MIN && !best.seq.is_empty() && Instant::now() < deadline {
+            adapt_fast(&mut arena.policies[lv], &best.seq, alpha);
         }
     }
 }
@@ -1792,6 +1840,8 @@ fn select_records_large_menu_then_stop_without_reoffering_the_pick() {
         turn: b.turn,
         effect_tag: 0x51e7_0001_cafe_babe,
         is_deck_hold: false,
+        is_hand_hold: false,
+        is_deck_tutor: false,
         destructive: false,
     };
     let target_key = select_candidate_code_sim(meta.turn, meta.effect_tag, cards[65]);
@@ -2489,7 +2539,7 @@ fn solve_open_sim(
     // Preserve the minimum time slice and empty-filter convention of the wire API.
     let opts = SolveOptions { budget_ms: opts.budget_ms.max(10), ..opts };
     let (best, stats, proven_optimal) = search_open_sim(
-        base, opts, root_filter.filter(|rf| !rf.is_empty()), incumbent, t0,
+        base, opts, root_filter.filter(|rf| !rf.is_empty()), incumbent, t0, None,
     );
     let actions: Vec<Cell> = best.commands.iter().map(|c| data!(c.action)).collect();
     let selects: Vec<Cell> = best
@@ -2546,7 +2596,41 @@ pub fn solve_open_route(
 ) -> Option<route::RouteResult> {
     if legal.is_empty() { return None; }
     let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
-    route::solve(base, opts, Some(legal), incumbent, None)
+    route::solve(base, opts, Some(legal), incumbent, None, None)
+}
+
+/// Spend one complete background slice. The returned hint only applies to
+/// subsequent requests, and must be rechecked on the next real observation.
+pub fn solve_ponder_route(
+    base: &Engine,
+    opts: SolveOptions,
+    legal: &[i32],
+    incumbent: Vec<RecordedCommand>,
+    online_auto_deck_hold: Option<usize>,
+) -> Option<(route::RouteResult, bool)> {
+    if legal.is_empty() || incumbent.is_empty() { return None; }
+    let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
+    let votes = route::anytime::Agreement::background(opts);
+    let line = route::solve(base, opts, Some(legal), incumbent, None, votes.as_ref())?;
+    let agree = votes.is_some_and(|v| v.settled(line.score));
+    Some((line, agree))
+}
+
+/// A rolling search can pause after independent restarts agree on the
+/// terminal score. The pause is a scheduling hint only, never a proof.
+pub fn solve_rolling_route(
+    base: &Engine,
+    opts: SolveOptions,
+    legal: &[i32],
+    incumbent: Vec<RecordedCommand>,
+    online_auto_deck_hold: Option<usize>,
+) -> Option<(route::RouteResult, bool)> {
+    if legal.is_empty() { return None; }
+    let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
+    let agreement = (base.limit_turn - base.turn > 2).then(|| route::anytime::Agreement::new(opts)).flatten();
+    let line = route::solve(base, opts, Some(legal), incumbent, None, agreement.as_ref())?;
+    let paused = agreement.is_some_and(|a| a.settled(line.score));
+    Some((line, paused))
 }
 
 fn search_open_sim(
@@ -2555,6 +2639,7 @@ fn search_open_sim(
     rf_opt: Option<&[i32]>,
     incumbent: Vec<RecordedCommand>,
     t0: Instant,
+    agreement: Option<&route::anytime::Agreement>,
 ) -> (BestLine, SearchStats, bool) {
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
     let t_count = opts.threads.clamp(1, 32);
@@ -2596,7 +2681,7 @@ fn search_open_sim(
     }
 
     if !proven_optimal && (Instant::now() < deadline || !incumbent.is_empty()) {
-        let (line, stats) = route::anytime::solve(base, opts, rf_opt, deadline, incumbent);
+        let (line, stats) = route::anytime::solve(base, opts, rf_opt, deadline, incumbent, agreement);
         total_rollouts += stats.rollouts;
         total_steps += stats.steps;
         if line.rank > best.rank {
@@ -2720,6 +2805,74 @@ mod prelock_tests {
     }
 
     #[test]
+    fn hosted_deck_grave_tutor_rejects_a_legal_but_unavailable_pick() {
+        let mut tables = data!({});
+        for &key in crate::master_pack::REQUIRED_TABLES { tables[key] = data!([]); }
+        tables["ProduceDrink"] = data!([{"id":"tutor","produceDrinkEffectIds":["pick"]}]);
+        tables["ProduceExamEffect"] = data!([{"id":"pick","effectType":"ExamCardMove","produceCardSearchId":"both",
+            "pickRangeType":"Select","pickCountMin":1,"pickCountMax":1,"movePositionType":"ProduceCardMovePositionType_Hand"}]);
+        tables["ProduceCardSearch"] = data!([{"id":"both","cardPositionType":"ProduceCardPositionType_DeckGrave"}]);
+        tables["ProduceCard"] = data!([{"id":"a"},{"id":"b","upgradeCount":1}]);
+        let m = Master::from_pack(data!({"version":2,"rules":{"handLimit":5},"tables":tables})).unwrap();
+        let mut b = Engine::empty(Arc::new(m), &mut data!({}));
+        b.turn = 1;
+        b.limit_turn = 1;
+        b.drinks.push(Drink::new(data!("tutor")).unwrap());
+        let plain = b.add_card(data!({"id":"a"}));
+        let upgraded = b.add_card(data!({"id":"b","upgradeCount":1}));
+        b.pools.deck.push(plain);
+        b.pools.grave.push(upgraded);
+        let mut local = b.clone();
+        local.step_with_selects(-2, vec![vec![0]]).unwrap();
+        assert_eq!(local.pools.hand, [plain]);
+        let mut forecast = b.clone();
+        let receipt = replay_hosted_command(&mut forecast, -2, 2, Some(vec![vec![0]])).unwrap();
+        assert!(receipt.ranked_tutor && !receipt.ranked_hold && !receipt.matched_issued);
+        assert_eq!(forecast.pools.hand, [upgraded]);
+        let line = |i| [
+            RecordedCommand { action: -2, selects: vec![vec![i]] },
+            RecordedCommand { action: -1, selects: Vec::new() },
+        ];
+        assert!(route::replay_route_score(&b, &line(0), None).is_some());
+        assert!(route::replay_route_score(&b, &line(0), Some(2)).is_none());
+        assert!(route::replay_route_score(&b, &line(1), Some(2)).is_some());
+    }
+
+    #[test]
+    fn hosted_hand_hold_is_forecast_only_after_deal_authentication() {
+        let mut tables = data!({});
+        for &key in crate::master_pack::REQUIRED_TABLES { tables[key] = data!([]); }
+        tables["ProduceDrink"] = data!([{"id":"store","produceDrinkEffectIds":["hold"]}]);
+        tables["ProduceExamEffect"] = data!([{"id":"hold","effectType":"ExamCardMove","produceCardSearchId":"hand",
+            "pickRangeType":"Select","pickCountMin":1,"pickCountMax":1,"movePositionType":"ProduceCardMovePositionType_Hold"}]);
+        tables["ProduceCardSearch"] = data!([{"id":"hand","cardPositionType":"ProduceCardPositionType_Hand"}]);
+        tables["ProduceCard"] = data!([{"id":"a"},{"id":"b","upgradeCount":1}]);
+        let m = Master::from_pack(data!({"version":2,"rules":{"holdLimit":2},"tables":tables})).unwrap();
+        let mut b = Engine::empty(Arc::new(m), &mut data!({}));
+        b.turn = 1;
+        b.limit_turn = 1;
+        b.drinks.push(Drink::new(data!("store")).unwrap());
+        let plain = b.add_card(data!({"id":"a"}));
+        let better = b.add_card(data!({"id":"b","upgradeCount":1}));
+        b.pools.hand.extend([plain, better]);
+        assert!(replay_hosted_probe(&mut b.clone(), -2, 2).unwrap_err().starts_with("SELECT_REQUIRED "));
+        let mut local = b.clone();
+        local.step_with_selects(-2, vec![vec![0]]).unwrap();
+        assert_eq!(local.pools.hold, [plain]);
+        let mut forecast = b.clone();
+        let receipt = replay_hosted_command(&mut forecast, -2, 2, Some(vec![vec![0]])).unwrap();
+        assert!(receipt.ranked_hold && !receipt.matched_issued);
+        assert_eq!(forecast.pools.hold, [better]);
+        let line = |i| [
+            RecordedCommand { action:-2, selects:vec![vec![i]] },
+            RecordedCommand { action:-1, selects:Vec::new() },
+        ];
+        assert!(route::replay_route_score(&b, &line(0), None).is_some());
+        assert!(route::replay_route_score(&b, &line(0), Some(2)).is_none());
+        assert!(route::replay_route_score(&b, &line(1), Some(2)).is_some());
+    }
+
+    #[test]
     fn silent_repeated_hold_fills_available_slots_but_explicit_select_can_decline() {
         let mut tables = data!({});
         for &key in crate::master_pack::REQUIRED_TABLES { tables[key] = data!([]); }
@@ -2811,6 +2964,18 @@ mod prelock_tests {
         assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c3), mk(c2), mk(c1), mk(c0)], 1, 1, init_len), vec![3]);
         // Without index 0, `max=2` skips unupgraded `c2` and trouble `c_trb`, picks `c1` and `c3`.
         assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c_trb), mk(c5), mk(c4), mk(c2), mk(c3), mk(c1)], 0, 2, init_len), vec![4, 5]);
+        // Two slots, only one useful card. Keeping the second slot empty
+        // would also change which older card goes back into the grave.
+        let trb = SelectCand { is_trouble: true, ..mk(c_trb) };
+        let twin = SelectCand { handle: trb.handle + 1, ..trb };
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[twin, trb, mk(c3)], 0, 2, init_len), vec![0, 2]);
+        // Distinct growth histories can make either generated copy observable.
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[trb, twin], 1, 1, init_len), vec![1]);
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[twin, trb], 1, 1, init_len), vec![0]);
+        // BYF8: the only two remaining cards after a full Hold are
+        // a generated trouble card and an initial active card, both +0.
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c2), trb], 1, 1, init_len), vec![1]);
+        assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c1), trb], 1, 1, init_len), vec![0]);
         // Dynamically created upgraded card `c_gen` beats initial deck cards; second pick is `c3`.
         assert_eq!(crate::sim::pick_auto_deck_hold(&[mk(c2), mk(c5), mk(c_gen), mk(c3)], 0, 2, init_len), vec![2, 3]);
     }

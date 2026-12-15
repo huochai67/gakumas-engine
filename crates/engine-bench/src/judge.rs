@@ -7,7 +7,7 @@
 //!   - Interactive `Select` prompts are handled via `SELECT_REQUIRED` replay-from-parent.
 pub mod open_route;
 
-use crate::problem::{build_problem_engine, BenchMasterIndex, BenchProblem, ProblemRuntimeMeta};
+use crate::problem::{build_local_judge_engine, BenchMasterIndex, BenchProblem, ProblemRuntimeMeta};
 use engine_core::{arr, n, s, Cell, Engine, R};
 use serde_json::{Map, Value};
 
@@ -141,6 +141,8 @@ fn card_sort_key(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
+pub(crate) const SELECT_MENU_LIMIT: usize = 64;
+
 fn gen_combinations(n_items: usize, min_k: usize, max_k: usize, cap: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     let max_k = max_k.min(n_items);
@@ -177,7 +179,7 @@ fn gen_combinations(n_items: usize, min_k: usize, max_k: usize, cap: usize) -> V
 
 impl LocalJudge {
     pub fn new(idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32) -> R<Self> {
-        let (engine, meta) = build_problem_engine(idx, problem, seed)?;
+        let (engine, meta) = build_local_judge_engine(idx, problem, seed)?;
         Ok(Self {
             engine,
             meta,
@@ -281,7 +283,7 @@ impl LocalJudge {
             .unwrap_or(Value::Null);
 
         let (legal, select_obj) = if let Some(p) = &self.pending {
-            let combos = gen_combinations(p.candidates.len(), p.min, p.max, 64);
+            let combos = gen_combinations(p.candidates.len(), p.min, p.max, SELECT_MENU_LIMIT);
             let leg: Vec<Value> = combos
                 .into_iter()
                 .map(|c| serde_json::json!(["select", c]))
@@ -489,4 +491,60 @@ mod immunity_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn simulated_select_limits_match_the_advertised_menu_including_optional_sizes() {
+    use engine_core::sim::select::in_menu;
+    for n in 0..=17 {
+        for hi in 0..=n.min(4) {
+            for lo in 0..=hi {
+                let full = gen_combinations(n, lo, hi, usize::MAX);
+                let offered = gen_combinations(n, lo, hi, SELECT_MENU_LIMIT);
+                let predicted: Vec<_> = full.into_iter()
+                    .filter(|pick| in_menu(n, hi, pick, SELECT_MENU_LIMIT as u16)).collect();
+                assert_eq!(offered, predicted);
+            }
+        }
+    }
+    assert!(!in_menu(16, 2, &[8, 12], SELECT_MENU_LIMIT as u16));
+    assert!(in_menu(16, 2, &[8, 12], 0));
+}
+
+#[cfg(test)]
+#[test]
+fn native_explicit_subsets_are_not_constrained_by_the_local_judge_menu() {
+    use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+    use serde_json::json;
+    let mut tables = data!({});
+    for &key in REQUIRED_TABLES { tables[key] = data!([]); }
+    tables["ProduceDrink"] = data!([{"id":"save","produceDrinkEffectIds":["pick"]}]);
+    tables["ProduceExamEffect"] = data!([{"id":"pick","effectType":"ExamCardMove","produceCardSearchId":"deck",
+        "pickRangeType":"Select","pickCountMin":0,"pickCountMax":2,"movePositionType":"ProduceCardMovePositionType_Hold"}]);
+    tables["ProduceCardSearch"] = data!([{"id":"deck","cardPositionType":"ProduceCardPositionType_Deck"}]);
+    tables["ProduceCard"] = data!([{"id":"a","upgradeCount":0}]);
+    let master = Master::from_pack(data!({"version":2,"tables":tables,
+        "rules":{"holdLimit":2,"handLimit":5,"turnStartDistribute":3}})).unwrap();
+    let idx = BenchMasterIndex::build(std::sync::Arc::new(master));
+    let deck = vec!["a"; 22];
+    let problem = BenchProblem {
+        id:"pick".into(), name:String::new(), core:false, plan:"PLAN3".into(),
+        stage:String::new(), turns:9, seeds:Vec::new(), raw:Value::Null,
+        loadout:json!({"deck_cards":deck,"parameters":[100,100,100],"drink_ids":["save"]}),
+    };
+    let mut native = crate::problem::build_problem_engine(&idx, &problem, 21).unwrap().0;
+    let mut local = LocalJudge::new(&idx, &problem, 21).unwrap();
+    assert_eq!(native.pools.deck, local.engine.pools.deck);
+    native.step_with_selects(-2, vec![vec![13,14]]).unwrap();
+    assert_eq!(native.pools.hold.len(), 2);
+    let mut priced = local.engine.clone();
+    assert!(priced.step_with_selects(-2, vec![vec![13,14]]).is_err());
+    local.step(&json!(["drink",0])).unwrap();
+    let obs = local.public_obs();
+    let menu = obs["legal"].as_array().unwrap();
+    assert_eq!(menu.len(), SELECT_MENU_LIMIT);
+    assert!(!menu.contains(&json!(["select",[13,14]])));
+    local.step(&menu[0]).unwrap();
+    assert_eq!(local.engine.pools.hold.len(), 2);
 }

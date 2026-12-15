@@ -53,6 +53,9 @@ impl NnBundle {
 pub struct PimcConfig {
     pub mode: String,
     pub budget_ms: u64,
+    /// Total non-transport time for seed recovery, blind decisions and open search.
+    #[serde(default = "default_episode_ms")]
+    pub episode_ms: u64,
     pub worlds: usize,
     pub threads: usize,
     pub level: u8,
@@ -67,6 +70,10 @@ pub struct PimcConfig {
     pub step_cap_ms: u64,
 }
 
+pub const DEFAULT_SEED_EPISODE_MS: u64 = 5_000;
+
+const fn default_episode_ms() -> u64 { DEFAULT_SEED_EPISODE_MS }
+
 fn default_nn_val_weight() -> f32 {
     0.20
 }
@@ -79,6 +86,7 @@ impl Default for PimcConfig {
         Self {
             mode: "ismcts".into(),
             budget_ms: 300,
+            episode_ms: default_episode_ms(),
             worlds: 0, // 0 = auto dynamic scaling
             threads: 16,
             level: 2,
@@ -102,6 +110,9 @@ impl PimcConfig {
         }
         if self.mode == "nn" && self.nn.is_none() {
             return Err("mode `nn` requires --nn-model".into());
+        }
+        if self.uses_seed() && self.episode_ms == 0 {
+            return Err("seedlock-fast requires a positive --episode-ms".into());
         }
         Ok(())
     }
@@ -1267,7 +1278,7 @@ fn decide_action_inner(
     }
     let is_select = legal[0].get(0).and_then(Value::as_str) == Some("select");
     let fast = cfg.uses_seed();
-    let deadline = fast.then(|| tracked.budget.deadline(obs, t0, cfg, !tracked.open_plan.commands.is_empty()));
+    let deadline = fast.then(|| tracked.budget.deadline(t0, cfg));
     let available = || deadline.map_or(cfg.budget_ms, |d|
         d.saturating_duration_since(Instant::now()).as_millis() as u64);
     if is_select {
@@ -1366,7 +1377,8 @@ fn decide_action_inner(
             let action = int_to_obs.get(&code).ok_or("budget policy returned unavailable action")?.clone();
             return Ok(public_decision(action, serde_json::json!({"mode":"budget-screen"}), 0, true));
         }
-        room.min(if prelock { fan.min(1000) } else { fan.min(220) })
+        room.min(if prelock { budget::EpisodeBudget::blind_slice(cfg, fan) }
+            else { fan.min(220) })
     } else {
         fan.saturating_sub(t0.elapsed().as_millis() as u64).max(25)
     };

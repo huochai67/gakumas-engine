@@ -1,6 +1,5 @@
 //! One compute envelope for seed recovery, public decisions and open replanning.
 use super::PimcConfig;
-use serde_json::Value;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
@@ -13,47 +12,97 @@ pub(super) struct EpisodeBudget {
 
 impl EpisodeBudget {
     pub(super) fn new(start: Instant) -> Self {
-        Self { start: Some(start), ..Self::default() }
-    }
-
-    pub(super) fn deadline(&mut self, obs: &Value, now: Instant, cfg: &PimcConfig, warm: bool) -> Instant {
-        let start = *self.start.get_or_insert(now);
-        let used = now.saturating_duration_since(start).saturating_sub(self.transport).max(self.compute);
-        let room = Duration::from_secs(28).saturating_sub(used).as_millis() as u64;
-        let cap = if cfg.step_cap_ms == 0 { 7800 } else { cfg.step_cap_ms.min(7800) };
-        let mut burst = cfg.budget_ms.saturating_mul(16).clamp(1, cap);
-        let turn = obs["exam"]["turn"].as_u64().unwrap_or(1).max(1);
-        let limit = obs["exam"]["limit"].as_u64().unwrap_or(turn);
-        let left = limit.saturating_sub(turn) + 1;
-        if warm && turn >= 2 && left >= 4 {
-            // Pace new-turn improvements while reserving up to 2.3s for the last three turns.
-            let reserve = 2300.0_f64.min(room as f64 * 0.45);
-            let weight = if turn <= 5 { 1.25 } else { 1.08 };
-            let paced = ((room as f64 - reserve) * weight / (left - 3) as f64).ceil() as u64;
-            burst = burst.min(paced.max(150));
+        Self {
+            start: Some(start),
+            ..Self::default()
         }
-        now + Duration::from_millis(room.min(burst))
     }
 
-    pub(super) fn open_slice(&mut self, cfg: &PimcConfig, available: u64, hosted: bool,
-        turn: i32, remaining: i32, warm: bool, challenge_drink: bool) -> u64 {
-        let scale = cfg.budget_ms.clamp(100, 1000);
-        let requested = if !self.first_solve_spent {
-            self.first_solve_spent = true;
-            let cap = if hosted && cfg.step_cap_ms == 0 { 3500 } else { 7500 };
-            (scale * 15).min(cap)
-        } else if challenge_drink {
-            (scale * 24 / 10).clamp(900, 1300)
-        } else if !warm {
-            (scale * 44 / 10).clamp(1000, 2200)
-        } else if remaining <= 2 {
-            (scale * 4).clamp(800, if remaining == 2 { 1800 } else { 2000 })
-        } else if remaining == 3 {
-            (scale * 48 / 10).clamp(800, 2400)
+    fn left_ms(&self, now: Instant, cfg: &PimcConfig) -> u64 {
+        let wall = now.saturating_duration_since(self.start.unwrap_or(now));
+        let used = wall.saturating_sub(self.transport).max(self.compute);
+        // Leave some slack for scheduling, wire projection and the last cached commands.
+        let slack = (cfg.episode_ms / 30).min(125);
+        Duration::from_millis(cfg.episode_ms - slack)
+            .saturating_sub(used)
+            .as_millis() as u64
+    }
+
+    pub(super) fn deadline(&mut self, now: Instant, cfg: &PimcConfig) -> Instant {
+        self.start.get_or_insert(now);
+        let cap = if cfg.step_cap_ms == 0 {
+            7800
         } else {
-            (scale * 64 / 10).clamp(800, if turn <= 5 { 3200 } else { 2400 })
+            cfg.step_cap_ms.min(7800)
         };
-        // The enclosing deadline already includes the step cap, even when below the nominal minimum.
-        requested.min(available)
+        let burst = cfg.budget_ms.saturating_mul(16).clamp(1, cap);
+        now + Duration::from_millis(self.left_ms(now, cfg).min(burst))
+    }
+
+    pub(super) fn blind_slice(cfg: &PimcConfig, fan: u64) -> u64 {
+        // Higher search width matters most just before choosing an irreversible
+        // opener. A long sequence of drinks must still leave room for a solve.
+        (fan.min(1000) * cfg.episode_ms.min(28_000) / 28_000).max(40)
+    }
+
+    pub(super) fn open_slice(
+        &mut self,
+        cfg: &PimcConfig,
+        available: u64,
+        plan3: bool,
+        remaining: i32,
+        warm: bool,
+        challenge_drink: bool,
+    ) -> u64 {
+        let left = self.left_ms(Instant::now(), cfg);
+        let first = !std::mem::replace(&mut self.first_solve_spent, true);
+        let requested = if remaining <= 1 {
+            // Small branches terminate on proof and return unused time.
+            left
+        } else if first || !warm {
+            // The first solve is the only one that can still change every
+            // subsequent play. Stance combos also benefit from late repairs.
+            let pct = if remaining <= 3 {
+                75
+            } else if plan3 {
+                41
+            } else {
+                53
+            };
+            left.saturating_mul(pct) / 100
+        } else if challenge_drink {
+            left / 12
+        } else {
+            // A descending series of slices. Recompute after every real cost,
+            // so a short or forced turn donates its unused time to the rest.
+            let weight = if plan3 { 155 } else { 200 };
+            left.saturating_mul(weight) / (100 * remaining as u64)
+        };
+        requested.max(35).min(available).min(left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_is_excluded_but_cannot_erase_compute_or_the_step_cap() {
+        let start = Instant::now();
+        let cfg = PimcConfig {
+            episode_ms: 5000,
+            step_cap_ms: 1250,
+            ..Default::default()
+        };
+        let mut b = EpisodeBudget::new(start);
+        let now = start + Duration::from_millis(7100);
+        assert_eq!(b.deadline(now, &cfg), now);
+        b.transport = Duration::from_millis(5300);
+        assert_eq!(b.left_ms(now, &cfg), 3075);
+        assert_eq!(b.deadline(now, &cfg), now + Duration::from_millis(1250));
+        b.compute = Duration::from_millis(4800);
+        assert_eq!(b.left_ms(now, &cfg), 75);
+        assert!(b.open_slice(&cfg, 20, false, 8, false, false) <= 20);
+        assert!(b.open_slice(&cfg, 800, true, 1, true, false) <= 75);
     }
 }

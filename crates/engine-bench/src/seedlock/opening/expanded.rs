@@ -62,7 +62,8 @@ fn shortage(template: &Engine) -> Option<&Cell> {
                 // The first-turn batch can pay a scalar or decline it (attribute/status
                 // gate). Neither outcome changes the deal. During an enchant, the core
                 // suppresses nested status-change and stamina-reduction notifications.
-                "ProduceExamEffectType_ExamLessonBuff" | "ProduceExamEffectType_ExamParameterBuff" => (),
+                "ProduceExamEffectType_ExamLessonBuff" | "ProduceExamEffectType_ExamParameterBuff"
+                    | "ProduceExamEffectType_ExamReview" | "ProduceExamEffectType_ExamCardPlayAggressive" => (),
                 "ProduceExamEffectType_ExamParameterBuffMultiplePerTurn" | "ProduceExamEffectType_ExamBlock"
                     | "ProduceExamEffectType_ExamStaminaReduceFix"
                     // Extra play pays into playableValueAdd, not a card draw. An
@@ -165,6 +166,25 @@ impl Topup {
         let has_initial = originals[..raw_len].iter().chain(&generated).any(|&c| c & INITIAL != 0);
         Some(std::sync::Arc::new(Self { originals, raw_len, generated, hand: seen_hand, names, original_prefix, has_initial, tickets, wanted,
             search_keys: Jump::new(n), insertions: Jump::new(3 * n + 1) }))
+    }
+
+    // Only use the unambiguous original-only prefix. Initial cards are
+    // dealt in reverse and can come from any position. Every ordinary card
+    // in that prefix must have been in its first prefix.len() shuffled slots.
+    pub(super) fn tail_filter(&self) -> Option<super::TailFilter> {
+        Self::original_filter(&self.originals[..self.raw_len], &self.original_prefix)
+    }
+
+    fn original_filter(originals: &[u8], prefix: &[u8]) -> Option<super::TailFilter> {
+        let initial = originals.iter().filter(|&&c| c & INITIAL != 0).count();
+        let mut required = 0u64;
+        for &id in prefix.iter().skip(initial) {
+            let mut positions = originals.iter().enumerate().filter(|&(_, &c)| c == id);
+            if let Some((i, _)) = positions.next() {
+                if positions.next().is_none() { required |= 1u64 << i; }
+            }
+        }
+        super::TailFilter::new(originals.len(), prefix.len(), required)
     }
 
     fn prefix(&self, deck: &[u8], hand: &[u8]) -> bool {
@@ -272,6 +292,18 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn only_unique_regular_originals_constrain_the_shuffle_tail() {
+        // A generated namesake can make the original prefix shorter than
+        // the observed hand. Never extend it using the remaining faces.
+        let stock = [INITIAL | 1, 2, 2, 3, INITIAL | 3, 4, 5];
+        let f = super::Topup::original_filter(&stock, &[3, 1, 2, 3]).unwrap();
+        assert_eq!((f.prefix, f.deck_len, f.required), (4, 7, 1 << 3));
+        assert!(super::Topup::original_filter(&stock, &[3, 1, 2]).is_none());
+        assert!(super::Topup::original_filter(&stock, &[1]).is_none());
+        assert!(super::Topup::original_filter(&[0, 0, 1, 1], &[0, 1]).is_none());
+    }
+
+    #[test]
     fn expanded_lottery_and_initial_deal_match_core() {
         for take in [1, 5] { check_lottery(take); }
     }
@@ -322,6 +354,8 @@ mod tests {
              "produceCardSearchId":"random_deck","produceCardGrowEffectIds":["amount"]},
             {"id":"extra_play","effectType":"ExamPlayableValueAdd","effectCount":1},
             {"id":"concentration","effectType":"ExamLessonBuff","effectValue1":6},
+            {"id":"review","effectType":"ExamReview","effectValue1":3},
+            {"id":"drive","effectType":"ExamCardPlayAggressive","effectValue1":3},
             {"id":"good","effectType":"ExamParameterBuff","effectTurn":6},
             {"id":"cost","effectType":"ExamStaminaReduceFix","effectValue1":2},
             {"id":"excellent","effectType":"ExamParameterBuffMultiplePerTurn","effectTurn":4},
@@ -332,7 +366,7 @@ mod tests {
         top["movePositionType"] = "ProduceCardMovePositionType_DeckTop".into();
         t["ProduceExamEffect"].as_array_mut().unwrap().push(top);
         t["ProduceExamStatusEnchant"] = data!([
-            {"id":"setup","produceExamTriggerId":"start","produceExamEffectIds":["grow","grow","concentration","good"]},
+            {"id":"setup","produceExamTriggerId":"start","produceExamEffectIds":["grow","grow","concentration","good","review","drive"]},
             {"id":"refill","produceExamTriggerId":"start","produceExamEffectIds":["create"]},
             {"id":"refill_top","produceExamTriggerId":"start","produceExamEffectIds":["create_top"]},
             {"id":"dealt","produceExamTriggerId":"turn","produceExamEffectIds":["concentration","cost","excellent","shield","extra_play"]},
