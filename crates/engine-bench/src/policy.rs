@@ -177,10 +177,6 @@ impl ObsTracker {
         Self { budget: budget::EpisodeBudget::new(start), ..Self::default() }
     }
 
-    pub(crate) fn note_round_trip(&mut self, elapsed: Duration) {
-        self.budget.transport += elapsed;
-    }
-
     fn sync_seed(&mut self, idx: &BenchMasterIndex, obs: &Value, loadout: &Value,
         public: &Engine, scan_ms: u64, exhausted: bool) {
         if self.public_guard.retired() { return; }

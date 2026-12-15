@@ -172,7 +172,7 @@ enum GkbenchCmd {
         #[arg(short, long, default_value_t = 0)]
         worlds: usize,
         /// Worker threads per decision
-        #[arg(short = 'j', long, default_value_t = 16)]
+        #[arg(short = 'j', long, default_value_t = 16, default_value_if("mode", "seedlock-fast", "24"))]
         threads: usize,
         /// GNRPA nesting level (1 or 2)
         #[arg(long, default_value_t = 2)]
@@ -319,13 +319,14 @@ enum GkbenchCmd {
         #[arg(long, default_value = "hif")]
         set: String,
         /// Run label (ignored in `dev` mode which locks `gakumas-engine-pimc-dev`)
-        #[arg(long, default_value = "gakumas-engine-pimc-v1")]
+        #[arg(long, default_value = "gakumas-engine-pimc-v1",
+            default_value_if("pimc_mode", "seedlock-fast", "gakumas-engine-seedlock-v20"))]
         label: String,
         /// Leaderboard family grouping
         #[arg(long, default_value = "gakumas-engine-pimc", default_value_if("pimc_mode", "seedlock-fast", "gakumas-engine-seedlock"))]
         family: String,
-        /// Seeds per problem (`formal` mode)
-        #[arg(long, default_value_t = 8)]
+        /// Seeds per formal problem (seedlock-fast defaults to two)
+        #[arg(long, default_value_t = 8, default_value_if("pimc_mode", "seedlock-fast", "2"))]
         seeds: usize,
         /// Per-step server limit in seconds
         #[arg(long, default_value_t = 5.0)]
@@ -357,13 +358,13 @@ enum GkbenchCmd {
         /// Total seedlock-fast compute budget in ms, including search overlapped with HTTP
         #[arg(long, default_value_t = engine_bench::policy::DEFAULT_SEED_EPISODE_MS)]
         episode_ms: u64,
-        /// Optional seedlock-fast wall time target including HTTP. Enables search during requests (0 = off)
-        #[arg(long, default_value_t = 0)]
+        /// Soft target including HTTP (seedlock-fast defaults to 5000 ms). 0 disables pacing and background search.
+        #[arg(long, default_value_t = 0, default_value_if("pimc_mode", "seedlock-fast", "5000"))]
         wall_ms: u64,
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
         worlds: usize,
-        #[arg(short = 'j', long, default_value_t = 16)]
+        #[arg(short = 'j', long, default_value_t = 16, default_value_if("pimc_mode", "seedlock-fast", "24"))]
         threads: usize,
         #[arg(long, default_value_t = 2)]
         level: u8,
@@ -1489,11 +1490,19 @@ mod tests {
         let args = ["gakumas", "gkbench", "hosted", "-m", "master.gkmp"];
         for (mode, want) in [("seedlock-fast", "gakumas-engine-seedlock"), ("ismcts", "gakumas-engine-pimc")] {
             let cli = Cli::try_parse_from(args.into_iter().chain(["--pimc-mode", mode])).unwrap();
-            let Commands::Gkbench { action: GkbenchCmd::Hosted { family, episode_ms, budget_ms, .. }, .. } = cli.command
+            let Commands::Gkbench { action: GkbenchCmd::Hosted {
+                family, episode_ms, budget_ms, wall_ms, threads, seeds, label, ..
+            }, .. } = cli.command
                 else { panic!("unexpected subcommand") };
             assert_eq!(family, want);
             assert_eq!(episode_ms, 5000);
-            assert_eq!(budget_ms, if mode == "seedlock-fast" { 500 } else { 3000 });
+            if mode == "seedlock-fast" {
+                assert_eq!((budget_ms, wall_ms, threads, seeds), (500, 5000, 24, 2));
+                assert_eq!(label, "gakumas-engine-seedlock-v20");
+            } else {
+                assert_eq!((budget_ms, wall_ms, threads, seeds), (3000, 0, 16, 8));
+                assert_eq!(label, "gakumas-engine-pimc-v1");
+            }
         }
         let cli = Cli::try_parse_from(args.into_iter().chain([
             "--pimc-mode", "seedlock-fast", "--episode-ms", "4000", "--wall-ms", "5000"
@@ -1501,6 +1510,15 @@ mod tests {
         assert!(matches!(cli.command, Commands::Gkbench {
             action: GkbenchCmd::Hosted { episode_ms: 4000, wall_ms: 5000, .. }, ..
         }));
+        let cli = Cli::try_parse_from(args.into_iter().chain([
+            "--pimc-mode", "seedlock-fast", "--episode-ms", "10000", "--wall-ms", "0",
+            "-j", "8", "--seeds", "1", "--label", "custom"
+        ])).unwrap();
+        assert!(matches!(cli.command, Commands::Gkbench {
+            action: GkbenchCmd::Hosted {
+                episode_ms: 10000, wall_ms: 0, threads: 8, seeds: 1, label, ..
+            }, ..
+        } if label == "custom"));
     }
 
     #[test]

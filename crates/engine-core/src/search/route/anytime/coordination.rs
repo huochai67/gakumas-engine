@@ -16,10 +16,7 @@ pub(super) struct Exchange {
 
 impl Exchange {
     pub(super) fn new() -> Self {
-        Self {
-            score: AtomicI32::new(i32::MIN),
-            line: Mutex::new(None),
-        }
+        Self { score: AtomicI32::new(i32::MIN), line: Mutex::new(None) }
     }
 
     pub(super) fn publish(&self, g: &Guide) {
@@ -62,11 +59,7 @@ pub(in crate::search) struct Agreement {
 impl Agreement {
     pub(in crate::search) fn new(opts: SolveOptions) -> Option<Self> {
         let independent = opts.threads.min(32).saturating_sub(1) / 2;
-        if !opts.objective.is_max_score()
-            || independent < 4
-            || opts.budget_ms < 140
-            || opts.level == 0
-        {
+        if !opts.objective.is_max_score() || independent < 4 || opts.budget_ms < 140 || opts.level == 0 {
             return None;
         }
         let delay = (opts.budget_ms / 3).clamp(110, 220);
@@ -127,10 +120,11 @@ impl Agreement {
 
     pub(in crate::search) fn settled(&self, score: i32) -> bool {
         // Another worker may have beaten the consensus while shutting down.
-        score > 0 && match self.earliest {
-            Some(_) => self.stop.load(Ordering::Relaxed) == score,
-            None => self.enough(score),
-        }
+        score > 0
+            && match self.earliest {
+                Some(_) => self.stop.load(Ordering::Relaxed) == score,
+                None => self.enough(score),
+            }
     }
 }
 
@@ -138,11 +132,7 @@ impl Agreement {
 #[test]
 fn agreement_only_counts_independent_scores_and_never_certifies_optimality() {
     let start = Instant::now();
-    let opts = SolveOptions {
-        budget_ms: 2000,
-        threads: 24,
-        ..Default::default()
-    };
+    let opts = SolveOptions { budget_ms: 2000, threads: 24, ..Default::default() };
     let ex = Exchange::new();
     let stop = Agreement::new(opts).unwrap();
     let now = stop.earliest.unwrap() + Duration::from_millis(1);
@@ -172,11 +162,7 @@ fn agreement_only_counts_independent_scores_and_never_certifies_optimality() {
     assert!(stop.settled(110));
     assert!(!stop.settled(120));
     assert!(Agreement::new(SolveOptions { threads: 4, ..opts }).is_none());
-    assert!(Agreement::new(SolveOptions {
-        objective: SearchObjective::target_score(70),
-        ..opts
-    })
-    .is_none());
+    assert!(Agreement::new(SolveOptions { objective: SearchObjective::target_score(70), ..opts }).is_none());
 }
 
 #[cfg(test)]
@@ -187,9 +173,8 @@ fn background_vote_counts_only_final_independent_results() {
     assert!(votes.earliest.is_none());
     assert!(Agreement::new(opts).is_none());
     assert!(Agreement::background(SolveOptions { threads: 12, ..opts }).is_none());
-    assert!(Agreement::background(SolveOptions {
-        objective: SearchObjective::target_score(60), ..opts
-    }).is_none());
+    assert!(Agreement::background(SolveOptions { objective: SearchObjective::target_score(60), ..opts })
+        .is_none());
     assert_eq!(Agreement::background(SolveOptions { threads: 32, ..opts }).unwrap().required, 8);
     for lane in 0..12 {
         votes.record(lane, 100);

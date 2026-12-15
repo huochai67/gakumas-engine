@@ -1,0 +1,224 @@
+//! Adapt the foreground allowance to measured HTTP latency within this
+//! episode. The limit for search during requests uses the same clock.
+use crate::policy::ObsTracker;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+impl ObsTracker {
+    pub(crate) fn for_hosted(start: Instant, target_ms: u64, opening: Duration) -> Self {
+        let mut tracker = Self::for_episode(start);
+        tracker.seed_tracker.online_hosted = true;
+        tracker.budget.hosted = HostedClock::new(target_ms, opening);
+        tracker
+    }
+
+    pub(crate) fn note_round_trip(&mut self, elapsed: Duration, overlap: Duration) {
+        self.budget.hosted.observe(elapsed, overlap);
+    }
+
+    pub(crate) fn foreground_ms(&self, cap: u64, obs: &Value) -> u64 {
+        let elapsed = self.budget.start.map_or(Duration::ZERO, |t| t.elapsed());
+        self.budget.hosted.decision_ms(cap, obs, self, elapsed)
+    }
+
+    pub(crate) fn ponder_ms(&self, cap: u64) -> u64 {
+        let elapsed = self.budget.start.map_or(Duration::ZERO, |t| t.elapsed());
+        self.budget.hosted.ponder_ms(cap, elapsed)
+    }
+}
+
+/// Predict remaining HTTP time from this episode alone. The target is soft:
+/// a pending request can outlast it and a completed run still needs a reply
+/// for every legal command. Never extend the user's compute allowance.
+#[derive(Clone, Default)]
+pub(super) struct HostedClock {
+    target: Duration,
+    pub(super) spent: Duration,
+    overlap: Duration,
+    step: Option<Duration>,
+}
+
+impl HostedClock {
+    fn new(target_ms: u64, opening: Duration) -> Self {
+        Self { target: Duration::from_millis(target_ms), spent: opening, overlap: Duration::ZERO, step: None }
+    }
+
+    fn observe(&mut self, elapsed: Duration, overlap: Duration) {
+        debug_assert!(overlap <= elapsed);
+        self.overlap += overlap;
+        self.spent = self.spent.saturating_add(elapsed);
+        self.step = Some(self.step.map_or(elapsed, |old| {
+            // Charge an outlier in full for this request, but avoid predicting
+            // that same network stall on every future play.
+            let clipped = elapsed.min(old.saturating_mul(2));
+            old.saturating_mul(3).saturating_add(clipped) / 4
+        }));
+    }
+
+    // Time outside a request already includes any worker startup or
+    // overhang. Charge the intersection only, rounded once per episode.
+    fn foreground_cap(&self, cap: u64) -> u64 {
+        cap.saturating_sub(self.overlap.as_nanos().div_ceil(1_000_000) as u64)
+    }
+
+    fn ponder_ms(&self, cap: u64, wall: Duration) -> u64 {
+        if self.target.is_zero() || wall >= self.target {
+            return 0;
+        }
+        let active_ms = wall.saturating_sub(self.spent).as_millis() as u64;
+        let headroom = self.foreground_cap(cap).saturating_sub(active_ms).saturating_sub(125);
+        let estimated = self.step.unwrap_or_default().as_millis() as u64;
+        (estimated.saturating_mul(4) / 5).min(65).min(headroom)
+    }
+
+    /// A long sequence of public decisions may already have consumed the
+    /// ordinary opening floor. Keep a little room for certification and a
+    /// first solve, bounded across the entire opening. The wall clock only
+    /// tightens the configured compute budget, never extends it.
+    fn decision_ms(&self, cap: u64, obs: &Value, tracker: &ObsTracker, elapsed: Duration) -> u64 {
+        let cap = self.foreground_cap(cap).max(1);
+        let plan = &tracker.open_plan;
+        let nominal = self.compute_ms(cap, obs, plan.commands.len());
+        if self.target.is_zero()
+            || nominal >= cap
+            || !tracker.seed_tracker.initialized
+            || tracker.seed_tracker.failed
+            || plan.commands_at_search != 0
+        {
+            return nominal;
+        }
+        // Once the policy retires the replay model it clears the tracker.
+        // Never advance this ceiling as commands or requests accumulate.
+        let ceiling = (self.target / 4).min(Duration::from_millis(1100));
+        let used = elapsed.saturating_sub(self.spent);
+        let protect = (used.saturating_add(Duration::from_millis(320))).min(ceiling);
+        nominal.max(cap.min(protect.as_millis() as u64))
+    }
+
+    fn compute_ms(&self, cap: u64, obs: &Value, cached_commands: usize) -> u64 {
+        if self.target.is_zero() {
+            return cap;
+        }
+        let estimate = if cached_commands > 0 {
+            // Hosted normally resolves Selects within a command. If an actual
+            // prompt arrives the next estimate includes its observed cost.
+            cached_commands.min(300) as u32
+        } else {
+            let exam = &obs["exam"];
+            let turn = exam["turn"].as_u64().unwrap_or(1);
+            let limit = exam["limit"].as_u64().unwrap_or(10);
+            let turns = limit.saturating_sub(turn).min(99) as u32 + 1;
+            3 * turns + 2
+        };
+        let expected = self.step.unwrap_or(Duration::from_millis(60));
+        // Leave time to solve once even when a long command count or high
+        // latency suggests the target will be difficult to reach.
+        let fraction = if cached_commands == 0 { 60 } else { 78 };
+        // Reserving the mean alone leaves little room for correlated RTT
+        // changes. Return the extra slack as each actual response arrives.
+        let count = f64::from(estimate);
+        let padding = (0.8 * count.sqrt()).min(0.2 * count);
+        let reserve = expected.mul_f64(count + padding).min(self.target / 100 * fraction);
+        // Final replies include persistence work. Reserve a little extra
+        // for that long tail, distinct from the CPU scheduling allowance.
+        let final_reply = (self.target / 30).min(Duration::from_millis(180));
+        let compute =
+            self.target.saturating_sub(self.spent.saturating_add(reserve).saturating_add(final_reply));
+        // A slow open followed by a few stalls can eat even the unreserved
+        // 40%. Without a route that would force the cheap screen policy for
+        // the rest of the episode. Protect a small cumulative allowance for
+        // inference and one solve. EpisodeBudget still subtracts prior work.
+        let floor = if cached_commands == 0 { (self.target.as_millis() / 7).min(750) as u64 } else { 0 };
+        cap.min((compute.as_millis() as u64).max(floor).max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_is_charged_exactly_once_even_across_fractional_steps() {
+        let ms = Duration::from_millis;
+        let mut pace = HostedClock::new(5000, ms(200));
+        pace.observe(ms(50), ms(45));
+        pace.observe(ms(50), Duration::from_micros(20_100));
+        pace.observe(ms(50), Duration::from_micros(19_900));
+        assert_eq!(pace.foreground_cap(3000), 2915);
+        assert_eq!(pace.ponder_ms(2000, ms(2200)), 0);
+        assert_eq!(pace.ponder_ms(3000, ms(2200)), 40);
+        assert_eq!(pace.ponder_ms(8000, ms(5100)), 0);
+        assert_eq!(HostedClock::new(0, ms(100)).ponder_ms(2000, ms(500)), 0);
+        let obs = serde_json::json!({"exam":{"turn":10, "limit":10}});
+        assert_eq!(pace.decision_ms(3000, &obs, &ObsTracker::default(), ms(2200)), 2915);
+        assert_eq!(pace.decision_ms(50, &obs, &ObsTracker::default(), ms(2200)), 1);
+    }
+
+    #[test]
+    fn wall_target_debits_actual_http_once_and_never_extends_compute() {
+        let obs = serde_json::json!({"exam":{"turn":2, "limit":10}});
+        let ms = Duration::from_millis;
+        let mut pacing = HostedClock::new(5000, ms(200));
+        assert_eq!(pacing.compute_ms(5000, &obs, 0), 2634);
+        pacing.observe(ms(50), Duration::ZERO);
+        assert_eq!(pacing.compute_ms(5000, &obs, 32), 2757);
+        assert_eq!(pacing.compute_ms(2000, &obs, 32), 2000);
+        assert_eq!(pacing.compute_ms(5000, &obs, 100), 5000 - 250 - 3900 - 167);
+        pacing.observe(ms(600), Duration::ZERO);
+        assert_eq!(pacing.step, Some(Duration::from_micros(62_500)));
+        assert_eq!(pacing.compute_ms(5000, &obs, 20), 2509);
+        pacing.observe(ms(6000), Duration::ZERO);
+        assert_eq!(pacing.compute_ms(5000, &obs, 1), 1);
+        assert_eq!(HostedClock::new(0, ms(6000)).compute_ms(5000, &obs, 0), 5000);
+    }
+
+    #[test]
+    fn slow_open_does_not_starve_the_first_plan_or_renew_its_budget() {
+        let ms = Duration::from_millis;
+        let obs = serde_json::json!({"exam":{"turn":3, "limit":12}});
+        let mut pacing = HostedClock::new(5000, ms(1166));
+        pacing.observe(ms(99), Duration::ZERO);
+        pacing.observe(ms(418), Duration::ZERO);
+        assert_eq!(pacing.compute_ms(5000, &obs, 0), 714);
+        for delay in [105, 406, 408, 515] {
+            pacing.observe(ms(delay), Duration::ZERO);
+            assert_eq!(pacing.compute_ms(5000, &obs, 0), 714);
+        }
+        assert_eq!(pacing.compute_ms(300, &obs, 0), 300);
+        assert_eq!(pacing.compute_ms(5000, &obs, 30), 1);
+        assert_eq!(HostedClock::new(20_000, ms(21_000)).compute_ms(5000, &obs, 0), 750);
+    }
+
+    #[test]
+    fn long_opening_can_finish_without_replenishing_the_whole_episode() {
+        // Nine moves on turn one of a twelve-turn exam spent the ordinary
+        // 600 ms floor before the next screen could certify a plan.
+        let ms = Duration::from_millis;
+        let obs = serde_json::json!({"exam":{"turn":1, "limit":12}});
+        let mut pace = HostedClock::new(4200, ms(292));
+        let mut tracker = ObsTracker::default();
+        for rtt in [75, 74, 188, 52, 54, 57, 56, 56, 57] {
+            pace.observe(ms(rtt), Duration::ZERO);
+        }
+        let elapsed = pace.spent + ms(599);
+        assert_eq!(pace.compute_ms(3000, &obs, 0), 600);
+        assert_eq!(pace.decision_ms(3000, &obs, &tracker, elapsed), 600);
+        tracker.seed_tracker.initialized = true;
+        assert_eq!(pace.decision_ms(3000, &obs, &tracker, elapsed), 919);
+        assert_eq!(pace.decision_ms(650, &obs, &tracker, elapsed), 650);
+        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(220)), 600);
+        for stall in [200, 2000, 3000] {
+            pace.observe(ms(stall), Duration::ZERO);
+            assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(599)), 919);
+            assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(1300)), 1050);
+        }
+        tracker.seed_tracker.failed = true;
+        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(700)), 600);
+        tracker.seed_tracker.failed = false;
+        tracker.open_plan.commands_at_search = 12;
+        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(700)), 600);
+        tracker.open_plan.commands_at_search = 0;
+        assert_eq!(HostedClock::new(0, ms(0)).decision_ms(3000, &obs, &tracker, elapsed), 3000);
+        assert_eq!(HostedClock::new(9000, ms(8700)).decision_ms(3000, &obs, &tracker, ms(9900)), 1100);
+    }
+}

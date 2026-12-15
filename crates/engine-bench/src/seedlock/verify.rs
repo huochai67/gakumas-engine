@@ -274,7 +274,9 @@ impl SeedTracker {
                 self.lock_turn = Some(board.turn);
                 self.locked_seed = Some(seed);
                 self.locked_burn = Some(burn);
-                eprintln!("  [seedlock] LOCKED on T{} via public-replay (T1_scan={:.0}ms)", board.turn, self.scan_ms);
+                if opening_trace() {
+                    eprintln!("  [seedlock] LOCKED on T{} via public-replay (T1_scan={:.0}ms)", board.turn, self.scan_ms);
+                }
                 self.locked_engine = Some(board);
                 self.deal_index = None;
                 self.price_seeds.clear();

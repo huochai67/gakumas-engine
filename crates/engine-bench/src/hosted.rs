@@ -7,14 +7,16 @@
 //!     one single dev row without polluting the leaderboard.
 //!   - `--mode formal` requires explicit `confirm_formal = true`, a non-empty `family`, and `label`.
 //!   - Automatically clamps local think budget to leave safe RTT headroom below `step_seconds`.
+mod journal;
+mod ponder;
+use journal::{match_completed, prior_receipts, HostedReceipt, SeedSearch};
+use ponder::PonderLog;
 use crate::policy::{decide_action, ObsTracker, PimcConfig};
 use crate::problem::BenchMasterIndex;
 use crate::runner::EpisodeRow;
 use engine_core::R;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -108,261 +110,6 @@ fn api_request(
         }
     }
     Err(last_err)
-}
-
-// Only the local Hosted JSONL has request clocks. Its flattened episode fields
-// remain the same ones read by resume and the common offline comparison tools.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HostedReceipt<'a> {
-    #[serde(flatten)]
-    row: &'a EpisodeRow,
-    eval_id: &'a str,
-    open_request_ms: f64,
-    step_request_ms: &'a [f64],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    seed_search: Option<&'a SeedSearch>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ponder: Option<&'a PonderLog>,
-}
-
-/// Local telemetry only. No candidate keys, deck orders or unplayed commands.
-#[derive(Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SeedSearch {
-    first_lock_turn: Option<i32>,
-    last_plan_score: Option<i64>,
-    first_plan_score: Option<i64>,
-    search_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agreement_at_search: Option<usize>,
-    before_plan_ms: f64,
-    scan_ms: f64,
-    retired: bool,
-}
-
-impl SeedSearch {
-    fn observe(&mut self, tracker: &ObsTracker, decision: &crate::Decision) {
-        self.scan_ms = self.scan_ms.max(tracker.seed_tracker.scan_ms);
-        if let Some(turn) = tracker.seed_tracker.lock_turn {
-            self.first_lock_turn.get_or_insert(turn);
-        } else if self.first_lock_turn.is_some() {
-            self.retired = true;
-        }
-        if let Some(score) = decision.meta["planScore"].as_i64() {
-            self.first_plan_score.get_or_insert(score);
-            self.last_plan_score = Some(score);
-            self.search_count += usize::from(!decision.early_stop);
-            if decision.meta["independentAgreement"] == true {
-                self.agreement_at_search.get_or_insert(self.search_count);
-            }
-        } else if self.first_plan_score.is_none() {
-            self.before_plan_ms += decision.elapsed_ms;
-        }
-    }
-}
-
-/// Time spent improving an already issued route while a response is in
-/// flight. Report both clocks so overlap is charged once as computation.
-#[derive(Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PonderLog {
-    attempts: usize,
-    improved: usize,
-    pauses: usize,
-    skipped: usize,
-    search_ms: f64,
-    overlap_ms: f64,
-    rollouts: u64,
-}
-
-impl PonderLog {
-    fn account(&mut self, sent: Instant, received: Instant, start: Instant, end: Instant) {
-        self.attempts += 1;
-        self.search_ms += end.duration_since(start).as_secs_f64() * 1000.0;
-        self.overlap_ms += end.min(received).saturating_duration_since(start.max(sent)).as_secs_f64() * 1000.0;
-    }
-}
-
-// Send the chosen command immediately. The worker has no network handle and
-// only searches the successor predicted by an already authenticated model.
-// It cannot send actions, alter the PRNG of the player, or outlive this step.
-fn send_and_ponder(
-    job: Option<crate::policy::open_plan::PonderJob>,
-    log: &mut PonderLog,
-    send: impl FnOnce() -> R<Value>,
-) -> (R<Value>, Duration, Option<(engine_core::search::route::RouteResult, bool)>) {
-    let Some(job) = job else {
-        let sent = Instant::now();
-        return (send(), sent.elapsed(), None);
-    };
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            let start = Instant::now();
-            let quote = job.run();
-            (start, Instant::now(), quote)
-        });
-        let sent = Instant::now();
-        let result = send();
-        let received = Instant::now();
-        let (start, end, quote) = worker.join().unwrap();
-        log.account(sent, received, start, end);
-        (result, received.duration_since(sent), quote)
-    })
-}
-
-/// Predict remaining HTTP time from this episode alone. The target is soft:
-/// a pending request can outlast it and a completed run still needs a reply
-/// for every legal command. Never extend the user's compute allowance.
-struct WallTarget {
-    target: Duration,
-    spent: Duration,
-    step: Option<Duration>,
-}
-
-impl WallTarget {
-    fn new(target_ms: u64, opening: Duration) -> Self {
-        Self {
-            target: Duration::from_millis(target_ms),
-            spent: opening,
-            step: None,
-        }
-    }
-
-    fn observe(&mut self, elapsed: Duration) {
-        self.spent = self.spent.saturating_add(elapsed);
-        self.step = Some(self.step.map_or(elapsed, |old| {
-            // Charge an outlier in full for this request, but avoid predicting
-            // that same network stall on every future play.
-            let clipped = elapsed.min(old.saturating_mul(2));
-            old.saturating_mul(3).saturating_add(clipped) / 4
-        }));
-    }
-
-    fn ponder_ms(&self, cap: u64, wall: Duration, overlap_ms: f64) -> u64 {
-        if self.target.is_zero() || wall >= self.target { return 0; }
-        let active_ms = wall.saturating_sub(self.spent).as_millis() as u64;
-        let headroom = cap.saturating_sub(active_ms).saturating_sub(overlap_ms.ceil() as u64)
-            .saturating_sub(125);
-        let estimated = self.step.unwrap_or_default().as_millis() as u64;
-        (estimated.saturating_mul(4) / 5).min(65).min(headroom)
-    }
-
-    /// A long sequence of public decisions may already have consumed the
-    /// ordinary opening floor. Keep a little room for certification and a
-    /// first solve, bounded across the entire opening. The wall clock only
-    /// tightens the configured compute budget, never extends it.
-    fn decision_ms(&self, cap: u64, obs: &Value, tracker: &ObsTracker, elapsed: Duration) -> u64 {
-        let plan = &tracker.open_plan;
-        let nominal = self.compute_ms(cap, obs, plan.commands.len());
-        if self.target.is_zero() || nominal >= cap || !tracker.seed_tracker.initialized
-            || tracker.seed_tracker.failed || plan.commands_at_search != 0
-        {
-            return nominal;
-        }
-        // Once the policy retires the replay model it clears the tracker.
-        // Never advance this ceiling as commands or requests accumulate.
-        let ceiling = (self.target / 4).min(Duration::from_millis(1100));
-        let used = elapsed.saturating_sub(self.spent);
-        let protect = (used.saturating_add(Duration::from_millis(320))).min(ceiling);
-        nominal.max(cap.min(protect.as_millis() as u64))
-    }
-
-    fn compute_ms(&self, cap: u64, obs: &Value, cached_commands: usize) -> u64 {
-        if self.target.is_zero() {
-            return cap;
-        }
-        let estimate = if cached_commands > 0 {
-            // Hosted normally resolves Selects within a command. If an actual
-            // prompt arrives the next estimate includes its observed cost.
-            cached_commands.min(300) as u32
-        } else {
-            let exam = &obs["exam"];
-            let turn = exam["turn"].as_u64().unwrap_or(1);
-            let limit = exam["limit"].as_u64().unwrap_or(10);
-            let turns = limit.saturating_sub(turn).min(99) as u32 + 1;
-            3 * turns + 2
-        };
-        let expected = self.step.unwrap_or(Duration::from_millis(60));
-        // Leave time to solve once even when a long command count or high
-        // latency suggests the target will be difficult to reach.
-        let fraction = if cached_commands == 0 { 60 } else { 78 };
-        // Reserving the mean alone leaves little room for correlated RTT
-        // changes. Return the extra slack as each actual response arrives.
-        let count = f64::from(estimate);
-        let padding = (0.8 * count.sqrt()).min(0.2 * count);
-        let reserve = expected.mul_f64(count + padding).min(self.target / 100 * fraction);
-        // Final replies include persistence work. Reserve a little extra
-        // for that long tail, distinct from the CPU scheduling allowance.
-        let final_reply = (self.target / 30).min(Duration::from_millis(180));
-        let compute = self.target.saturating_sub(self.spent.saturating_add(reserve).saturating_add(final_reply));
-        // A slow open followed by a few stalls can eat even the unreserved
-        // 40%. Without a route that would force the cheap screen policy for
-        // the rest of the episode. Protect a small cumulative allowance for
-        // inference and one solve. EpisodeBudget still subtracts prior work.
-        let floor = if cached_commands == 0 {
-            (self.target.as_millis() / 7).min(750) as u64
-        } else {
-            0
-        };
-        cap.min((compute.as_millis() as u64).max(floor).max(1))
-    }
-}
-
-/// A new hosted run gets a distinct server-side eval. Never let stale
-/// (problem, slot) keys from another log silently skip the new evaluation.
-/// Keep the raw attempts in the journal, retry unfinished slots on resume.
-fn prior_receipts(path: Option<&Path>, resume: Option<&str>) -> R<(Vec<EpisodeRow>, bool)> {
-    let Some(path) = path else { return Ok((Vec::new(), false)); };
-    if !path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
-        return Ok((Vec::new(), false));
-    }
-    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() { return Err(format!("expected a file at {}", path.display())); }
-    if meta.len() == 0 { return Ok((Vec::new(), false)); }
-    let Some(expected) = resume else {
-        return Err(format!("{} contains prior results. Use a fresh --out for a new evaluation or --resume <eval-id> to continue one.", path.display()));
-    };
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Logged {
-        eval_id: Option<String>,
-        #[serde(flatten)]
-        row: EpisodeRow,
-    }
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut completed = HashSet::new();
-    let mut rows = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() { continue; }
-        let Logged { eval_id, row } = serde_json::from_str(line)
-            .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
-        if eval_id.as_deref().is_some_and(|id| id != expected) || row.seed != 0 {
-            return Err(format!("{}:{} belongs to a different run", path.display(), i + 1));
-        }
-        if row.finished {
-            if !completed.insert((row.id.clone(), row.slot)) {
-                return Err(format!("duplicate finished receipt {}#{}", row.id, row.slot));
-            }
-            rows.push(row);
-        }
-    }
-    Ok((rows, !text.ends_with('\n')))
-}
-
-/// Older clients did not attach the evaluation id to each receipt. Compare
-/// those, too, against the judge before resuming or reporting a combined run.
-fn match_completed(rows: &[EpisodeRow], info: &Value) -> R<()> {
-    let Some(done) = info["done"].as_array() else { return Ok(()); };
-    let scores: HashMap<_, _> = done.iter().filter_map(|d| {
-        Some(((d["id"].as_str()?, d["slot"].as_u64()?), d["score"].as_f64()?))
-    }).collect();
-    for row in rows {
-        if scores.get(&(row.id.as_str(), row.slot as u64)) != Some(&f64::from(row.score)) {
-            return Err(format!("receipt {}#{} does not match the completed slots in the requested evaluation", row.id, row.slot));
-        }
-    }
-    Ok(())
 }
 
 pub fn run_hosted_eval(
@@ -608,7 +355,7 @@ pub fn run_hosted_eval(
             Some(&serde_json::json!({ "id": prob_id, "slot": slot_num })),
         )?;
         let open_elapsed = ep_t0.elapsed();
-        let mut request_log = out_path.map(|p| (p, open_elapsed, Vec::new()));
+        let mut request_log = out_path.map(|p| (p, Vec::new()));
         let ep_id = open
             .get("episode")
             .and_then(Value::as_str)
@@ -616,15 +363,10 @@ pub fn run_hosted_eval(
             .to_owned();
         let mut obs = open.get("obs").cloned().unwrap_or(Value::Null);
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
-        let mut tracked = ObsTracker::for_episode(ep_t0);
-        let mut pace = WallTarget::new(cfg.wall_ms, open_elapsed);
+        let mut tracked = ObsTracker::for_hosted(ep_t0, cfg.wall_ms, open_elapsed);
         let mut current = pimc.clone();
         let mut ponder = PonderLog::default();
         let mut previous_ponder_ms = 0.0;
-        if pimc.mode == "seedlock-fast" {
-            tracked.note_round_trip(open_elapsed);
-        }
-        tracked.seed_tracker.online_hosted = true;
         // Public comparisons must not depend on an evaluation's slot number,
         // even as a source of artificial randomness. Match LocalJudge's tape.
         let mut world_rng = crate::policy::PUBLIC_TAPE_START;
@@ -638,8 +380,8 @@ pub fn run_hosted_eval(
 
         for _ in 0..300 {
             tracked.observe(&obs);
-            let cap = pimc.episode_ms.saturating_sub(ponder.overlap_ms.ceil() as u64).max(1);
-            current.episode_ms = pace.decision_ms(cap, &obs, &tracked, ep_t0.elapsed());
+            current.episode_ms = tracked.foreground_ms(pimc.episode_ms, &obs);
+            let predicted = SeedSearch::forecast(&tracked);
             let mut dec = match decide_action(idx, &obs, &loadout, &mut tracked, &mut world_rng, &current) {
                 Ok(d) => d,
                 Err(e) => {
@@ -649,13 +391,15 @@ pub fn run_hosted_eval(
                 }
             };
             step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
-            if let Some(stats) = &mut seed_search { stats.observe(&tracked, &dec); }
+            if let Some(stats) = &mut seed_search {
+                stats.observe(&tracked, &dec, step_ms.len() - 1, &obs, predicted);
+            }
             total_rollouts += dec.rollouts;
             if dec.meta["ponderImproved"] == true { ponder.improved += 1; }
             if dec.meta["ponderPaused"] == true { ponder.pauses += 1; }
             if previous_ponder_ms > 0.0 { dec.meta["previousPonderMs"] = previous_ponder_ms.into(); }
             tracked.record_action(&obs, &dec.action);
-            let spare_ms = pace.ponder_ms(pimc.episode_ms, ep_t0.elapsed(), ponder.overlap_ms);
+            let spare_ms = tracked.ponder_ms(pimc.episode_ms);
             let job = if tracked.skipped_ponder(spare_ms) {
                 ponder.skipped += 1;
                 None
@@ -663,8 +407,7 @@ pub fn run_hosted_eval(
                 let seed = world_rng.wrapping_add((step_ms.len() as u32).wrapping_mul(0x9e37_79b9));
                 tracked.ponder_job(&pimc, spare_ms, seed)
             } else { None };
-            let before_ponder = ponder.search_ms;
-            let (response, elapsed, quote) = send_and_ponder(job, &mut ponder, || api_request(
+            let reply = ponder.send(job, || api_request(
                 &agent,
                 &cfg.base_url,
                 &token,
@@ -676,18 +419,15 @@ pub fn run_hosted_eval(
                     "client_ms": ((dec.elapsed_ms + previous_ponder_ms) * 100.0).round() / 100.0,
                 })),
             ));
-            previous_ponder_ms = ponder.search_ms - before_ponder;
-            if pimc.uses_seed() && response.is_ok() {
-                tracked.note_round_trip(elapsed);
-                pace.observe(elapsed);
-            }
-            if let Some((_, _, steps)) = &mut request_log { steps.push(elapsed.as_secs_f64() * 1000.0); }
-            if let Some((route, agreed)) = quote {
+            previous_ponder_ms = reply.search_ms;
+            tracked.note_round_trip(reply.elapsed, reply.overlap);
+            if let Some((_, steps)) = &mut request_log { steps.push(reply.elapsed.as_secs_f64() * 1000.0); }
+            if let Some((route, agreed)) = reply.quote {
                 total_rollouts += route.rollouts;
                 ponder.rollouts += route.rollouts;
                 tracked.open_plan.offer(route, agreed);
             }
-            let rep = match response {
+            let rep = match reply.response {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
@@ -726,31 +466,16 @@ pub fn run_hosted_eval(
             step_ms,
             error: err_msg,
         };
-        if let Some((p, open, requests)) = request_log {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-            }
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .map_err(|e| e.to_string())?;
+        if let Some((path, requests)) = request_log {
             let receipt = HostedReceipt {
                 row: &row,
                 eval_id: &eval_id,
-                open_request_ms: open.as_secs_f64() * 1000.0,
+                open_request_ms: open_elapsed.as_secs_f64() * 1000.0,
                 step_request_ms: &requests,
                 seed_search: seed_search.as_ref(),
                 ponder: (cfg.wall_ms > 0).then_some(&ponder),
             };
-            if needs_separator {
-                f.write_all(b"\n").map_err(|e| e.to_string())?;
-                needs_separator = false;
-            }
-            serde_json::to_writer(&mut f, &receipt).map_err(|e| e.to_string())?;
-            f.write_all(b"\n").map_err(|e| e.to_string())?;
+            receipt.append(path, &mut needs_separator)?;
         }
         eprintln!(
             "[hosted {:>3}/{}] {}#{} score={:<7} steps={:<2} {:.2}s{}",
@@ -772,147 +497,7 @@ pub fn run_hosted_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn concurrent_search_cannot_spend_the_same_time_twice() {
-        let ms = Duration::from_millis;
-        let start = Instant::now();
-        let mut log = PonderLog::default();
-        log.account(start, start + ms(60), start + ms(5), start + ms(40));
-        log.account(start + ms(10), start + ms(60), start, start + ms(100));
-        log.account(start, start + ms(60), start + ms(70), start + ms(80));
-        assert_eq!(log.attempts, 3);
-        assert_eq!((log.overlap_ms, log.search_ms), (85.0, 145.0));
-        let mut pace = WallTarget::new(5000, ms(200));
-        pace.observe(ms(50));
-        assert_eq!(pace.ponder_ms(2000, ms(2100), log.overlap_ms), 0);
-        assert_eq!(pace.ponder_ms(3000, ms(2100), log.overlap_ms), 40);
-        assert_eq!(pace.ponder_ms(8000, ms(5100), 0.0), 0);
-        assert_eq!(WallTarget::new(0, ms(100)).ponder_ms(2000, ms(500), 0.0), 0);
-    }
-
-    #[test]
-    fn wall_target_debits_actual_http_once_and_never_extends_compute() {
-        let obs = serde_json::json!({"exam":{"turn":2, "limit":10}});
-        let ms = Duration::from_millis;
-        let mut pacing = WallTarget::new(5000, ms(200));
-        assert_eq!(pacing.compute_ms(5000, &obs, 0), 2634);
-        pacing.observe(ms(50));
-        assert_eq!(pacing.compute_ms(5000, &obs, 32), 2757);
-        assert_eq!(pacing.compute_ms(2000, &obs, 32), 2000);
-        assert_eq!(pacing.compute_ms(5000, &obs, 100), 5000 - 250 - 3900 - 167);
-        pacing.observe(ms(600));
-        assert_eq!(pacing.step, Some(Duration::from_micros(62_500)));
-        assert_eq!(pacing.compute_ms(5000, &obs, 20), 2509);
-        pacing.observe(ms(6000));
-        assert_eq!(pacing.compute_ms(5000, &obs, 1), 1);
-        assert_eq!(WallTarget::new(0, ms(6000)).compute_ms(5000, &obs, 0), 5000);
-    }
-
-    #[test]
-    fn slow_open_does_not_starve_the_first_plan_or_renew_its_budget() {
-        let ms = Duration::from_millis;
-        let obs = serde_json::json!({"exam":{"turn":3, "limit":12}});
-        let mut pacing = WallTarget::new(5000, ms(1166));
-        pacing.observe(ms(99));
-        pacing.observe(ms(418));
-        assert_eq!(pacing.compute_ms(5000, &obs, 0), 714);
-        for delay in [105, 406, 408, 515] {
-            pacing.observe(ms(delay));
-            assert_eq!(pacing.compute_ms(5000, &obs, 0), 714);
-        }
-        assert_eq!(pacing.compute_ms(300, &obs, 0), 300);
-        assert_eq!(pacing.compute_ms(5000, &obs, 30), 1);
-        assert_eq!(WallTarget::new(20_000, ms(21_000)).compute_ms(5000, &obs, 0), 750);
-    }
-
-    #[test]
-    fn long_opening_can_finish_without_replenishing_the_whole_episode() {
-        // Nine moves on turn one of a twelve-turn exam spent the ordinary
-        // 600 ms floor before the next screen could certify a plan.
-        let ms = Duration::from_millis;
-        let obs = serde_json::json!({"exam":{"turn":1, "limit":12}});
-        let mut pace = WallTarget::new(4200, ms(292));
-        let mut tracker = ObsTracker::default();
-        for rtt in [75, 74, 188, 52, 54, 57, 56, 56, 57] {
-            pace.observe(ms(rtt));
-        }
-        let elapsed = pace.spent + ms(599);
-        assert_eq!(pace.compute_ms(3000, &obs, 0), 600);
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, elapsed), 600);
-        tracker.seed_tracker.initialized = true;
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, elapsed), 919);
-        assert_eq!(pace.decision_ms(650, &obs, &tracker, elapsed), 650);
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(220)), 600);
-        for stall in [200, 2000, 3000] {
-            pace.observe(ms(stall));
-            assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(599)), 919);
-            assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(1300)), 1050);
-        }
-        tracker.seed_tracker.failed = true;
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(700)), 600);
-        tracker.seed_tracker.failed = false;
-        tracker.open_plan.commands_at_search = 12;
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(700)), 600);
-        tracker.open_plan.commands_at_search = 0;
-        assert_eq!(WallTarget::new(0, ms(0)).decision_ms(3000, &obs, &tracker, elapsed), 3000);
-        assert_eq!(WallTarget::new(9000, ms(8700)).decision_ms(3000, &obs, &tracker, ms(9900)), 1100);
-    }
-
-    #[test]
-    fn receipt_tracks_lock_and_loss_without_exporting_candidates() {
-        let mut stats = SeedSearch::default();
-        let mut tracker = ObsTracker::default();
-        let mut d = crate::Decision {
-            action: serde_json::json!(["end"]),
-            meta: serde_json::json!({}),
-            elapsed_ms: 35.0,
-            rollouts: 0,
-            early_stop: true,
-        };
-        stats.observe(&tracker, &d);
-        tracker.seed_tracker.scan_ms = 21.5;
-        tracker.seed_tracker.lock_turn = Some(2);
-        tracker.seed_tracker.locked_seed = Some(1_234_567);
-        d.meta = serde_json::json!({"planScore":71});
-        d.early_stop = false;
-        stats.observe(&tracker, &d);
-        d.meta["planScore"] = 90.into();
-        d.early_stop = true;
-        stats.observe(&tracker, &d);
-        tracker.seed_tracker = Default::default();
-        d.meta = serde_json::json!({});
-        stats.observe(&tracker, &d);
-        let v = serde_json::to_value(&stats).unwrap();
-        assert_eq!(v, serde_json::json!({
-            "firstLockTurn":2, "beforePlanMs":35.0, "scanMs":21.5, "retired":true,
-            "firstPlanScore":71, "lastPlanScore":90, "searchCount":1
-        }));
-        d.early_stop = false;
-        d.meta = serde_json::json!({"planScore":91, "independentAgreement":true});
-        stats.observe(&tracker, &d);
-        stats.observe(&tracker, &d);
-        assert_eq!(serde_json::to_value(stats).unwrap()["agreementAtSearch"], 2);
-    }
-
-    #[test]
-    fn fresh_log_cannot_skip_a_new_eval_and_resume_retries_incomplete_rows() {
-        let path = std::env::temp_dir().join(format!("seedlock-log-{}.jsonl", std::process::id()));
-        let mut log = OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
-        writeln!(log, "{}", serde_json::json!({"id":"A","slot":0,"score":100,"finished":true})).unwrap();
-        write!(log, "{}", serde_json::json!({"evalId":"same","id":"B","slot":0,"score":0,"finished":false})).unwrap();
-        drop(log);
-        assert!(prior_receipts(Some(&path), None).is_err());
-        assert!(prior_receipts(Some(&path), Some("wrong")).is_err());
-        let (rows, needs_separator) = prior_receipts(Some(&path), Some("same")).unwrap();
-        assert!(needs_separator);
-        assert_eq!(rows.len(), 1);
-        let mut info = serde_json::json!({"done":[{"id":"A","slot":0,"score":100.0}]});
-        match_completed(&rows, &info).unwrap();
-        info["done"][0]["score"] = 80.into();
-        assert!(match_completed(&rows, &info).is_err());
-        fs::remove_file(path).unwrap();
-    }
+    use std::fs;
 
     #[test]
     fn invalid_hosted_policy_precedes_token_network_and_output() {
