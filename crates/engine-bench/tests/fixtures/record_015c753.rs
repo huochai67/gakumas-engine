@@ -2,6 +2,10 @@
 //! In a clean checkout of 015c753d9a1aad6a910c36972a595b34ca804e1c, copy this
 //! file and legacy_cases.rs to crates/engine-bench/examples/, then run:
 //! cargo run --release -p engine-bench --example record_015c753 -- <data-dir> <new-output-file>
+//! The recorder applies the manual affordability rule introduced in 925e1b7
+//! using the standalone legacy engine's own price calculation. The legacy
+//! checkout stays unmodified. Omit the additional check to reproduce the
+//! original pre-925e1b7 fixture.
 //! SHA-256 of inputs: master.gkmp 808144a39f4ca4a52b4d019f9fe6cfb115233505a03c12a438c94aad64022320,
 //! review-compact.gkc 21f79ae71c3e0d1edd9203b79f0f7fcf4139fd2b49b4b442506db72a23fc6755,
 //! bench/hif-problems.json 61b96e7ee86070c07fcdfa4250beb17841c7a68f5be74d6e0173fb33d91fddba.
@@ -39,7 +43,14 @@ fn record(label: String, mut e: Engine, seed: u64) -> Board {
         assert!(steps.len() < 160, "unfinished {label} at step limit");
         let mut menu = Vec::new();
         for i in 0..e.pools.hand.len() {
-            if e.can_play_card(i).unwrap_or_else(|err| panic!("{label} card {i}: {err}")) { menu.push(i as i32); }
+            if !e.can_play_card(i).unwrap_or_else(|err| panic!("{label} card {i}: {err}")) { continue; }
+            // 015c753 checked these resources only in hosted mode. Since
+            // 925e1b7, native menus must check them too. Do not turn on hosted
+            // mode, which would also change unrelated triggers and Selects.
+            let cost = e.clone().card_stats(e.pools.hand[i]).unwrap();
+            if cost.full_power > 0 && cost.full_power > e.full_power_point { continue; }
+            if cost.aggressive > 0 && cost.aggressive > e.status_value("enthusiastic") { continue; }
+            menu.push(i as i32);
         }
         for (i, d) in e.drinks.iter().enumerate() {
             if d.uses > 0 { menu.push(-2 - i as i32); }

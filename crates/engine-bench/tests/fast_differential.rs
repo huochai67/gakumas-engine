@@ -1,5 +1,6 @@
-//! Per-action compatibility with the independent, pre-SimCore Engine at 015c753.
-//! `fixtures/record_015c753.rs` is an offline recorder, not linked into this test.
+//! Per-action compatibility with the independent pre-SimCore Engine at 015c753.
+//! The offline recorder applies 925e1b7's manual affordability rule to legacy
+//! menus. Neither this test nor the recorder derives expectations from SimCore.
 #[path = "fixtures/legacy_cases.rs"]
 mod legacy_cases;
 
@@ -98,7 +99,7 @@ fn real_gate(full: bool, mut gold: BTreeMap<String, Board>) {
     assert!(failures.is_empty(), "{} incompatible boards:\n{}", failures.len(), failures.join("\n"));
     assert_eq!(hif, if full { N_MECHANIC * N_SEED } else { N_MECHANIC });
     assert_eq!(captures, if full { N_CAPTURE } else { 24 });
-    assert_eq!(steps, if full { 9_483 + 740 } else { 633 }, "completed legacy actions");
+    assert_eq!(steps, if full { 9_481 + 731 } else { 633 }, "completed legacy actions");
     if full { assert_eq!(gold.into_keys().collect::<Vec<_>>(), ["portable"]); }
 }
 
