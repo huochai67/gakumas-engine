@@ -52,6 +52,27 @@ fn concentration_layers_that_expire_together_keep_the_judges_rounding_order() {
 }
 
 #[test]
+fn three_concentration_rows_round_once_per_group_on_hosted() {
+    let master = master(tables());
+    for hosted in [false, true] {
+        let mut opts = opening();
+        opts["hostedAudition"] = data!(hosted);
+        let mut sim = FastEngine::from_opening_cell(master.clone(), opts).unwrap();
+        for (permil, turns) in [(200, 2), (100, 1), (200, 3)] {
+            sim.apply_status(StatusKind::lessonBuffMultiple, permil, turns, 0, 0, 0, NONE16).unwrap();
+        }
+        for (focus, actual) in [(44, 66), (102, 153), (100, 150)] {
+            sim.st.concentration = focus;
+            assert_eq!(sim.calc_add_param(0, ParamOpts::default()), actual + i32::from(!hosted));
+        }
+        // [20%, 25%, 20%] at 100 must still round up. Summing all the
+        // percentages before adding 1.0 would incorrectly give 165.
+        sim.apply_status(StatusKind::lessonBuffMultiple, 150, 1, 0, 0, 0, NONE16).unwrap();
+        assert_eq!(sim.calc_add_param(0, ParamOpts::default()), 166);
+    }
+}
+
+#[test]
 fn unresolved_children_report_in_execution_order_in_master_and_inline_chains() {
     for (op, phase, delay) in [("ExamChainEffect", None, 0), ("ExamEffectTimer", Some(0), 40_003), ("ExamEffectTimerEndTurn", Some(1), 1)] {
         let root = data!({"id":"parent","effectType":op,"effectValue1":1,"effectTurn":40_003,

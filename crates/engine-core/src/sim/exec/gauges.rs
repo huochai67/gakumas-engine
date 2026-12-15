@@ -82,19 +82,22 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             return 1.0;
         }
         let ku = k as u8;
-        let mut m = 1.0f32;
-        // Hosted concentration bonuses accumulate from the newest row.
-        // (1 + 0.10) + 0.55 and (1 + 0.55) + 0.10 give different ceil
-        // results at 140 concentration, so preserve the f32 addition order.
         if k == StatusKind::lessonBuffMultiple && self.round.hosted_audition {
-            for i in (0..self.layer_count()).rev() {
+            // Grouping inferred from hosted replays. Keep the newest live
+            // row with 1.0 and subtotal the older rows separately, in f32.
+            // Flattening either group changes the ceil at integer boundaries
+            // (140 x [55%, 10%] or 44 x [20%, 10%, 20%]).
+            let (mut older, mut newest) = (0.0f32, 0.0f32);
+            for i in 0..self.layer_count() {
                 let l = self.layer_ref(i);
                 if l.kind == ku && (!live || l.turns > 0) {
-                    m += p(l.value);
+                    older += newest;
+                    newest = p(l.value);
                 }
             }
-            return m;
+            return (1.0 + newest) + older;
         }
+        let mut m = 1.0f32;
         for i in 0..self.st.n_layers as usize {
             let l = &self.st.layers[i];
             if l.kind == ku && (!live || l.turns > 0) {
