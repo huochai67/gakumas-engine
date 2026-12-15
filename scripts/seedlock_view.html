@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Seedlock · 短预算逐局对照</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#152f3d;--muted:#516774;--green:#007965;--red:#b74723;--line:#d7e0e3}
+body{margin:0;background:#f3f6f5;color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1220px,95vw);margin:30px auto 55px}
+header,nav,.bar,.legend,.tools,.title{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+header,.title{justify-content:space-between}
+small,.note,label,footer{color:var(--muted);font-size:13px}
+h1,h2,p{margin:0}h1{font-size:29px;letter-spacing:-.5px}h2{font-size:17px;line-height:1.4}
+#under10{display:inline-flex;flex-wrap:wrap;gap:0 10px}#under10 span{white-space:nowrap}
+.eyebrow{letter-spacing:2px;font-weight:700;font-size:11px;color:var(--green)}
+button,select,input{font:inherit;color:var(--ink);background:white;border:1px solid #b9c9cb;border-radius:7px;padding:6px 11px;cursor:pointer}
+button:hover,select:hover{border-color:var(--green)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #2f86a6;outline-offset:2px}
+nav{gap:3px;padding:3px;border:1px solid var(--line);border-radius:10px;background:white}
+nav button{border:0;font-weight:600}
+nav button[aria-pressed=true]{color:white;background:var(--ink)}
+.bar{margin-top:18px;padding:14px 20px;gap:18px;background:#e7eeec;border-radius:12px}
+label{display:flex;align-items:center;gap:8px;font-weight:600}
+select,input{font-size:14px;min-width:116px}
+#method{margin:12px 0 16px}
+#account{margin:-2px 0 14px;padding:14px 22px}
+#account[hidden]{display:none}
+#account .tape{display:flex;height:12px;margin:9px 0 8px;overflow:hidden;border-radius:4px}
+#account .legend{gap:6px 18px}
+.cpu{color:#096e60}.both{color:#866219}.network{color:#436484}
+.tape .cpu{background:#248d7c}.tape .both{background:#e4b347}.tape .network{background:#7494b5}
+#account .total{color:var(--ink);font-weight:600;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 5px}
+#account .total span{white-space:nowrap}
+#account .total strong{display:inline;font-size:16px}
+@media(max-width:590px){#account{padding:12px}#account .title{gap:3px;align-items:flex-start}#account .total strong{font-size:14px}}
+#budget{min-width:96px}
+#versions{margin-bottom:14px;padding-block:14px}
+#versions summary{font-weight:650;font-size:15px;cursor:pointer}
+#versions summary:hover{color:var(--green)}
+#versions button{font-family:"Segoe UI","Microsoft YaHei",sans-serif;padding:2px 9px;font-size:13px}
+#versions button[aria-pressed=true]{color:#fff;background:var(--green);border-color:var(--green)}
+#versions tr.current{background:#edf8f5}
+#versions td,#versions th{text-align:right;padding:6px 10px}
+#versions td:first-child,#versions th:first-child{text-align:left}
+#versions .scroll{overflow:auto;max-height:490px;margin:10px 0 8px}
+#versions p{font-size:12px;color:var(--muted)}
+.panel,.stats{background:#fff;border:1px solid var(--line);border-radius:13px;padding:18px 22px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+.stats div+div{border-left:1px solid var(--line);padding-left:22px}
+strong{display:block;font-size:26px;letter-spacing:-.5px;line-height:1.5}
+.charts{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(295px,1fr);gap:14px;margin-bottom:14px}
+.legend{gap:14px;color:var(--muted);font-size:12px}
+.legend span:before{content:"";display:inline-block;width:9px;height:9px;background:currentColor;border-radius:50%;margin-right:5px}
+.win{color:var(--green)}.loss{color:var(--red)}.tie{color:#637a89}
+svg{width:100%;display:block;overflow:visible}svg text{font:12px "Segoe UI","Microsoft YaHei",sans-serif;fill:var(--muted)}
+circle{cursor:pointer;stroke:#fff;stroke-width:.7;opacity:.81}
+circle:hover,circle.selected{stroke:var(--ink);stroke-width:2;opacity:1}
+#plot{position:relative;margin-top:9px}
+#focus{min-height:26px;padding-top:4px;font-size:13px}
+#subset:not(:empty){display:flex;gap:6px 22px;flex-wrap:wrap;padding:10px 12px;background:#eff6f4;margin-top:10px;border-radius:6px;font-size:13px}
+#subset span{white-space:nowrap}
+#dist{margin:23px 0 12px}
+.vrow{display:grid;grid-template-columns:113px 1fr 72px;align-items:center;gap:9px;margin:14px 0;font-size:13px}
+.vrow b{text-align:right}.track{background:#edf2f2;border-radius:3px;overflow:hidden}.track i{display:block;height:10px;background:#94a9b1}
+.vrow.active{color:var(--green);font-weight:650}.active .track i{background:var(--green)}
+hr{border:none;height:1px;background:var(--line);margin:16px 0}
+.trend{display:flex;justify-content:space-between;margin-top:8px;font-size:13px}
+input{cursor:text;width:160px}
+.wrap{overflow:auto;max-height:450px;margin-top:14px}
+table{border-collapse:separate;border-spacing:0;width:100%;text-align:right;white-space:nowrap}
+td,th{padding:8px 11px;border-bottom:1px solid #e5eaeb}
+th{font-size:12px;background:#f0f4f4;position:sticky;top:0;color:var(--muted);text-align:right}
+td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}
+td:first-child{font-family:Consolas,monospace;font-weight:650}
+tbody tr:hover,tbody tr.selected{background:#edf8f5}
+footer{margin-top:18px}footer p+p{margin-top:5px}
+@media(max-width:940px){.charts{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}.stats div:nth-child(3){border:0;padding-left:0}.stats div{padding:4px 0}.bar{display:grid;grid-template-columns:1fr 1fr}.bar label{justify-content:space-between}}
+@media(max-width:590px){main{margin-top:14px;width:94vw}h1{font-size:23px}.bar{display:flex;gap:8px;padding:10px}.bar label{width:100%;justify-content:space-between}.bar select{width:72%}.stats,.panel{padding:12px}.stats div+div{padding-left:10px}strong{font-size:21px}.stats small{font-size:11px}.title{gap:6px}.tools{gap:6px}#dist{margin-top:14px}.vrow{grid-template-columns:113px 1fr 66px}.note{font-size:12px}}
+@media print{body{background:white}.panel{break-inside:avoid}.wrap{max-height:none}button,input{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="eyebrow">H.I.F. · SEEDLOCK · GAKUMAS BENCH</div>
+<h1>短预算逐局对照</h1></div>
+<nav aria-label="样本来源"><button id="hosted" aria-pressed="true">线上 core120</button><button id="local" aria-pressed="false">本地探针</button><button id="pause" aria-pressed="false">早停对照</button></nav>
+</header>
+<div class="bar">
+<label>版本<select id="candidate"></select></label>
+<label>对照<select id="base"></select></label>
+<label>流派<select id="group"></select></label>
+<label>计时<select id="clock"></select></label>
+</div>
+<p id="method" class="note"></p>
+<section class="stats" aria-label="当前配对结果" aria-live="polite">
+<div><small>算术均分</small><strong id="mean"></strong><small id="delta"></small></div>
+<div><small>配对几何均比</small><strong id="geo"></strong><small id="counts"></small></div>
+<div><small id="timeLabel"></small><strong id="time"></strong><small id="p95"></small></div>
+<div><small id="limitLabel"></small><strong id="under"></strong><small id="under10" title="所选时间不超过 3 秒、10 秒、15 秒的局数"></small></div>
+</section>
+<section class="panel" id="account" hidden aria-label="端到端用时分解">
+<div class="title"><div class="total" id="equation"></div><small id="bottleneck"></small></div>
+<div class="tape" aria-hidden="true"></div><div class="legend" id="split"></div>
+</section>
+<div class="charts">
+<section class="panel">
+<div class="title"><h2>每局用时与得分比</h2>
+<div class="legend"><span class="win">胜</span><span class="tie">平</span><span class="loss">负</span></div></div>
+<div id="plot"><svg id="points" viewBox="0 0 670 280" role="img" aria-label="横轴为用时秒数，纵轴为得分比的对数刻度"></svg></div>
+<div id="focus"></div>
+<p class="note">纵轴为对数刻度。移动到圆点上查看成绩，点击定位明细。</p>
+</section>
+<section class="panel">
+<div class="title"><h2>同一批题的平均用时</h2><small>秒</small></div>
+<div id="dist"></div><hr>
+<h2>成对分差</h2>
+<div id="diffs"></div>
+</section>
+</div>
+<details class="panel" id="versions">
+<summary id="versTitle"></summary>
+<div class="scroll"><table><thead id="versionsHead"></thead><tbody id="versionsBody"></tbody></table></div>
+<p id="versTip"></p>
+</details>
+<section class="panel">
+<div class="title"><h2 id="detailHeading">逐局明细</h2>
+<div class="tools">
+<select id="filter" aria-label="局内诊断"></select>
+<select id="budget" aria-label="按所选时间筛选">
+<option value="all">全部用时</option>
+<option value="2">超过 2 s</option><option value="3">超过 3 s</option>
+<option value="5">超过 5 s</option><option value="10">超过 10 s</option>
+<option value="15">超过 15 s</option>
+</select>
+<input id="query" type="search" placeholder="按题号查找" aria-label="按题号查找">
+<select id="sort" aria-label="排序"><option value="gap">失分最多</option><option value="win">领先最多</option><option value="time">用时最长</option><option value="ratio">得分比最低</option><option value="name">题号顺序</option></select>
+</div></div>
+<p class="note" id="diagnosis"></p>
+<div id="subset" aria-live="polite"></div>
+<div class="wrap"><table><thead id="head"></thead><tbody id="body"></tbody></table></div>
+</section>
+<footer>
+<p>数据来自交接文档的逐局 CSV。比值使用所选对照的同格成绩作分母。best-known 固定在 2026-11-30，网站后续更新可能使比值变化。</p>
+<p>计算用时已计入与 HTTP 重叠的搜索，端到端从开局请求到结算。按表中毫秒数统计，显示到千分之一秒。早期版本仅保留整数毫秒。胜平负按分数判定，配对几何均比为逐局得分比的几何平均。</p>
+</footer>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), all=JSON.parse($("data").textContent);
+const names={reference:"best-known",v11:"v11 simcore","v12-sprint5":"v12 sprint5","v13-wall5":"v13 wall5","v14-rapid5":"v14 rapid5","v15-pause5":"v15 pause5","v16-vector3":"v16 vector3","v19-budget3":"v19 budget3",v12_5:"v12 · 5 s",v15_5:"v15 · 5 s",
+ a0_5:"A0 · 5 s",a3_5:"A3 · 5 s",a4_5:"A4 · 5 s",a5_5:"A5 · 5 s",v13_5:"v13 · 5 s",v14_5:"v14 · 5 s",v14_10:"v14 · 10 s",v14_15:"v14 · 15 s",v16_3:"v16 · 3 s",v17_2:"v17 · 2 s",v19_3:"v19 · 3 s",
+ aggressive:"干劲",review:"好印象",stance:"姿态",full_power:"全力",lesson_buff:"集中",parameter_buff:"好调",any:"全部",compute:"计算",wall:"含网络",http:"HTTP",overlap:"重叠搜索"};
+const title=x=>names[x]||x, fmt=x=>Math.round(x).toLocaleString("en-US");
+const sign=x=>(x>0?"+":"")+fmt(x), avg=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
+const secs=x=>(x/1000).toFixed(3), tone=x=>x>0?"win":x<0?"loss":"tie";
+const colors={win:"#007965",tie:"#637a89",loss:"#b74723"};
+function node(tag,text,cls){
+ const n=document.createElement(tag);
+ if(text!=null)n.textContent=text;
+ if(cls)n.className=cls;
+ return n;
+}
+function opts(id,keys,choice){
+ const n=$(id);n.replaceChildren(...keys.map(k=>new Option(title(k),k)));
+ n.value=choice;
+}
+let local=false,dataset,rows=[],clock=2,early=false;
+const groups={
+ any:["全部对局",()=>true],
+ missing:["未锁定",d=>d.lock_turn==null],
+ mismatch:["末次预测有误",d=>d.plan_error!=null&&d.plan_error!==0],
+ over:["有超时步",d=>d.over>0],
+ same:["与快照开局相同",d=>d.opening_matches_reference===1],
+ other:["与快照开局不同",d=>d.opening_matches_reference===0],
+};
+const pauseGroups={any:groups.any,paused:["独立同分早停",d=>d.pause_turn!=null],full:["未触发早停",d=>d.pause_turn==null]};
+const agreementGroups={...groups,
+ agreed:["独立同分早停",d=>d.agreement!=null],
+ first:["首次搜索就早停",d=>d.agreement===1],
+ later:["后续搜索才早停",d=>d.agreement>1],
+ none:["未触发同分早停",d=>d.agreement==null],
+};
+const availableGroups=()=>early?pauseGroups:rows[0].detail?.agreement!==undefined?agreementGroups:groups;
+function load(set){
+ local=set!==0;early=set===2;dataset=all[set];const v=dataset.versions;
+ ["hosted","local","pause"].forEach((id,i)=>$(id).setAttribute("aria-pressed",String(i===set)));
+ opts("candidate",v.filter(x=>x!=="reference"),v[v.length-1]);
+ opts("base",v,early?"v12_5":"v11");
+ opts("group",["any",...new Set(dataset.cases.map(r=>r[1]).sort())],"any");
+ opts("clock",local?["compute"]:dataset.transport?["wall","compute","http","overlap"]:["wall","compute"],local?"compute":"wall");
+ $("budget").value="all";
+ $("method").textContent=local?"本地显式牌序 · 每个计划 4 局 · 包含本地裁判用时。只在探针内比较，格子编号与线上牌序无关。":"线上保密牌序 · 每个编成前两格 · 只比较相同题号和格子。不同版本的网络状况可能不同。";
+ if(early)$("method").textContent="本地 Dev-60 子集 · 24 个编成各一局 · 含裁判用时。版本间还存在开局和搜索差异，分差不可全归因于早停。";
+ $("filter").replaceChildren();$("query").value="";update();
+}
+const timeName=()=>({1:"计算",2:"端到端",4:"HTTP",5:"重叠搜索"})[clock];
+function account(a){
+ const box=$("account");box.hidden=!dataset.transport;
+ if(box.hidden)return;
+ const mean=i=>avg(rows.map(r=>r.raw[a][i]));
+ const compute=mean(1),wall=mean(2),http=mean(4),overlap=mean(5);
+ $("equation").replaceChildren(node("strong","端到端 "+secs(wall)+" s"),
+    node("span","＝ 计算 "+secs(compute)),node("span","＋ HTTP "+secs(http)),node("span","− 重叠 "+secs(overlap)));
+ const missed=rows.filter(r=>r.raw[a][2]>5000);
+ const blocked=missed.filter(r=>r.raw[a][4]>5000).length;
+ const close=missed.filter(r=>r.raw[a][4]<=5000&&r.raw[a][2]<=5200).length;
+ $("bottleneck").textContent="端到端超 5 秒 "+missed.length+" 局，其中 HTTP 已超过 5 秒 "+blocked+" 局";
+ $("bottleneck").title="保持请求耗时和指令不变时，有 "+close+" 局只需少用至多 200 毫秒的请求外计算即可达到 5 秒。";
+ const tape=box.querySelector(".tape"),legend=$("split");
+ tape.replaceChildren();legend.replaceChildren();
+ for(const [name,cls,t] of [["请求外计算","cpu",compute-overlap],["重叠搜索","both",overlap],["其余 HTTP","network",http-overlap]]){
+   const part=node("i",null,cls);
+   part.style.flex=String(t)+" 1 0";tape.append(part);
+   legend.append(node("span",name+" "+secs(t)+" s",cls));
+ }
+}
+function pairedStats(data,a,b){
+ const logs=data.map(r=>Math.log(r.raw[a][0]/r.raw[b][0]));
+ const mu=avg(logs),ratio=Math.exp(mu),clusters=new Map();
+ data.forEach((r,i)=>{
+   const id=r.key.split("#")[0];
+   clusters.set(id,(clusters.get(id)||0)+logs[i]-mu);
+ });
+ const n=clusters.size,ss=Array.from(clusters.values()).reduce((s,v)=>s+v*v,0);
+ const se=n>1?ratio*Math.sqrt(ss*n/(n-1))/logs.length:null;
+ return {ratio,se};
+}
+function versionsTable(a,b){
+ const head=node("tr");
+ const tags=["版本","配对几何均比","聚类标准误","均分",timeName()+"均时 s","P95 s","≤ 3 s","≤ 5 s","≤ 10 s","≤ 15 s"];
+ head.append(...tags.map(k=>node("th",k)));
+ $("versionsHead").replaceChildren(head);
+ const fragment=document.createDocumentFragment();
+ for(const v of dataset.versions){
+   if(v==="reference")continue;
+   const tr=node("tr"),cell=node("td"),btn=node("button",title(v));
+   btn.type="button";btn.dataset.version=v;
+   btn.setAttribute("aria-pressed",String(v===a));
+   if(v===a)tr.className="current";
+   btn.onclick=()=>{
+     $("candidate").value=v;update();
+     const chosen=Array.from($("versionsBody").querySelectorAll("button")).find(t=>t.dataset.version===v);
+     chosen.focus({preventScroll:true});
+   };
+   cell.append(btn);tr.append(cell);
+   const {ratio,se}=pairedStats(rows,v,b);
+   const timing=rows.map(r=>r.raw[v][clock]).sort((x,y)=>x-y);
+   tr.append(node("td",ratio.toFixed(4)+" ×",tone(ratio-1)),node("td",se==null?"—":se.toFixed(4)),
+      node("td",fmt(avg(rows.map(r=>r.raw[v][0])))), node("td",secs(avg(timing))),
+      node("td",secs(timing[Math.ceil(.95*timing.length)-1])));
+   for(const s of [3,5,10,15])tr.append(node("td",timing.filter(t=>t<=s*1000).length));
+   fragment.append(tr);
+ }
+ $("versionsBody").replaceChildren(fragment);
+ $("versTitle").textContent="各版分数与用时 · 对照 "+title(b)+" · "+rows.length+" 局";
+ $("versTip").textContent="点版本名查看明细。按题号聚类估计标准误，同题的不同牌序合并计算。末四列按"+timeName()+"用时统计局数。";
+}
+function update(){
+ const a=$("candidate").value,b=$("base").value,g=$("group").value;
+ clock=({compute:1,wall:2,http:4,overlap:5})[$("clock").value];
+ rows=dataset.cases.filter(c=>g==="any"||g===c[1]).map(([key,kind,r])=>{
+   const ca=r[a],cb=r[b];
+   return {key,kind,score:ca[0],base:cb[0],gap:ca[0]-cb[0],ratio:ca[0]/cb[0],time:ca[clock],old:cb[clock],raw:r,detail:ca[3]};
+ });
+ const n=rows.length,mean=avg(rows.map(r=>r.score)),{ratio:geo,se}=pairedStats(rows,a,b);
+ const times=rows.map(r=>r.time).sort((a,b)=>a-b),num=t=>times.filter(x=>x<=t).length;
+ const count=t=>rows.filter(r=>tone(r.gap)===t).length;
+ $("mean").textContent=fmt(mean);
+ $("delta").textContent="相差 "+sign(avg(rows.map(r=>r.gap)))+" 分";
+ $("geo").textContent=geo.toFixed(4)+" ×";$("geo").className=tone(geo-1);
+ $("counts").textContent=count("win")+" 胜 · "+count("tie")+" 平 · "+count("loss")+" 负";
+ $("geo").title=se==null?"仅一个题号":"按题号聚类的标准误 "+se.toFixed(4);
+ versionsTable(a,b);
+ account(a);
+ $("timeLabel").textContent=timeName()+"均时";$("time").textContent=secs(avg(times))+" s";
+ $("p95").textContent="P95  "+secs(times[Math.ceil(.95*n)-1])+" s";
+ $("limitLabel").textContent=timeName()+" ≤ 5 秒";
+ $("under").textContent=num(5000)+" / "+n;
+ $("under10").replaceChildren(...[3,10,15].map(t=>node("span",t+"s 内 "+num(t*1000))));
+ const versions=dataset.versions.filter(v=>v!=="reference").map(v=>[v,avg(rows.map(r=>r.raw[v][clock]))]);
+ const max=Math.max(1,...versions.map(q=>q[1]));
+ $("dist").replaceChildren(...versions.map(([id,ms])=>{
+   const row=node("div",null,"vrow"+(id===a?" active":"")),track=node("div",null,"track"),bar=node("i");
+   bar.style.width=100*ms/max+"%";track.append(bar);row.append(node("span",title(id)),track,node("b",secs(ms)));return row;
+ }));
+ $("diffs").replaceChildren(...[["胜局合计多得","win"],["负局合计少得","loss"],["总分差","all"]].map(([label,which])=>{
+   const t=rows.reduce((s,r)=>s+(which==="all"||tone(r.gap)===which?r.gap:0),0);
+   const row=node("div",null,"trend");row.append(node("span",label),node("b",sign(t),tone(t)));return row;
+ }));
+ const details=!!rows[0].detail,prev=$("filter").value;
+ $("filter").hidden=!details;
+ $("diagnosis").textContent=details?"末次误差为预估分减实分。开局列比较首次规划前的操作与 best-known 快照。明细筛选不影响上方统计。":"";
+ if(rows[0].detail?.agreement!==undefined)$("diagnosis").textContent+=" 早停按第一次触发的主动明牌搜索计数，同分不代表最优。";
+ if(early&&details)$("diagnosis").textContent="早停列为首次触发的回合，误差为当时的路线分减实分。空缺表示未触发。明细筛选不影响上方统计。";
+ $("filter").replaceChildren();
+ if(details){
+   const filters=availableGroups();
+   for(const [k,[label,match]] of Object.entries(filters)){
+     const count=rows.filter(r=>match(r.detail)).length;
+     $("filter").add(new Option(label+" · "+count,k));
+   }
+   $("filter").value=filters[prev]?prev:"any";
+ }
+ table();plot();
+}
+
+function description(r){
+ return r.key+"　"+title(r.kind)+"　"+fmt(r.score)+" / "+fmt(r.base)+"　"+r.ratio.toFixed(3)+" ×　"+secs(r.time)+" s";
+}
+function highlight(r){
+ $("focus").textContent=description(r);
+ document.querySelectorAll("circle.selected,tr.selected").forEach(n=>n.classList.remove("selected"));
+ for(const n of document.querySelectorAll("[data-case]")) if(n.dataset.case===r.key)n.classList.add("selected");
+}
+function plot(){
+ const svg=$("points");svg.replaceChildren();
+ const mobile=window.innerWidth<590;
+ const W=mobile?390:670,H=280,L=54,R=21,T=21,B=36;
+ svg.setAttribute("viewBox",[0,0,W,H].join(" "));
+ const maxTime=Math.max(...rows.map(r=>r.time))/1000;
+ const minTime=Math.min(...rows.map(r=>r.time))/1000;
+ const span=Math.max(1,maxTime-minTime);
+ const step=span>18?5:span>9?2:span>3?1:span>1.5?.5:.25;
+ const minT=Math.max(0,Math.floor(minTime/step-.15)*step);
+ const maxT=Math.max(Math.ceil(maxTime/step+.15)*step,minT+step*2);
+ const vals=rows.map(r=>Math.log2(r.ratio));
+ const lo=Math.min(-.12,Math.min(...vals)-.06),hi=Math.max(.12,Math.max(...vals)+.06);
+ const x=t=>L+(W-L-R)*(t-minT)/(maxT-minT), y=t=>T+(H-T-B)*(hi-t)/(hi-lo);
+ function draw(tag,attrs,txt,parent=svg){
+   const el=document.createElementNS("http://www.w3.org/2000/svg",tag);
+   for(const [k,v]of Object.entries(attrs))el.setAttribute(k,v);
+   if(txt!=null)el.textContent=txt;
+   parent.append(el);return el;
+ }
+ const ticks=[0],unit=2**Math.ceil(Math.log2((hi-lo)/8));
+ for(let t=unit;t<hi;t+=unit)ticks.push(t);
+ for(let t=-unit;t>lo;t-=unit)ticks.push(t);
+ for(const v of ticks){
+   draw("line",{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:v===0?"#5a737f":"#e1eaed","stroke-dasharray":v===0?"4 3":"none"});
+   draw("text",{x:L-9,y:y(v)+4,"text-anchor":"end"},(2**v).toFixed(2)+"×");
+ }
+ const labelStep=mobile && (maxT-minT)/step>6?2*step:step;
+ for(let t=minT;t<=maxT;t+=labelStep){
+   draw("line",{x1:x(t),x2:x(t),y1:T,y2:H-B,stroke:"#e1eaed"});
+   draw("text",{x:x(t),y:H-12,"text-anchor":"middle"},t+"s");
+ }
+ for(const target of (local && !early ? [2,3,5]:[3,5])){
+   if(minT>target || maxT<target)continue;
+   draw("line",{x1:x(target),x2:x(target),y1:T,y2:H-B,stroke:"#006f61","stroke-dasharray":"4 3"});
+   draw("text",{x:x(target),y:T-6,"text-anchor":"middle"},target+" s");
+ }
+ for(const r of rows){
+   const dot=draw("circle",{cx:x(r.time/1000),cy:y(Math.log2(r.ratio)),r:4.3,fill:colors[tone(r.gap)],"data-case":r.key});
+   draw("title",{},description(r),dot);
+   dot.onmouseenter=()=>highlight(r);
+   dot.onclick=()=>{
+     $("query").value="";$("filter").value="any";$("budget").value="all";table();highlight(r);
+     const row=Array.from($("body").children).find(el=>el.dataset.case===r.key);
+     if(row)row.scrollIntoView({block:"nearest"});
+   };
+ }
+ const worst=rows.reduce((a,b)=>a.gap<b.gap?a:b);
+ $("focus").textContent=description(worst);highlight(worst);
+}
+function table(){
+ const needle=$("query").value.trim().toLowerCase();
+ const match=availableGroups()[$("filter").value||"any"][1];
+ const limit=$("budget").value;
+ const shown=rows.filter(r=>r.key.toLowerCase().includes(needle)&&match(r.detail)
+    &&(limit==="all"||r.time>Number(limit)*1000));
+ const mode=$("sort").value;
+ shown.sort((a,b)=>({gap:a.gap-b.gap,win:b.gap-a.gap,time:b.time-a.time,ratio:a.ratio-b.ratio,name:0})[mode]||a.key.localeCompare(b.key));
+ $("detailHeading").textContent="逐局明细 · "+shown.length+" / "+rows.length;
+ const subset=$("subset");subset.replaceChildren();
+ if(shown.length && shown.length<rows.length){
+   const ratio=Math.exp(avg(shown.map(r=>Math.log(r.ratio))));
+   const wins=shown.filter(r=>r.gap>0).length,ties=shown.filter(r=>r.gap===0).length;
+   const net=shown.reduce((s,r)=>s+r.gap,0);
+   const loss=shown.reduce((s,r)=>s+Math.min(0,r.gap),0);
+   subset.append(node("b","筛选结果"),
+     node("span","均分 "+fmt(avg(shown.map(r=>r.score)))),
+     node("span",wins+" 胜 · "+ties+" 平 · "+(shown.length-wins-ties)+" 负"),
+     node("span","几何均比 "+ratio.toFixed(4)+" ×",tone(ratio-1)),
+     node("span","总分差 "+sign(net),tone(net)),
+     node("span","负局少得 "+fmt(-loss)),
+     node("span",timeName()+"均时 "+secs(avg(shown.map(r=>r.time)))+" s"));
+ }
+ const h=node("tr");
+ const heads=["题号与格子","流派",title($("candidate").value)+" 分数",title($("base").value)+" 分数","分差","比值",timeName()+" s","对照 s"];
+ if(rows[0].detail)heads.push(...(early?["早停","误差"]:["锁定","末次误差","开局","超时步"]));
+ if(rows[0].detail?.agreement!==undefined)heads.push("早停于第几次搜索");
+ h.append(...heads.map(t=>node("th",t)));$("head").replaceChildren(h);
+ const frag=document.createDocumentFragment();
+ for(const r of shown){
+   const tr=node("tr");tr.dataset.case=r.key;
+   const cells=[r.key,title(r.kind),fmt(r.score),fmt(r.base),sign(r.gap),r.ratio.toFixed(4),secs(r.time),r.old==null?"—":secs(r.old)];
+   if(r.detail){
+     const d=r.detail;
+     if(early)cells.push(d.pause_turn==null?"—":"T"+d.pause_turn,d.plan_error==null?"—":sign(d.plan_error));
+     else cells.push(d.lock_turn==null?"未锁":"T"+d.lock_turn,d.plan_error==null?"—":sign(d.plan_error),
+       d.opening_matches_reference==null?"—":d.opening_steps+" 步"+(d.opening_matches_reference?"相同":"不同"),d.over);
+     if(d.agreement!==undefined)cells.push(d.agreement??"—");
+   }
+   tr.append(...cells.map((v,i)=>node("td",v,i===4||i===5?tone(r.gap):"")));
+   if(r.detail){
+     if(!early&&r.detail.lock_turn==null)tr.cells[8].className="loss";
+     if(r.detail.plan_error)tr.cells[9].className="loss";
+     if(r.detail.over)tr.cells[11].className="loss";
+   }
+   tr.onmouseenter=()=>highlight(r);
+   tr.onclick=()=>highlight(r);
+   frag.append(tr);
+ }
+ if(!shown.length){
+   const tr=node("tr"),td=node("td","没有匹配的对局");td.colSpan=heads.length;tr.append(td);frag.append(tr);
+ }
+ $("body").replaceChildren(frag);
+ document.querySelector(".wrap").scrollTop=0;
+}
+$("hosted").onclick=()=>load(0);$("local").onclick=()=>load(1);$("pause").onclick=()=>load(2);
+for(const id of ["candidate","base","group","clock"])$(id).onchange=update;
+$("budget").onchange=table;$("filter").onchange=table;$("sort").onchange=table;$("query").oninput=table;
+window.matchMedia("(max-width:589px)").addEventListener("change",plot);
+load(0);
+</script>
+</body>
+</html>
