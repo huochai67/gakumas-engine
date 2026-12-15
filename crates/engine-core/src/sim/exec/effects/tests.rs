@@ -239,6 +239,32 @@ fn last_orders_physical_and_fresh_menus_before_limit_for_every_driver() {
 }
 
 #[test]
+fn automatic_discard_prices_and_records_only_offered_combinations() {
+    let mut t = tables();
+    t["ProduceCardSearch"] = data!([{"id":"s","cardPositionType":"Hand"}]);
+    t["ProduceExamEffect"] = data!([{"id":"discard","effectType":"ExamCardMove",
+        "produceCardSearchId":"s","pickRangeType":"Select","pickCountMin":1,"pickCountMax":1,
+        "movePositionType":"ProduceCardMovePositionType_Lost","effectCount":1}]);
+    t["ProduceCard"] = data!([{"id":"x","playEffects":[{"produceExamEffectId":"discard"}]},
+        {"id":"a"},{"id":"b"}]);
+    let m = master(t);
+    for (limit, index, id) in [(0, 1, "b"), (1, 0, "a"), (2, 1, "b")] {
+        let mut opts = opening();
+        opts["initialHand"] = data!([{"id":"x"},{"id":"a"},{"id":"b"}]);
+        opts["selectMenuLimit"] = data!(limit);
+        let mut sim = FastEngine::from_opening_cell(m.clone(), opts).unwrap();
+        let mut recorded = sim.clone();
+        sim.step(0).unwrap();
+        assert_eq!(lost(&sim), [id]);
+        recorded.set_strict_select_replay(true);
+        let mut choices = Vec::new();
+        recorded.step_recording_selects(0, &mut choices).unwrap();
+        assert_eq!(choices, [vec![index]]);
+        assert_eq!(lost(&recorded), [id]);
+    }
+}
+
+#[test]
 fn empty_shortage_prompts_consume_reference_rng_before_and_after_gather() {
     for fresh in [false,true] {
         let m = pick_master(fresh, true);

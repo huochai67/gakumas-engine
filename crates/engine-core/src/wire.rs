@@ -14,7 +14,7 @@ use crate::sim::master::{PhaseKind, NONE16};
 use crate::sim::observer::{AuditCardMeta, AuditObserver, NativeCreatedEntry};
 use crate::model::WireOverlay;
 use crate::sim::select::{
-    ExplicitQueueSelect, HistoryReplaySelect, SelectDriver, SilentHostedSelect, WireSelectMode,
+    ExplicitQueueSelect, HistoryReplaySelect, HostedPicks, SelectDriver, SilentHostedSelect, WireSelectMode,
 };
 use crate::sim::state::{
     SimCore, CARD_ENCORE_REG, CARD_HOLD_RELEASE, ENC_CARD_PROVIDED, ENC_DEAD,
@@ -951,27 +951,39 @@ pub(crate) fn exec_fire_opening_via_sim(e: &mut Engine) -> R {
     e.execute_wire(selector, WireSim::fire_opening_audition_entry)
 }
 
-pub(crate) fn exec_replay_hosted_via_sim(
-    e: &mut Engine,
-    action: i32,
-    initial_deck_len: usize,
-    issued: Option<Vec<Vec<usize>>>,
-    audit_hand: bool,
-) -> R<crate::search::HostedPicks> {
-    if action < -1 && (-2_i64 - action as i64) as usize >= e.drinks.len() {
-        return Err("invalid drink slot".into());
+impl Engine {
+    /// Replay a completed command without an explicit Select or a later observation.
+    /// Compare `issued` against forced answers and ranked transfers, never use it to pick.
+    pub fn replay_hosted_command(
+        &mut self,
+        action: i32,
+        initial_deck_len: usize,
+        issued: Option<Vec<Vec<usize>>>,
+    ) -> R<HostedPicks> {
+        self.replay_hosted(action, SilentHostedSelect::new(initial_deck_len, issued))
     }
-    let mut driver = SilentHostedSelect::new(initial_deck_len, issued);
-    driver.audit_hand = audit_hand;
-    let sel = WireSelectMode::SilentHosted(driver);
-    e.transition(sel, |sim| {
-        match step_action(sim, action) {
-            Ok(()) | Err(FastErr::ScoreLimit) => (),
-            Err(err) => return Err(err),
+
+    /// When eliminating possible deals, request evidence for an unobserved
+    /// hand transfer. Ranking the choices cannot resolve a physical ambiguity.
+    pub fn replay_hosted_probe(&mut self, action: i32, initial_deck_len: usize) -> R<()> {
+        let mut driver = SilentHostedSelect::new(initial_deck_len, None);
+        driver.audit_hand = true;
+        self.replay_hosted(action, driver).map(|_| ())
+    }
+
+    fn replay_hosted(&mut self, action: i32, driver: SilentHostedSelect) -> R<HostedPicks> {
+        if action < -1 && (-2_i64 - action as i64) as usize >= self.drinks.len() {
+            return Err("invalid drink slot".into());
         }
-        let WireSelectMode::SilentHosted(sh) = &sim.selector else { unreachable!() };
-        Ok(sh.finish_facts())
-    })
+        self.transition(WireSelectMode::SilentHosted(driver), |sim| {
+            match step_action(sim, action) {
+                Ok(()) | Err(FastErr::ScoreLimit) => (),
+                Err(err) => return Err(err),
+            }
+            let WireSelectMode::SilentHosted(sh) = &sim.selector else { unreachable!() };
+            Ok(sh.finish_facts())
+        })
+    }
 }
 
 pub(crate) fn exec_apply_command_via_sim(e: &mut Engine, command: &Cell) -> R {
@@ -2178,7 +2190,7 @@ mod tests {
         let expected = Cell::array(root.pools.deck.iter().map(|&c| root.card(c).to_cell()).collect());
         for error in [
             missing.apply_command(&prompt).unwrap_err(),
-            exec_replay_hosted_via_sim(&mut root.clone(), 1, root.pools.deck.len(), None, false).unwrap_err(),
+            root.clone().replay_hosted_command(1, root.pools.deck.len(), None).unwrap_err(),
         ] {
             let menu: Cell = serde_json::from_str(error.strip_prefix("SELECT_REQUIRED ").unwrap()).unwrap();
             assert_eq!(menu["candidates"], expected);

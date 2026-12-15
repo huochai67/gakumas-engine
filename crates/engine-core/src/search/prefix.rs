@@ -27,10 +27,10 @@ impl PrefixCache {
 
     fn insert<const REMAINING: bool>(
         &mut self,
-        board: &LiveSim,
+        board: &mut LiveSim,
         filter: Option<&[i32]>,
         bias_scale: f32,
-        rollout: &route::anytime::Rollout,
+        rollout: &Rollout,
         actions: &mut Vec<i32>,
     ) -> usize {
         let i = self.used;
@@ -40,25 +40,28 @@ impl PrefixCache {
                 self.boards.reserve_exact(self.limit);
                 self.menus.reserve_exact(self.limit);
             }
-            self.boards.push(board.clone());
             self.menus.push(Menu {
                 moves: Vec::with_capacity(8),
                 options: Vec::with_capacity(8),
             });
-        } else {
-            self.boards[i].reset_state_from(board);
         }
-        let current = &mut self.boards[i];
         let menu = &mut self.menus[i];
         menu.moves.clear();
         menu.options.clear();
-        if !current.is_finished() {
-            let has_card = action_menu(current, actions, filter);
+        if !board.is_finished() {
+            let has_card = action_menu(board, actions, filter);
             menu.moves.extend(actions.iter().map(|&a| (a, 0)));
             if actions.len() > 1 {
-                let quote = menu_logits::<REMAINING>(current, has_card, rollout, bias_scale);
+                let quote = menu_logits::<REMAINING>(board, has_card, rollout, bias_scale);
                 menu.options.extend(actions.iter().copied().map(quote));
             }
+        }
+        // Snapshot after the legality probes. The current rollout can use
+        // this menu directly, including any unsupported-predicate evidence.
+        if i == self.boards.len() {
+            self.boards.push(board.clone());
+        } else {
+            self.boards[i].reset_state_from(board);
         }
         i
     }
@@ -99,7 +102,7 @@ impl FastPlayoutScratch {
         prng: &mut u32,
         filter: Option<&[i32]>,
         bias_scale: f32,
-        rollout: &route::anytime::Rollout,
+        rollout: &Rollout,
         stats: &mut SearchStats,
     ) -> bool {
         let cache = &mut self.cache;
@@ -107,10 +110,13 @@ impl FastPlayoutScratch {
             self.work.reset_state_from(root);
             return true;
         }
-        if cache.used == 0 {
-            cache.insert::<REMAINING>(root, filter, bias_scale, rollout, &mut self.actions);
+        let cold = cache.used == 0;
+        if cold {
+            self.work.reset_state_from(root);
+            cache.insert::<REMAINING>(&mut self.work, filter, bias_scale, rollout, &mut self.actions);
         }
         let mut cursor = 0;
+        let mut expanded = false;
         loop {
             let menu = &cache.menus[cursor];
             if menu.moves.is_empty() {
@@ -127,7 +133,11 @@ impl FastPlayoutScratch {
                 cursor = child;
                 continue;
             }
-            self.work.reset_state_from(&cache.boards[cursor]);
+            // Only a prefix hit leaves work behind the cursor. New nodes
+            // were prepared on the live work board and have no children.
+            if !cold && !expanded {
+                self.work.reset_state_from(&cache.boards[cursor]);
+            }
             stats.steps += 1;
             if !matches!(
                 self.work.step(action),
@@ -140,17 +150,18 @@ impl FastPlayoutScratch {
             self.commands.push(RecordedCommand { action, selects });
             // Even an empty Select can consume a separate policy draw.
             // Never cross a prompt, and add at most one node per sample.
-            if !fired && cache.used < cache.limit && self.commands.len() < 80 {
-                let next = cache.insert::<REMAINING>(
-                    &self.work,
-                    None,
-                    bias_scale,
-                    rollout,
-                    &mut self.actions,
-                );
-                cache.menus[cursor].moves[chosen].1 = next;
+            if expanded || fired || cache.used >= cache.limit || self.commands.len() >= 80 {
+                return true;
             }
-            return true;
+            let next = cache.insert::<REMAINING>(
+                &mut self.work, None, bias_scale, rollout, &mut self.actions,
+            );
+            cache.menus[cursor].moves[chosen].1 = next;
+            if self.work.is_finished() { return true; }
+            // Consume the newly quoted menu once instead of enumerating and
+            // scoring every option again in the uncached tail.
+            cursor = next;
+            expanded = true;
         }
     }
 }

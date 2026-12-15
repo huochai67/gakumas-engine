@@ -1,27 +1,50 @@
 //! Adapt the foreground allowance to measured HTTP latency within this
 //! episode. The limit for search during requests uses the same clock.
-use crate::policy::ObsTracker;
+use crate::policy::{ObsTracker, PimcConfig};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+impl PimcConfig {
+    pub(crate) fn for_hosted(&self, step_seconds: f64) -> Self {
+        let max_safe_ms = ((step_seconds * 1000.0) - 1800.0).max(200.0) as u64;
+        let mut config = self.clone();
+        config.step_cap_ms = max_safe_ms.min(7800);
+        config.budget_ms = config.budget_ms.min(max_safe_ms);
+        config
+    }
+}
+
+struct Workload {
+    cached_commands: usize,
+    recovering: bool,
+}
+
 impl ObsTracker {
-    pub(crate) fn for_hosted(start: Instant, target_ms: u64, opening: Duration) -> Self {
+    pub(in crate::policy) fn for_hosted(start: Instant, target_ms: u64, opening: Duration) -> Self {
         let mut tracker = Self::for_episode(start);
         tracker.seed_tracker.online_hosted = true;
         tracker.budget.hosted = HostedClock::new(target_ms, opening);
         tracker
     }
 
-    pub(crate) fn note_round_trip(&mut self, elapsed: Duration, overlap: Duration) {
+    pub(in crate::policy) fn note_round_trip(&mut self, elapsed: Duration, overlap: Duration) {
         self.budget.hosted.observe(elapsed, overlap);
     }
 
-    pub(crate) fn foreground_ms(&self, cap: u64, obs: &Value) -> u64 {
-        let elapsed = self.budget.start.map_or(Duration::ZERO, |t| t.elapsed());
-        self.budget.hosted.decision_ms(cap, obs, self, elapsed)
+    fn workload(&self) -> Workload {
+        Workload {
+            cached_commands: self.open_plan.commands.len(),
+            recovering: self.seed_tracker.initialized && !self.seed_tracker.failed
+                && self.open_plan.commands_at_search == 0,
+        }
     }
 
-    pub(crate) fn ponder_ms(&self, cap: u64) -> u64 {
+    pub(in crate::policy) fn foreground_ms(&self, cap: u64, obs: &Value) -> u64 {
+        let elapsed = self.budget.start.map_or(Duration::ZERO, |t| t.elapsed());
+        self.budget.hosted.decision_ms(cap, obs, self.workload(), elapsed)
+    }
+
+    pub(in crate::policy) fn ponder_ms(&self, cap: u64) -> u64 {
         let elapsed = self.budget.start.map_or(Duration::ZERO, |t| t.elapsed());
         self.budget.hosted.ponder_ms(cap, elapsed)
     }
@@ -78,16 +101,10 @@ impl HostedClock {
     /// ordinary opening floor. Keep a little room for certification and a
     /// first solve, bounded across the entire opening. The wall clock only
     /// tightens the configured compute budget, never extends it.
-    fn decision_ms(&self, cap: u64, obs: &Value, tracker: &ObsTracker, elapsed: Duration) -> u64 {
+    fn decision_ms(&self, cap: u64, obs: &Value, work: Workload, elapsed: Duration) -> u64 {
         let cap = self.foreground_cap(cap).max(1);
-        let plan = &tracker.open_plan;
-        let nominal = self.compute_ms(cap, obs, plan.commands.len());
-        if self.target.is_zero()
-            || nominal >= cap
-            || !tracker.seed_tracker.initialized
-            || tracker.seed_tracker.failed
-            || plan.commands_at_search != 0
-        {
+        let nominal = self.compute_ms(cap, obs, work.cached_commands);
+        if nominal >= cap || !work.recovering {
             return nominal;
         }
         // Once the policy retires the replay model it clears the tracker.
@@ -139,6 +156,31 @@ impl HostedClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::HostedSession;
+    use crate::problem::BenchMasterIndex;
+
+    #[test]
+    fn each_request_charges_only_the_preceding_search_even_without_a_quote() {
+        use engine_core::{data, master_pack::REQUIRED_TABLES, Master};
+        use serde_json::json;
+        let mut tables = data!({});
+        for &name in REQUIRED_TABLES { tables[name] = data!([]); }
+        let idx = BenchMasterIndex::build(std::sync::Arc::new(
+            Master::from_pack(data!({"version":2,"tables":tables,"rules":{}})).unwrap()));
+        let mut session = HostedSession::new(Instant::now(), 5000, Duration::ZERO,
+            &PimcConfig { mode: "seedlock-fast".into(), ..Default::default() });
+        let obs = json!({"legal":[["select",[0]]]});
+        let ms = Duration::from_millis;
+        session.complete_step(ms(25), ms(10), Some(12.25), None);
+        let step = session.decide(&idx, &obs, &Value::Null, 1).unwrap();
+        assert_eq!(step.decision.meta["previousPonderMs"], 12.25);
+        assert_eq!(step.client_ms, ((step.decision.elapsed_ms + 12.25) * 100.0).round() / 100.0);
+        assert_eq!(session.tracker.budget.hosted.foreground_cap(5000), 4990);
+        session.complete_step(ms(25), Duration::ZERO, None, None);
+        let step = session.decide(&idx, &obs, &Value::Null, 2).unwrap();
+        assert!(step.decision.meta.get("previousPonderMs").is_none());
+        assert_eq!(step.client_ms, (step.decision.elapsed_ms * 100.0).round() / 100.0);
+    }
 
     #[test]
     fn compute_only_gives_the_same_decision_window_after_any_http_delay() {
@@ -174,8 +216,8 @@ mod tests {
         assert_eq!(pace.ponder_ms(8000, ms(5100)), 0);
         assert_eq!(HostedClock::new(0, ms(100)).ponder_ms(2000, ms(500)), 0);
         let obs = serde_json::json!({"exam":{"turn":10, "limit":10}});
-        assert_eq!(pace.decision_ms(3000, &obs, &ObsTracker::default(), ms(2200)), 2915);
-        assert_eq!(pace.decision_ms(50, &obs, &ObsTracker::default(), ms(2200)), 1);
+        assert_eq!(pace.decision_ms(3000, &obs, ObsTracker::default().workload(), ms(2200)), 2915);
+        assert_eq!(pace.decision_ms(50, &obs, ObsTracker::default().workload(), ms(2200)), 1);
     }
 
     #[test]
@@ -226,23 +268,23 @@ mod tests {
         }
         let elapsed = pace.spent + ms(599);
         assert_eq!(pace.compute_ms(3000, &obs, 0), 600);
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, elapsed), 600);
+        assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), elapsed), 600);
         tracker.seed_tracker.initialized = true;
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, elapsed), 919);
-        assert_eq!(pace.decision_ms(650, &obs, &tracker, elapsed), 650);
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(220)), 600);
+        assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), elapsed), 919);
+        assert_eq!(pace.decision_ms(650, &obs, tracker.workload(), elapsed), 650);
+        assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), pace.spent + ms(220)), 600);
         for stall in [200, 2000, 3000] {
             pace.observe(ms(stall), Duration::ZERO);
-            assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(599)), 919);
-            assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(1300)), 1050);
+            assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), pace.spent + ms(599)), 919);
+            assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), pace.spent + ms(1300)), 1050);
         }
         tracker.seed_tracker.failed = true;
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(700)), 600);
+        assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), pace.spent + ms(700)), 600);
         tracker.seed_tracker.failed = false;
         tracker.open_plan.commands_at_search = 12;
-        assert_eq!(pace.decision_ms(3000, &obs, &tracker, pace.spent + ms(700)), 600);
+        assert_eq!(pace.decision_ms(3000, &obs, tracker.workload(), pace.spent + ms(700)), 600);
         tracker.open_plan.commands_at_search = 0;
-        assert_eq!(HostedClock::new(0, ms(0)).decision_ms(3000, &obs, &tracker, elapsed), 3000);
-        assert_eq!(HostedClock::new(9000, ms(8700)).decision_ms(3000, &obs, &tracker, ms(9900)), 1100);
+        assert_eq!(HostedClock::new(0, ms(0)).decision_ms(3000, &obs, tracker.workload(), elapsed), 3000);
+        assert_eq!(HostedClock::new(9000, ms(8700)).decision_ms(3000, &obs, tracker.workload(), ms(9900)), 1100);
     }
 }

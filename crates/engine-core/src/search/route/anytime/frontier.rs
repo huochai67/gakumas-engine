@@ -134,7 +134,7 @@ impl Lane<'_> {
     pub(super) fn frontier(
         &mut self,
         generation: usize,
-        exchange: Option<&Exchange>,
+        publish: impl Fn(&Guide) -> bool,
     ) -> Option<Guide> {
         let width = if generation % 2 == 0 { 5 } else { 8 };
         let mut beam = Vec::with_capacity(width + 1);
@@ -152,9 +152,9 @@ impl Lane<'_> {
         // Even a truncated pass competes with the entire previous beam.
         // Do not simultaneously move the cut on the unvisited parents.
         while Instant::now() < self.deadline && !beam.is_empty() {
-            if let Some(ex) = exchange {
-                ex.publish(&beam[0].guide);
-            }
+            // Each prefix already owns a complete, replayed continuation.
+            // A stop returns that continuation, never a partial beam score.
+            if publish(&beam[0].guide) { break; }
             next += 1;
             let mut expanded = false;
             // Every parent is re-admitted below, even after timeout.

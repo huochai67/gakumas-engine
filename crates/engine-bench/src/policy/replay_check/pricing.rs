@@ -160,7 +160,7 @@ fn replay_search(
         if i == step || act[0] != "select" {
             let (public, _, _) = hydrate_with_shadow(idx, obs, loadout, &tracked)?;
             tracked.sync_shadow(&public);
-            tracked.sync_seed(idx, obs, loadout, &public, 1200, false);
+            tracked.sync_seed(idx, obs, loadout, &public, Instant::now() + Duration::from_millis(1200), false);
             if tracked.public_guard.retired() {
                 return Err(format!("replay model retired before attribution at step {i}"));
             }

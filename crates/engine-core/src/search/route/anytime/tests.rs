@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn review_conversion_checks_live_cards_and_later_play_effects() {
+    let mut tables = data!({});
+    for &key in crate::master_pack::REQUIRED_TABLES {
+        tables[key] = data!([]);
+    }
+    tables["ProduceExamEffect"] = data!([
+        {"id":"score","effectType":"ExamLesson","effectValue1":30,"effectCount":1},
+        {"id":"convert","effectType":"ExamLessonDependExamReview","effectCount":1},
+        {"id":"history","effectType":"ExamReviewDependReviewConsumptionSum","effectCount":1}
+    ]);
+    tables["ProduceCard"] = data!([
+        {"id":"plain","playEffects":[{"produceExamEffectId":"score"}]},
+        {"id":"late","playEffects":[{"produceExamEffectId":"score"},{"produceExamEffectId":"convert"}]},
+        {"id":"history","playEffects":[{"produceExamEffectId":"history"}]}
+    ]);
+    let master = Arc::new(
+        Master::from_pack(data!({"version":2,"rules":{"handLimit":5},"tables":tables})).unwrap(),
+    );
+    for (hand, deck, expected) in [
+        ("plain", "plain", false),
+        ("late", "plain", true),
+        ("plain", "history", true),
+    ] {
+        let engine = Engine::new(
+            master.clone(),
+            data!({
+                "planType":"Plan3","skipInitialTurnStart":true,"drawPerTurn":1,"playPerTurn":1,
+                "initialHand":[{"id":hand}],"deck":[{"id":deck}],
+                "startTurn":1,"limitTurn":3,"maxStamina":20,"stamina":20
+            }),
+        )
+        .unwrap();
+        assert_eq!(has_review_conversion(&to_live_sim(&engine).unwrap()), expected);
+    }
+}
+
+#[test]
 fn deterministic_prefixes_preserve_rng_learning_and_select_transcripts() {
     let mut tables = data!({});
     for &key in crate::master_pack::REQUIRED_TABLES {
@@ -143,6 +180,29 @@ fn nested_winners_survive_buffer_reuse_without_learning_stale_menus() {
     assert!(winner.commands == repeated.commands);
     assert_eq!(winner.seq.options, repeated.seq.options);
     assert_eq!(winner.seq.ends, repeated.seq.ends);
+}
+
+#[test]
+fn repair_restarts_from_the_pivot_after_a_failed_trial() {
+    let root = to_live_sim(&score_drink_test_root()).unwrap();
+    let cmd = |action| RecordedCommand { action, selects: Vec::new() };
+    let guide = Guide::replay(&root, &[-1, -2], vec![cmd(-1)]).unwrap();
+    let mut scratch = FastPlayoutScratch::new(&root);
+    let mut trial = Vec::new();
+    let mut stats = SearchStats { steps: 0, rollouts: 0 };
+    let mut rng = 17;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for _ in 0..2 {
+        // No admissible sibling on this root. The next trial gets the
+        // complete menu again, not the exhausted board or the empty menu.
+        assert!(repair_bounded(&guide, 0, 1, None, &[-1], &mut rng,
+            &mut scratch, &mut trial, deadline, &mut stats).is_none());
+        let rank = repair_bounded(&guide, 0, 1, None, &[-1,-2], &mut rng,
+            &mut scratch, &mut trial, deadline, &mut stats).unwrap();
+        assert_eq!(rank.score, 75);
+        assert!(trial == [cmd(-2), cmd(-1)]);
+        assert_eq!(Guide::follow(&root, &trial, |_| ()), Some(rank));
+    }
 }
 
 #[test]

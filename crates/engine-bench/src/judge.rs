@@ -540,6 +540,19 @@ fn native_explicit_subsets_are_not_constrained_by_the_local_judge_menu() {
     assert_eq!(native.pools.hold.len(), 2);
     let mut priced = local.engine.clone();
     assert!(priced.step_with_selects(-2, vec![vec![13,14]]).is_err());
+    // Public DrawStrata boards, including the no-candidate fallback, must
+    // respect the local cut without imposing it on hosted observations.
+    let mut obs = local.public_obs();
+    for hosted in [false, true] {
+        if hosted { obs["v"] = json!("uiobs.v2"); }
+        let (mut public, _, _) = crate::policy::hydrate_with_shadow(
+            &idx, &obs, &problem.loadout, &Default::default(),
+        ).unwrap();
+        let mut allowed = public.clone();
+        allowed.step_with_selects(-2, vec![vec![0, 1]]).unwrap();
+        assert_eq!(allowed.pools.hold.len(), 2);
+        assert_eq!(public.step_with_selects(-2, vec![vec![13, 14]]).is_ok(), hosted);
+    }
     local.step(&json!(["drink",0])).unwrap();
     let obs = local.public_obs();
     let menu = obs["legal"].as_array().unwrap();

@@ -1,0 +1,53 @@
+{
+  "columns": [0,1,4,7, 8,9,10, 19,23,24,38, 47,48,49,50,51, 58,59],
+  "cases": [
+    {
+      "turn":3,"limit":10,"plan":"Plan1","stance":0,"hand":1,"plays":1,"played":0,"stamina":8,
+      "buffs":[],"upgrade":0,"custom":0,
+      "global":[0.3,0.583333333,0.625,0.25, 1,0,0, 0.2,0,0.25,0, 1,0,0,0,0, 0,0],"card":[0,0],
+      "features":[0,1,6,9,13,17,20,22,24,26,28,30]
+    },
+    {
+      "turn":4,"limit":10,"plan":"Plan2","stance":1,"hand":2,"plays":2,"played":1,"stamina":7,
+      "buffs":["effectPlayCountBuff"],"upgrade":1,"custom":0,
+      "global":[0.4,0.5,0.625,0.333333333, 0,1,0, 0.175,0.25,0.5,0, 0,1,0,0,0, 1,0],"card":[0.5,0],
+      "features":[0,2,7,10,14,18,21,23,25,26,28,31]
+    },
+    {
+      "turn":6,"limit":10,"plan":"Plan3","stance":2,"hand":3,"plays":3,"played":0,"stamina":40,
+      "buffs":["staminaConsumptionDown"],"upgrade":0,"custom":1,
+      "global":[0.6,0.333333333,0.625,0.5, 0,0,1, 1,0,0.75,0, 0,0,1,0,0, 0,1],"card":[0,0.333333333],
+      "features":[0,2,8,11,14,19,20,22,24,27,28,31]
+    },
+    {
+      "turn":7,"limit":10,"plan":"Plan1","stance":3,"hand":4,"plays":4,"played":2,"stamina":0,
+      "buffs":["parameterBuff"],"upgrade":1,"custom":1,
+      "global":[0.7,0.25,0.625,0.583333333, 1,0,0, 0,0.5,1,1, 0,0,0,1,0, 0,0],"card":[0.5,0.333333333],
+      "features":[0,3,6,12,15,19,21,22,25,26,29,31]
+    },
+    {
+      "turn":8,"limit":10,"plan":"Plan2","stance":4,"hand":5,"plays":0,"played":1,"stamina":8,
+      "buffs":["effectPlayCountBuff","staminaConsumptionDown","parameterBuff"],"upgrade":0,"custom":0,
+      "global":[0.8,0.166666667,0.625,0.666666667, 0,1,0, 0.2,0.25,0,1, 0,0,0,0,1, 1,1],"card":[0,0],
+      "features":[0,4,7,12,16,17,21,23,24,27,29,30]
+    },
+    {
+      "turn":2,"limit":3,"plan":"Plan3","stance":0,"hand":1,"plays":1,"played":0,"stamina":7,
+      "buffs":["parameterBuff","effectPlayCountBuff"],"upgrade":0,"custom":0,
+      "global":[0.666666667,0.083333333,0.1875,0.166666667, 0,0,1, 0.175,0,0.25,1, 1,0,0,0,0, 1,0],"card":[0,0],
+      "features":[0,4,8,9,13,17,20,23,25,26,29,30]
+    },
+    {
+      "turn":12,"limit":12,"plan":"Plan3","stance":2,"hand":2,"plays":2,"played":1,"stamina":9,
+      "buffs":["staminaConsumptionDown"],"upgrade":1,"custom":0,
+      "global":[1,0,0.75,1, 0,0,1, 0.225,0.25,0.5,0, 0,0,1,0,0, 0,1],"card":[0.5,0],
+      "features":[0,5,8,11,14,18,21,22,24,27,28,31]
+    },
+    {
+      "turn":24,"limit":40,"plan":"Plan1","stance":0,"hand":1,"plays":1,"played":0,"stamina":8,
+      "buffs":[],"upgrade":0,"custom":0,
+      "global":[0.6,1.333333333,2,2, 1,0,0, 0.2,0,0.25,0, 1,0,0,0,0, 0,0],"card":[0,0],
+      "features":[0,2,6,9,13,17,20,22,24,26,28,30]
+    }
+  ]
+}

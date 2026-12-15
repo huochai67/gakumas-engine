@@ -201,11 +201,10 @@ impl SeedTracker {
         idx: &BenchMasterIndex,
         obs: &Value,
         loadout: &Value,
-        scan_slice_ms: u64,
+        deadline: Instant,
         issued: Option<RecordedCommand>,
     ) -> CommandReceipt {
         if self.failed { return CommandReceipt::Unmatched; }
-        let deadline = Instant::now() + Duration::from_millis(scan_slice_ms);
         let hold = extract_pool_faces(obs, "hold");
         let mut receipt = CommandReceipt::Unmatched;
         if let Some(RecordedCommand { action, selects }) = self.pending_action.take() {
@@ -218,8 +217,11 @@ impl SeedTracker {
             let step = HistoryStep { action, selects, revealed_hold, direct_hand_hold };
             let expected = issued.filter(|c| c.action == action).map(|c| c.selects);
             if let Some(missing) = self.locked_missing_prompt.take() {
-                let cap = Instant::now() + SELECT_AUDIT_SLICE;
-                let until = if scan_slice_ms == 0 && expected.is_some() { cap } else { deadline.min(cap) };
+                // Even on a cache-only step a receipt must be checked before
+                // following an issued command. This never funds fresh search.
+                let now = Instant::now();
+                let cap = now + SELECT_AUDIT_SLICE;
+                let until = if deadline <= now && expected.is_some() { cap } else { deadline.min(cap) };
                 let Some((board, result)) = self.resolve_implicit(&step, &missing, obs, expected, until) else {
                     self.retire_replay();
                     return CommandReceipt::Unmatched;

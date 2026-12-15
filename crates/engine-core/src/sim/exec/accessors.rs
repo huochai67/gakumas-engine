@@ -238,27 +238,6 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             .any(|&idx| idx != NONE16 && self.get_effect(idx).0.op == EffectOp::ExamExtraTurn)
     }
 
-    /// A late review conversion can read the entire consumption history.
-    /// Check actual effects in the live pools, independent of benchmark tags.
-    pub(crate) fn has_review_conversion(&self) -> bool {
-        let fm = self.fm();
-        for pool in [0, 1, 2, 4] {
-            for i in 0..self.pool_len(pool) {
-                let card = self.card_ref(self.pool_card_at(pool, i));
-                let form = fm.forms[card.form_idx as usize];
-                let start = form.plays_start as usize;
-                for link in &fm.play_links[start..start + form.plays_len as usize] {
-                    if link.effect_idx != NONE16 && matches!(self.get_effect(link.effect_idx).0.op,
-                        EffectOp::ExamReviewDependReviewConsumptionSum | EffectOp::ExamLessonDependExamReview)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// Diversity bucket for the Open-GNRPA setup bank.
     pub(crate) fn waypoints_niche(&self) -> u64 {
         fn band(n: i32) -> u32 {

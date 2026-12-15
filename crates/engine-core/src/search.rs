@@ -7,8 +7,12 @@ pub mod ismcts;
 pub mod open;
 mod prefix;
 mod prior;
+mod rollout;
 pub mod route;
 pub(crate) mod strata;
+mod zeal;
+
+use rollout::Rollout;
 
 /// Optimization objective for exam and lesson search.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -706,125 +710,109 @@ impl PortfolioFastPolicy {
         (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize & FAST_POL_MASK
     }
 
+    /// Linear probing never moves an occupied slot until the policy is cleared.
     #[inline(always)]
-    fn get(&self, raw_key: u64) -> f32 {
-        if self.len == 0 {
-            return 0.0;
-        }
-        let key = raw_key | 1;
+    fn locate(&self, key: u64) -> usize {
         let mut i = Self::hash_slot(key);
-        loop {
-            let k = unsafe { *self.keys.get_unchecked(i) };
-            if k == key {
-                return unsafe { *self.vals.get_unchecked(i) };
-            }
-            if k == 0 {
-                return 0.0;
-            }
+        while self.keys[i] != 0 && self.keys[i] != key {
             i = (i + 1) & FAST_POL_MASK;
         }
+        i
     }
 
     #[inline(always)]
-    fn add(&mut self, raw_key: u64, delta: f32) {
+    fn get(&self, raw_key: u64) -> f32 {
+        if self.len == 0 { return 0.0; }
+        let i = self.locate(raw_key | 1);
+        if self.keys[i] == 0 { 0.0 } else { self.vals[i] }
+    }
+
+    #[inline(always)]
+    fn slot_or_insert(&mut self, raw_key: u64, initial: f32) -> Option<u16> {
         let key = raw_key | 1;
-        let mut i = Self::hash_slot(key);
-        loop {
-            let k = unsafe { *self.keys.get_unchecked(i) };
-            if k == key {
-                unsafe {
-                    let v = self.vals.get_unchecked_mut(i);
-                    *v = (*v + delta).clamp(-12.0, 12.0);
-                }
-                return;
-            }
-            if k == 0 {
-                let n = self.len;
-                if n < FAST_POL_MAX_LEN {
-                    unsafe {
-                        *self.keys.get_unchecked_mut(i) = key;
-                        *self.vals.get_unchecked_mut(i) = delta.clamp(-12.0, 12.0);
-                        *self.used.get_unchecked_mut(n) = i as u16;
-                    }
-                    self.len = n + 1;
-                }
-                return;
-            }
-            i = (i + 1) & FAST_POL_MASK;
+        let i = self.locate(key);
+        if self.keys[i] == 0 {
+            if self.len == FAST_POL_MAX_LEN { return None; }
+            self.keys[i] = key;
+            self.vals[i] = initial;
+            self.used[self.len] = i as u16;
+            self.len += 1;
         }
+        Some(i as u16)
     }
 
     #[inline(always)]
     fn set_max(&mut self, raw_key: u64, val: f32) {
-        let key = raw_key | 1;
         let clamped = val.clamp(-12.0, 12.0);
-        let mut i = Self::hash_slot(key);
-        loop {
-            let k = unsafe { *self.keys.get_unchecked(i) };
-            if k == key {
-                unsafe {
-                    let v = self.vals.get_unchecked_mut(i);
-                    if clamped > *v {
-                        *v = clamped;
-                    }
-                }
-                return;
-            }
-            if k == 0 {
-                let n = self.len;
-                if n < FAST_POL_MAX_LEN {
-                    unsafe {
-                        *self.keys.get_unchecked_mut(i) = key;
-                        *self.vals.get_unchecked_mut(i) = clamped;
-                        *self.used.get_unchecked_mut(n) = i as u16;
-                    }
-                    self.len = n + 1;
-                }
-                return;
-            }
-            i = (i + 1) & FAST_POL_MASK;
+        if let Some(i) = self.slot_or_insert(raw_key, clamped) {
+            let v = &mut self.vals[i as usize];
+            *v = v.max(clamped);
         }
     }
 }
 
 fn adapt_fast(policy: &mut PortfolioFastPolicy, seq: &PolicySequence, alpha: f32) {
-    let mut stack_probs = [0.0f32; 32];
-    let mut heap_probs = Vec::new();
+    let mut stack = [(0.0f32, None); 32];
+    let mut heap = Vec::new();
     for (options, chosen) in seq.menus() {
         let n = options.len();
-        let probs: &mut [f32] = if n <= 32 {
-            &mut stack_probs[..n]
+        let probs = if n <= stack.len() {
+            &mut stack[..n]
         } else {
-            heap_probs.resize(n, 0.0);
-            &mut heap_probs[..n]
+            heap.resize(n, (0.0, None));
+            &mut heap[..]
         };
+        // Resolve each code once. Duplicate cards share a slot, but all
+        // probabilities use its pre-menu value; updates stay in choice order.
         let mut max_w = f32::NEG_INFINITY;
-        for (slot, &(code, bias)) in probs.iter_mut().zip(options.iter()) {
-            let w = policy.get(code) + bias;
-            if w > max_w {
-                max_w = w;
-            }
-            *slot = w;
+        for (entry, &(code, bias)) in probs.iter_mut().zip(options) {
+            let slot = policy.slot_or_insert(code, 0.0);
+            let w = slot.map_or(0.0, |i| policy.vals[i as usize]) + bias;
+            if w > max_w { max_w = w; }
+            *entry = (w, slot);
         }
         let mut sum = 0.0f32;
-        for w in probs.iter_mut() {
-            let e = fast_exp_neg(*w - max_w);
-            *w = e;
-            sum += e;
+        for (w, _) in probs.iter_mut() {
+            *w = fast_exp_neg(*w - max_w);
+            sum += *w;
         }
-        if sum <= 0.0 {
-            continue;
-        }
+        if sum <= 0.0 { continue; }
         let inv = 1.0 / sum;
-        for (i, (&(code, _), &prob)) in options.iter().zip(probs.iter()).enumerate() {
+        for (i, &(prob, slot)) in probs.iter().enumerate() {
+            let Some(slot) = slot else { continue };
             let delta = if i == chosen {
                 alpha * (1.0 - prob * inv)
             } else {
                 -alpha * (prob * inv)
             };
-            policy.add(code, delta);
+            let v = &mut policy.vals[slot as usize];
+            *v = (*v + delta).clamp(-12.0, 12.0);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_choices_share_the_update_but_not_the_probability_mass() {
+    let mut policy = PortfolioFastPolicy::new_boxed();
+    let mut seq = PolicySequence::default();
+    // Two physical copies of each action. Both probabilities must be
+    // evaluated before the chosen copy changes its shared logit.
+    seq.options.extend([(2, 0.0), (4, 0.0), (2, 0.0), (4, 0.0)]);
+    seq.finish_menu(2);
+    adapt_fast(&mut policy, &seq, 1.0);
+    assert_eq!((policy.get(2), policy.get(4)), (0.5, -0.5));
+    // A wide Select can cross the table cap. Missing rows still contribute
+    // to the denominator and do not evict an earlier action.
+    policy.clear();
+    for i in 1..=FAST_POL_MAX_LEN { policy.set_max((i * 2) as u64, 0.0); }
+    let absent = 2 * (FAST_POL_MAX_LEN as u64 + 1);
+    let mut wide = PolicySequence::default();
+    wide.options.extend([(absent, 0.0); 63]);
+    wide.options.push((2, 0.0));
+    wide.finish_menu(63);
+    adapt_fast(&mut policy, &wide, 1.0);
+    assert_eq!((policy.get(absent), policy.get(2)), (0.0, 63.0 / 64.0));
 }
 
 // Called only for genuine menus. Keep the summation and subtraction order
@@ -909,29 +897,6 @@ impl Drop for AutoDeckHoldGuard {
     fn drop(&mut self) {
         AUTO_DECK_HOLD_INIT_LEN.with(|c| c.set(self.0));
     }
-}
-
-#[derive(Clone, Copy, Default, Debug)]
-pub struct HostedPicks {
-    pub ranked_hold: bool,
-    pub ranked_tutor: bool,
-    pub forced: bool,
-    pub prompts: usize,
-    /// The entire issued transcript agreed with independently chosen answers.
-    pub matched_issued: bool,
-}
-
-/// Replay a completed command with no explicit Select. Do not consult a later
-/// observation. Only forced answers and hosted ranked transfers are predicted.
-pub fn replay_hosted_command(e: &mut Engine, action: i32, initial_deck_len: usize,
-                             issued: Option<Vec<Vec<usize>>>) -> R<HostedPicks> {
-    crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, issued, false)
-}
-
-/// When eliminating possible deals, request evidence for an unobserved
-/// hand transfer. Ranking the choices cannot resolve a physical ambiguity.
-pub fn replay_hosted_probe(e: &mut Engine, action: i32, initial_deck_len: usize) -> R<()> {
-    crate::wire::exec_replay_hosted_via_sim(e, action, initial_deck_len, None, true).map(|_| ())
 }
 
 struct LiveSelectGuard;
@@ -1464,7 +1429,7 @@ impl BestLine {
 fn menu_logits<'a, const REMAINING: bool>(
     board: &'a LiveSim,
     has_card: bool,
-    rollout: &'a route::anytime::Rollout,
+    rollout: &'a Rollout,
     bias_scale: f32,
 ) -> impl Fn(i32) -> (u64, f32) + 'a {
     let mctx = move_context_mode::<REMAINING>(board);
@@ -1486,7 +1451,7 @@ fn playout_portfolio_fast<const REMAINING: bool>(
     prng: &mut u32,
     root_filter: Option<&[i32]>,
     bias_scale: f32,
-    rollout: &route::anytime::Rollout,
+    rollout: &Rollout,
     stats: &mut SearchStats,
     scratch: &mut FastPlayoutScratch,
 ) -> Option<(LineRank, i32)> {
@@ -1597,7 +1562,7 @@ fn nrpa_portfolio_rec_fast<const REMAINING: bool>(
     level: u8,
     root: &LiveSim,
     prng: &mut u32,
-    rollout: &route::anytime::Rollout,
+    rollout: &Rollout,
     n_iter: usize,
     stab: usize,
     alpha: f32,
@@ -1618,7 +1583,7 @@ fn nrpa_level<const REMAINING: bool>(
     level: u8,
     root: &LiveSim,
     prng: &mut u32,
-    rollout: &route::anytime::Rollout,
+    rollout: &Rollout,
     n_iter: usize,
     stab: usize,
     alpha: f32,
@@ -2162,7 +2127,7 @@ pub fn graft_shadow_counters(target: &mut Engine, shadow: &Engine) {
 pub fn eval_boards_across_worlds(
     candidates: &[Engine],
     world_seeds: &[u32],
-    budget_ms: u64,
+    overall_deadline: Instant,
     threads: usize,
     level: u8,
     inner_iter: usize,
@@ -2173,7 +2138,6 @@ pub fn eval_boards_across_worlds(
     let mut scores = vec![i32::MIN; seeds.len() * n_c];
     let workers = threads.clamp(1, 32).min(scores.len());
     let chunk_size = scores.len().div_ceil(workers);
-    let overall_deadline = Instant::now() + Duration::from_millis(budget_ms);
     let cand_sims: Vec<Option<LiveSim>> = candidates.iter().map(to_live_sim).collect();
     let run = |lane: usize, chunk: &mut [i32]| {
         let mut rollouts = 0;
@@ -2237,7 +2201,7 @@ fn select_prices_pair_terminal_worlds_and_preserve_zero() {
     assert_eq!(paired_board_price(&[0, 0, 99, 0], 2), Some((0, 0.0)));
     let mut root = score_drink_test_root();
     root.judge_parameter = 7;
-    let eval = |b: &Engine| eval_boards_across_worlds(std::slice::from_ref(b), &[17], 0, 1, 1, 4);
+    let eval = |b: &Engine| eval_boards_across_worlds(std::slice::from_ref(b), &[17], Instant::now(), 1, 1, 4);
     assert_eq!(eval(&root), (None, 0, 0));
     root.judge_parameter = 0;
     root.step(-1).unwrap();
@@ -2257,7 +2221,8 @@ pub fn pimc_search(master: Arc<Master>, mut req: Cell) -> R<Cell> {
     let seed = world_seeds.first().copied().unwrap_or(0x574f_524c);
     let budget_ms = n(&req["budgetMs"]).max(20) as u64;
     let threads = n(&req["threads"]).clamp(1, 24) as usize;
-    ismcts::choose(&base, &legal_actions, seed, budget_ms, threads, world_seeds.len(), None)
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    ismcts::choose(&base, &legal_actions, seed, deadline, threads, world_seeds.len(), None)
 }
 
 /// Single-threaded paired-CRN multi-world action evaluator for 24-thread counterfactual data generation.
@@ -2539,7 +2504,8 @@ fn solve_open_sim(
     // Preserve the minimum time slice and empty-filter convention of the wire API.
     let opts = SolveOptions { budget_ms: opts.budget_ms.max(10), ..opts };
     let (best, stats, proven_optimal) = search_open_sim(
-        base, opts, root_filter.filter(|rf| !rf.is_empty()), incumbent, t0, None,
+        base, opts, root_filter.filter(|rf| !rf.is_empty()), incumbent,
+        t0, t0 + Duration::from_millis(opts.budget_ms), None,
     );
     let actions: Vec<Cell> = best.commands.iter().map(|c| data!(c.action)).collect();
     let selects: Vec<Cell> = best
@@ -2596,7 +2562,7 @@ pub fn solve_open_route(
 ) -> Option<route::RouteResult> {
     if legal.is_empty() { return None; }
     let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
-    route::solve(base, opts, Some(legal), incumbent, None, None)
+    route::solve(base, opts, Some(legal), incumbent, None, None, None)
 }
 
 /// Spend one complete background slice. The returned hint only applies to
@@ -2611,7 +2577,7 @@ pub fn solve_ponder_route(
     if legal.is_empty() || incumbent.is_empty() { return None; }
     let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
     let votes = route::anytime::Agreement::background(opts);
-    let line = route::solve(base, opts, Some(legal), incumbent, None, votes.as_ref())?;
+    let line = route::solve(base, opts, Some(legal), incumbent, None, votes.as_ref(), None)?;
     let agree = votes.is_some_and(|v| v.settled(line.score));
     Some((line, agree))
 }
@@ -2624,11 +2590,12 @@ pub fn solve_rolling_route(
     legal: &[i32],
     incumbent: Vec<RecordedCommand>,
     online_auto_deck_hold: Option<usize>,
+    deadline: Instant,
 ) -> Option<(route::RouteResult, bool)> {
     if legal.is_empty() { return None; }
     let _hold = AutoDeckHoldGuard::set(online_auto_deck_hold);
     let agreement = (base.limit_turn - base.turn > 2).then(|| route::anytime::Agreement::new(opts)).flatten();
-    let line = route::solve(base, opts, Some(legal), incumbent, None, agreement.as_ref())?;
+    let line = route::solve(base, opts, Some(legal), incumbent, None, agreement.as_ref(), Some(deadline))?;
     let paused = agreement.is_some_and(|a| a.settled(line.score));
     Some((line, paused))
 }
@@ -2639,9 +2606,9 @@ fn search_open_sim(
     rf_opt: Option<&[i32]>,
     incumbent: Vec<RecordedCommand>,
     t0: Instant,
+    deadline: Instant,
     agreement: Option<&route::anytime::Agreement>,
 ) -> (BestLine, SearchStats, bool) {
-    let deadline = t0 + Duration::from_millis(opts.budget_ms);
     let t_count = opts.threads.clamp(1, 32);
     let rem_turns = base.limit_turn() - base.turn();
     let objective = opts.objective;
@@ -2652,8 +2619,8 @@ fn search_open_sim(
     let mut proven_optimal = false;
 
     // `endgame::solve_sim` uses a pure-score TT; only invoke it for standard `MaxScore`.
-    if objective.is_max_score() && rem_turns <= 2 && !base.is_finished() {
-        let budget = deadline - t0;
+    if objective.is_max_score() && rem_turns <= 2 && !base.is_finished() && Instant::now() < deadline {
+        let budget = deadline.saturating_duration_since(t0);
         // Small trees finish in a deterministic move order before parallel frontier
         // splitting (which can otherwise pick different tied lines and needs a large TT).
         // The three-turn probe is deliberately bounded even with many workers.
@@ -2822,11 +2789,12 @@ mod prelock_tests {
         let upgraded = b.add_card(data!({"id":"b","upgradeCount":1}));
         b.pools.deck.push(plain);
         b.pools.grave.push(upgraded);
+        assert!(b.clone().replay_hosted_probe(-2, 2).unwrap_err().starts_with("SELECT_REQUIRED "));
         let mut local = b.clone();
         local.step_with_selects(-2, vec![vec![0]]).unwrap();
         assert_eq!(local.pools.hand, [plain]);
         let mut forecast = b.clone();
-        let receipt = replay_hosted_command(&mut forecast, -2, 2, Some(vec![vec![0]])).unwrap();
+        let receipt = forecast.replay_hosted_command(-2, 2, Some(vec![vec![0]])).unwrap();
         assert!(receipt.ranked_tutor && !receipt.ranked_hold && !receipt.matched_issued);
         assert_eq!(forecast.pools.hand, [upgraded]);
         let line = |i| [
@@ -2855,12 +2823,12 @@ mod prelock_tests {
         let plain = b.add_card(data!({"id":"a"}));
         let better = b.add_card(data!({"id":"b","upgradeCount":1}));
         b.pools.hand.extend([plain, better]);
-        assert!(replay_hosted_probe(&mut b.clone(), -2, 2).unwrap_err().starts_with("SELECT_REQUIRED "));
+        assert!(b.clone().replay_hosted_probe(-2, 2).unwrap_err().starts_with("SELECT_REQUIRED "));
         let mut local = b.clone();
         local.step_with_selects(-2, vec![vec![0]]).unwrap();
         assert_eq!(local.pools.hold, [plain]);
         let mut forecast = b.clone();
-        let receipt = replay_hosted_command(&mut forecast, -2, 2, Some(vec![vec![0]])).unwrap();
+        let receipt = forecast.replay_hosted_command(-2, 2, Some(vec![vec![0]])).unwrap();
         assert!(receipt.ranked_hold && !receipt.matched_issued);
         assert_eq!(forecast.pools.hold, [better]);
         let line = |i| [
@@ -2904,7 +2872,7 @@ mod prelock_tests {
             (Some(vec![vec![], vec![]]), false),
         ] {
             let mut trial = b.clone();
-            let receipt = replay_hosted_command(&mut trial, -2, 3, plan).unwrap();
+            let receipt = trial.replay_hosted_command(-2, 3, plan).unwrap();
             assert_eq!(receipt.matched_issued, matches);
             assert_eq!(receipt.prompts, 2);
             assert_eq!(trial.pools.hold, [regular, old]); // A stale plan cannot influence the selection.
@@ -2914,10 +2882,11 @@ mod prelock_tests {
         empty.pools.deck.clear();
         empty.pools.grave.clear();
         for (plan, matches) in [(vec![vec![], vec![]], true), (vec![], false)] {
-            let receipt = replay_hosted_command(&mut empty.clone(), -2, 3, Some(plan)).unwrap();
+            let receipt = empty.clone().replay_hosted_command(-2, 3, Some(plan)).unwrap();
+            assert!(receipt.forced && !receipt.ranked_hold && !receipt.ranked_tutor);
             assert_eq!(receipt.matched_issued, matches);
         }
-        assert!(replay_hosted_command(&mut b, -2, 3, None).unwrap().ranked_hold);
+        assert!(b.replay_hosted_command(-2, 3, None).unwrap().ranked_hold);
         assert!(b.pools.deck.is_empty());
         assert_eq!(b.pools.hold, [regular, old]);
         assert_eq!(b.pools.grave, [accident]);

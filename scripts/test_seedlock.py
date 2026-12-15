@@ -1,6 +1,7 @@
 """Offline checks for the paired score and forecast reports."""
 import io
 import json
+import struct
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -9,12 +10,51 @@ from pathlib import Path
 if __package__:
     from . import seedlock_opening as opening, seedlock_view as view
     from . import seedlock_pgo as pgo, seedlock_replays as replays, seedlock_report as report
+    from . import train_seed_prior as prior
 else:
     import seedlock_opening as opening
     import seedlock_view as view
     import seedlock_pgo as pgo
     import seedlock_replays as replays
     import seedlock_report as report
+    import train_seed_prior as prior
+
+
+class Prior(unittest.TestCase):
+    search = Path(__file__).resolve().parents[1] / "crates/engine-core/src/search"
+
+    def test_deployed_feature_contract(self):
+        with (self.search / "prior.tsv").open(encoding="utf-8") as weights:
+            self.assertEqual(weights.readline().rstrip(), prior.MODEL_HEADER)
+
+    @staticmethod
+    def sample(columns, case, card_id=1, drink_id=1):
+        # Pack the exact public fields checked by NnVocab::extract_state in Rust.
+        g = [0.] * 64
+        for i, value in zip(columns, case["global"]):
+            g[i] = value
+        n = case["hand"]
+        row = struct.pack("<64f8B3f", *g, n, 0, 0, 0, 1, 0, 3, 1, 0, 0, 1)
+        row += struct.pack("<H", card_id) * n + bytes((n - 1) * 112)
+        row += struct.pack("<80x2f24x", *case["card"])
+        # Drink, last hand slot, end. Position in the menu is not a hand index.
+        return row + struct.pack("<H3B3H3B", drink_id, 1, 0, 2, drink_id, card_id, 0, 0, n - 1, 0)
+
+    def test_training_features_match_shared_boundaries(self):
+        fixture = json.loads((self.search / "prior_cases.json").read_text(encoding="utf-8"))
+        columns, cases = fixture["columns"], fixture["cases"]
+        rows = [self.sample(columns, case) for case in cases]
+        rows += [self.sample(columns, cases[0], card_id=0), self.sample(columns, cases[0], drink_id=0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prior.gkds"
+            path.write_bytes(struct.pack("<8sIIIQQ", b"GKDS0001", 2, 2, 1, 42, len(rows)) + b"".join(rows))
+            decoded = list(prior.samples(path, [["card"], ["drink"], []], 42))
+        self.assertEqual(len(decoded), len(cases))  # Neither UNK may alias a trained ID.
+        for case, (ctx, menu, chosen) in zip(cases, decoded):
+            with self.subTest(turn=case["turn"]):
+                self.assertEqual(ctx + [menu[chosen][1]], case["features"])
+                self.assertEqual(menu, [(2, 30), (1, case["features"][-1]), (0, 30)])
+                self.assertEqual(chosen, 1)
 
 
 class Opening(unittest.TestCase):

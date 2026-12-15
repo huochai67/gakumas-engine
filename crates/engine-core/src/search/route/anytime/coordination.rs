@@ -44,21 +44,70 @@ impl Exchange {
     }
 }
 
-/// A heuristic stop for the rolling player. Odd workers can import a shared
-/// champion, and worker zero may have inherited a cached route. Neither is
-/// evidence that a fresh search can find the same score independently.
+const MAX_LANES: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(super) enum Role {
+    Inherit,
+    Restart,
+    Refine,
+    Forward,
+    Import,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LaneSpec {
+    pub(super) index: usize,
+    pub(super) role: Role,
+}
+
+impl LaneSpec {
+    fn new(index: usize) -> Self {
+        let role = match index % 4 {
+            0 if index == 0 => Role::Inherit,
+            0 => Role::Restart,
+            1 => Role::Refine,
+            2 => Role::Forward,
+            _ => Role::Import,
+        };
+        Self { index, role }
+    }
+
+    pub(super) fn team(threads: usize) -> impl ExactSizeIterator<Item = Self> + Clone {
+        (0..threads.clamp(1, MAX_LANES)).map(Self::new)
+    }
+
+    pub(super) fn imports(self) -> bool {
+        matches!(self.role, Role::Refine | Role::Import)
+    }
+
+    // Reserve the inheritor even on a cold root. Only independent restarts
+    // and forward searches can corroborate a score.
+    fn vote_slot(self) -> Option<usize> {
+        match self.role {
+            Role::Restart | Role::Forward => Some(self.index / 2),
+            Role::Inherit | Role::Refine | Role::Import => None,
+        }
+    }
+
+    fn independent(threads: usize) -> usize {
+        Self::team(threads).filter_map(Self::vote_slot).count()
+    }
+}
+
+/// A heuristic stop for the rolling player, not a proof of optimality.
 pub(in crate::search) struct Agreement {
     // None collects the final independent lane scores only. In that mode
     // every worker uses its full slice before voting on subsequent requests.
     earliest: Option<Instant>,
-    scores: [AtomicI32; 16],
+    scores: [AtomicI32; MAX_LANES / 2],
     stop: AtomicI32,
     required: usize,
 }
 
 impl Agreement {
     pub(in crate::search) fn new(opts: SolveOptions) -> Option<Self> {
-        let independent = opts.threads.min(32).saturating_sub(1) / 2;
+        let independent = LaneSpec::independent(opts.threads);
         if !opts.objective.is_max_score() || independent < 4 || opts.budget_ms < 140 || opts.level == 0 {
             return None;
         }
@@ -68,7 +117,7 @@ impl Agreement {
     }
 
     pub(in crate::search) fn background(opts: SolveOptions) -> Option<Self> {
-        let independent = opts.threads.min(32).saturating_sub(1) / 2;
+        let independent = LaneSpec::independent(opts.threads);
         if !opts.objective.is_max_score() || independent < 6 || opts.level == 0 {
             return None;
         }
@@ -88,11 +137,12 @@ impl Agreement {
         self.earliest.is_some()
     }
 
-    pub(super) fn record(&self, lane: usize, score: i32) -> bool {
-        if lane == 0 || lane % 2 != 0 || score <= 0 {
+    pub(super) fn record(&self, lane: LaneSpec, score: i32) -> bool {
+        let Some(slot) = lane.vote_slot() else { return false };
+        if score <= 0 {
             return false;
         }
-        let own = &self.scores[lane / 2];
+        let own = &self.scores[slot];
         if own.load(Ordering::Relaxed) != score {
             own.store(score, Ordering::Relaxed);
         }
@@ -103,7 +153,7 @@ impl Agreement {
         self.scores.iter().filter(|s| s.load(Ordering::Relaxed) == score).count() >= self.required
     }
 
-    pub(super) fn ready(&self, lane: usize, score: i32, exchange: &Exchange, now: Instant) -> bool {
+    pub(super) fn ready(&self, lane: LaneSpec, score: i32, exchange: &Exchange, now: Instant) -> bool {
         if self.stop.load(Ordering::Relaxed) != i32::MIN {
             return true;
         }
@@ -139,30 +189,54 @@ fn agreement_only_counts_independent_scores_and_never_certifies_optimality() {
     ex.score.store(100, Ordering::Relaxed);
     for i in 0..24 {
         if i == 0 || i % 2 == 1 {
-            assert!(!stop.ready(i, 100, &ex, now));
+            assert!(!stop.ready(LaneSpec::new(i), 100, &ex, now));
         }
     }
     // Repeated generations from one thread are a single source.
     for _ in 0..20 {
-        assert!(!stop.ready(2, 100, &ex, now));
+        assert!(!stop.ready(LaneSpec::new(2), 100, &ex, now));
     }
     for i in (4..24).step_by(2) {
-        assert!(!stop.ready(i, 100, &ex, start));
+        assert!(!stop.ready(LaneSpec::new(i), 100, &ex, start));
     }
     assert!(!stop.settled(100));
     // An imported line beat every independent worker. Do not count the
     // earlier agreement until independent restarts also match the new price.
     ex.score.store(110, Ordering::Relaxed);
-    assert!(!stop.ready(2, 100, &ex, now));
+    assert!(!stop.ready(LaneSpec::new(2), 100, &ex, now));
     for i in 1..stop.required {
-        assert!(!stop.ready(i * 2, 110, &ex, now));
+        assert!(!stop.ready(LaneSpec::new(i * 2), 110, &ex, now));
     }
-    assert!(stop.ready(stop.required * 2, 110, &ex, now));
-    assert!(stop.ready(1, 90, &ex, now));
+    assert!(stop.ready(LaneSpec::new(stop.required * 2), 110, &ex, now));
+    assert!(stop.ready(LaneSpec::new(1), 90, &ex, now));
     assert!(stop.settled(110));
     assert!(!stop.settled(120));
     assert!(Agreement::new(SolveOptions { threads: 4, ..opts }).is_none());
     assert!(Agreement::new(SolveOptions { objective: SearchObjective::target_score(70), ..opts }).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_beam_can_finish_a_quorum_but_repeated_layers_only_count_once() {
+    let agreement = Agreement::new(SolveOptions {
+        threads: 24, budget_ms: 1200, ..Default::default()
+    }).unwrap();
+    let ex = Exchange::new();
+    ex.score.store(80, Ordering::Relaxed);
+    let now = agreement.earliest.unwrap();
+    for i in [4, 8, 12] {
+        assert!(!agreement.ready(LaneSpec::new(i), 80, &ex, now));
+    }
+    // A better verified layer supersedes the old price. Even after other
+    // lanes finish, the new price needs four independent discoveries.
+    ex.score.store(90, Ordering::Relaxed);
+    for i in [2, 2, 2, 2, 4, 8] {
+        assert!(!agreement.ready(LaneSpec::new(i), 90, &ex, now));
+    }
+    assert!(!agreement.settled(80));
+    assert!(agreement.ready(LaneSpec::new(12), 90, &ex, now));
+    assert!(agreement.settled(90));
+    assert!(!agreement.settled(91));
 }
 
 #[cfg(test)]
@@ -176,17 +250,40 @@ fn background_vote_counts_only_final_independent_results() {
     assert!(Agreement::background(SolveOptions { objective: SearchObjective::target_score(60), ..opts })
         .is_none());
     assert_eq!(Agreement::background(SolveOptions { threads: 32, ..opts }).unwrap().required, 8);
-    for lane in 0..12 {
+    for lane in LaneSpec::team(12) {
         votes.record(lane, 100);
     }
     assert!(!votes.settled(100));
-    votes.record(2, 100);
-    votes.record(12, 0);
+    votes.record(LaneSpec::new(2), 100);
+    votes.record(LaneSpec::new(12), 0);
     assert!(!votes.settled(100));
-    votes.record(12, 100);
+    votes.record(LaneSpec::new(12), 100);
     assert!(votes.settled(100));
     assert!(!votes.settled(101));
     assert!(!votes.settled(0));
-    votes.record(12, 99);
+    votes.record(LaneSpec::new(12), 99);
     assert!(!votes.settled(100));
+}
+
+#[cfg(test)]
+#[test]
+fn capped_team_excludes_imports_and_inheritor_from_both_quorums() {
+    let opts = SolveOptions { threads: 64, budget_ms: 2000, ..Default::default() };
+    let foreground = Agreement::new(opts).unwrap();
+    let background = Agreement::background(opts).unwrap();
+    assert_eq!(foreground.required, 5);
+    assert_eq!(background.required, 8);
+    let mut team = LaneSpec::team(opts.threads);
+    assert_eq!(team.len(), 32);
+    let owner = team.next().unwrap();
+    assert!(matches!(owner.role, Role::Inherit));
+    assert!(!background.record(owner, 100));
+    for lane in team {
+        assert_eq!(lane.imports(), lane.index % 2 == 1);
+        assert_eq!(background.record(lane, 100), !lane.imports());
+    }
+    assert!(background.settled(100));
+    assert!(Agreement::new(SolveOptions { threads: 8, ..opts }).is_none());
+    assert!(Agreement::new(SolveOptions { threads: 9, ..opts }).is_some());
+    assert!(Agreement::background(SolveOptions { threads: 13, ..opts }).is_some());
 }

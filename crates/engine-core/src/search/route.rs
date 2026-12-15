@@ -164,9 +164,14 @@ fn explore(b: &LiveSim, actions: &[i32], rng: &mut u32) -> i32 {
 // with the checkpoint's legal menu; all other exploration, including at the root, is masked here.
 #[allow(clippy::too_many_arguments)]
 fn repair_bounded(g: &Guide, pivot: usize, window: usize, first: Option<i32>, root_legal: &[i32], rng: &mut u32,
-                  actions: &mut Vec<i32>, suffix: &mut Vec<RecordedCommand>, deadline: Instant, stats: &mut SearchStats) -> Option<LineRank> {
+                  scratch: &mut FastPlayoutScratch, suffix: &mut Vec<RecordedCommand>, deadline: Instant, stats: &mut SearchStats) -> Option<LineRank> {
     let len = g.commands.len();
-    let mut b = PlayoutBoard::acquire(&g.before[pivot]);
+    // Repair and nested sampling are sequential on the same lane. Reset
+    // just the active state; do not move a full board in and out of TLS.
+    let b = &mut scratch.work;
+    let actions = &mut scratch.actions;
+    b.reset_state_from(&g.before[pivot]);
+    b.selector = live_selector(true);
     let mut cursor = pivot;
     suffix.clear();
     while !b.is_finished() {
@@ -175,7 +180,7 @@ fn repair_bounded(g: &Guide, pivot: usize, window: usize, first: Option<i32>, ro
         while cursor < len && g.before[cursor].turn() < turn { cursor += 1; }
         let guided = if suffix.len() >= window {
             (cursor..len).take_while(|&i| g.before[i].turn() == turn)
-                .find_map(|i| g.rebind(i, &mut b).map(|a| (i, a)))
+                .find_map(|i| g.rebind(i, b).map(|a| (i, a)))
         } else { None };
         let (a, hint) = if let Some((i, a)) = guided {
             cursor = i + 1;
@@ -184,15 +189,15 @@ fn repair_bounded(g: &Guide, pivot: usize, window: usize, first: Option<i32>, ro
             if a == g.commands[pivot].action { cursor += 1; }
             (a, &[][..])
         } else {
-            legal_actions_into_sim(&mut b, actions);
+            legal_actions_into_sim(b, actions);
             if pivot == 0 && suffix.is_empty() { actions.retain(|a| root_legal.contains(a)); }
             if actions.is_empty() { return None; }
             if suffix.is_empty() && g.commands[pivot].selects.is_empty() {
                 actions.retain(|&a| a != g.commands[pivot].action);
                 if actions.is_empty() { return None; }
             }
-            let a = explore(&b, actions, rng);
-            if cursor < len && g.before[cursor].turn() == b.turn() && g.rebind(cursor, &mut b) == Some(a) { cursor += 1; }
+            let a = explore(b, actions, rng);
+            if cursor < len && g.before[cursor].turn() == b.turn() && g.rebind(cursor, b) == Some(a) { cursor += 1; }
             (a, &[][..])
         };
         if !hint.is_empty() {
@@ -210,7 +215,7 @@ fn repair_bounded(g: &Guide, pivot: usize, window: usize, first: Option<i32>, ro
         }
         suffix.push(RecordedCommand { action: a, selects });
     }
-    (b.is_finished() && b.unmodeled_len() == g.before[pivot].unmodeled_len()).then(|| LineRank::of_sim(&b))
+    (b.unmodeled_len() == g.before[pivot].unmodeled_len()).then(|| LineRank::of_sim(b))
 }
 
 // The optional model proposes a single complete line, never a terminal price.
@@ -254,7 +259,7 @@ pub fn solve_opening(base: &mut Engine, budget_ms: u64, threads: usize, level: u
     let opts = SolveOptions {
         budget_ms, threads, level, inner_iter: inner, seed: search_seed, objective: SearchObjective::MaxScore,
     };
-    solve(base, opts, None, Vec::new(), nn, None)
+    solve(base, opts, None, Vec::new(), nn, None, None)
 }
 
 pub(super) fn solve(
@@ -264,17 +269,21 @@ pub(super) fn solve(
     mut incumbent: Vec<RecordedCommand>,
     nn: Option<&NnGuidance<'_>>,
     agreement: Option<&anytime::Agreement>,
+    outer_deadline: Option<Instant>,
 ) -> Option<RouteResult> {
     if base.is_finished() || !base.unsupported.is_empty() || (opts.budget_ms == 0 && incumbent.is_empty()) {
         return None;
     }
     let start = Instant::now();
+    let slice = start + Duration::from_millis(opts.budget_ms);
+    let deadline = outer_deadline.map_or(slice, |limit| limit.min(slice));
+    if start >= deadline && incumbent.is_empty() { return None; }
     let root = crate::sim::FastEngine::try_from_engine(base)?;
     if let Some(g) = nn {
-        let until = start + Duration::from_millis(opts.budget_ms) / 4;
+        let until = start + deadline.saturating_duration_since(start) / 4;
         incumbent = teacher(&root, g, opts.seed, until).unwrap_or_default();
     }
-    let (line, stats, exhaustive) = search_open_sim(&root, opts, legal, incumbent, start, agreement);
+    let (line, stats, exhaustive) = search_open_sim(&root, opts, legal, incumbent, start, deadline, agreement);
     if line.commands.is_empty() { return None; }
     Some(RouteResult {
         commands: line.commands,
@@ -346,6 +355,13 @@ mod tests {
         assert!(replay_route_score_before(&root, &result.commands, Some(2), Instant::now()).is_none());
         assert!(replay_route_score(&root, &line(1 - valid), Some(2)).is_none());
         assert!(replay_route_score(&root, &line(1 - valid), None).is_some());
+        // Even a large nominal slice cannot restart search past the session cutoff.
+        let timed = SolveOptions { budget_ms: 500, ..opts };
+        let expired = Instant::now();
+        assert!(solve_rolling_route(&root, timed, &[-2], Vec::new(), Some(2), expired).is_none());
+        let (cached, paused) = solve_rolling_route(&root, timed, &[-2], line(valid), Some(2), expired).unwrap();
+        assert!(cached.commands == result.commands);
+        assert_eq!((cached.rollouts, cached.exhaustive, paused), (0, false, false));
     }
 
     #[test]

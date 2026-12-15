@@ -1173,7 +1173,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             .or_else(|| self.st.hand[..self.st.hand_len as usize].iter().rposition(|&x| x == cb))
     }
 
-    fn record_pick(&mut self, sr: FastSearch, count: i32, eff: FastEffect, lo: usize, hi: usize, out: &mut SmallU16) -> usize {
+    fn auto_pick(&mut self, sr: FastSearch, count: i32, eff: FastEffect, lo: usize, hi: usize, out: &mut SmallU16) -> usize {
         let pool_len = out.len();
         let n_take = if count > 0 { (count as usize).clamp(lo, hi) } else { hi };
         let start = if matches!(sr.pos, SearchPos::Hand | SearchPos::HandGrave | SearchPos::DeckHand)
@@ -1184,12 +1184,21 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         } else {
             0
         };
-        self.record_select((start..start + n_take).collect());
-        if start > 0 && n_take > 0 {
-            out.as_mut_slice().copy_within(start..start + n_take, 0);
+        // Keep the usual automatic pick when available, otherwise take the
+        // first offered combination. The same range is executed and recorded.
+        let preferred = start..start + n_take;
+        let pick = if crate::sim::select::menu_admits(pool_len, hi, preferred.clone(), self.round.select_menu_limit) {
+            preferred
+        } else {
+            0..hi
+        };
+        let taken = pick.len();
+        if pick.start > 0 && taken > 0 {
+            out.as_mut_slice().copy_within(pick.clone(), 0);
         }
-        out.truncate(n_take);
-        n_take
+        self.record_select(pick);
+        out.truncate(taken);
+        taken
     }
 
     #[cold]
@@ -1514,8 +1523,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     pub(super) fn pick_cards_impl(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
         let sr = self.fm().searches[sidx as usize];
         let hooked = eff.pick_is_select && S::HAS_HOOK && self.selector.has_active_hook();
-        let recording = !S::HAS_HOOK && eff.pick_is_select && self.st.strict_select_replay;
-        let menu = hooked || recording;
+        let automatic_menu = !S::HAS_HOOK && eff.pick_is_select
+            && (self.st.strict_select_replay || self.round.select_menu_limit != 0);
+        let menu = hooked || automatic_menu;
         // Native pickBounds precedes the gather even for recorded history.
         // Interactive choiceBounds is a separate (possibly RNG-consuming)
         // reference search, performed after ordering the actual menu.
@@ -1552,14 +1562,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             out.truncate(limit);
             let mut lo = (eff.pick_min as i32).max(0);
             let mut hi = (eff.pick_max as i32).max(lo);
-            if eff.pick_shortage && (recording || !self.selector.is_recorded_history()) {
+            if eff.pick_shortage && (automatic_menu || !self.selector.is_recorded_history()) {
                 let found = self.search_count_idx(eff.pick_ref_search)?;
                 lo = (lo - found).max(0);
                 hi = (hi - found).max(0);
             }
             let (lo, hi) = ((lo as usize).min(out.len()), (hi as usize).min(out.len()));
-            if recording {
-                return Ok(self.record_pick(sr, count, eff, lo, hi, out));
+            if automatic_menu {
+                return Ok(self.auto_pick(sr, count, eff, lo, hi, out));
             }
             if let Some(n) = self.pick_cards_driver_hook(sr, eff, lo, hi, out)? {
                 return Ok(n);

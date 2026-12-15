@@ -386,10 +386,35 @@ fn triple_i32(val: Option<&Value>, def: i32) -> [i32; 3] {
     ]
 }
 
+/// The same prompt must admit the same picks on the judge, a public
+/// reconstruction, and a replayed deal. Native callers have no UI menu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleProfile {
+    Native,
+    Local,
+    Hosted,
+}
+
+impl RuleProfile {
+    pub(crate) fn public(online: bool, obs: &Value) -> Self {
+        if online || obs["v"] == "uiobs.v2" { Self::Hosted } else { Self::Local }
+    }
+
+    pub(crate) fn apply(self, opts: &mut Value) {
+        match self {
+            Self::Native => {}
+            Self::Local => opts["selectMenuLimit"] = crate::judge::SELECT_MENU_LIMIT.into(),
+            Self::Hosted => {
+                opts["hostedAudition"] = true.into();
+                opts["extendLastTurnTarget"] = true.into();
+            }
+        }
+    }
+}
+
 /// Build an initialized `Engine` for a `gakumas-bench` problem & seed (matches `hif-core-worker.cjs`).
 pub fn build_problem_engine(idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32) -> R<(Engine, ProblemRuntimeMeta)> {
-    // Native callers and archived rollouts can specify any valid subset.
-    build_with_select_limit(idx, problem, seed, 0)
+    build_with_rules(idx, problem, seed, RuleProfile::Native)
 }
 
 /// A LocalJudge advertises only the first combinations in its public menu.
@@ -397,11 +422,11 @@ pub fn build_problem_engine(idx: &BenchMasterIndex, problem: &BenchProblem, seed
 pub(crate) fn build_local_judge_engine(
     idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32,
 ) -> R<(Engine, ProblemRuntimeMeta)> {
-    build_with_select_limit(idx, problem, seed, crate::judge::SELECT_MENU_LIMIT)
+    build_with_rules(idx, problem, seed, RuleProfile::Local)
 }
 
-fn build_with_select_limit(
-    idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32, limit: usize,
+fn build_with_rules(
+    idx: &BenchMasterIndex, problem: &BenchProblem, seed: u32, rules: RuleProfile,
 ) -> R<(Engine, ProblemRuntimeMeta)> {
     let lo = &problem.loadout;
     let prod_id = lo.get("produce_id").and_then(Value::as_str).unwrap_or("produce-008");
@@ -602,7 +627,7 @@ fn build_with_select_limit(
         .get("research_card_ids")
         .cloned()
         .unwrap_or_else(|| Value::Array(vec![]));
-    let opts = serde_json::json!({
+    let mut opts = serde_json::json!({
         "planType": if plan_type.is_empty() { Value::Null } else { Value::String(plan_type.clone()) },
         "planIgnoreProduceCardWhiteList": research_whitelist,
         "rules": Value::Object(rules_map),
@@ -617,7 +642,6 @@ fn build_with_select_limit(
         "maxStamina": max_stamina,
         "initialHand": [],
         "deck": shuffled,
-        "selectMenuLimit": limit,
         "items": items,
         "drinks": drinks,
         "supportCards": support_cards,
@@ -629,6 +653,7 @@ fn build_with_select_limit(
         "skipInitialTurnStart": false,
         "strict": true,
     });
+    rules.apply(&mut opts);
     let bytes = serde_json::to_vec(&opts).map_err(|e| format!("encode engine opts: {e}"))?;
     let mut engine = Engine::from_json(Arc::clone(&idx.master), &bytes)?;
     engine.fire_opening_audition_entry()?;
@@ -776,7 +801,8 @@ pub fn build_loadout_template_engine(
             .collect();
         (!effs.is_empty()).then(|| serde_json::json!({ "id": "__main_item__", "effects": effs }))
     });
-    if online_hosted { items.extend(main_item.take()); }
+    let rules = RuleProfile::public(online_hosted, obs);
+    if rules == RuleProfile::Hosted { items.extend(main_item.take()); }
     if let Some(pids) = loadout.get("produce_item_ids").and_then(Value::as_array) {
         for pidv in pids {
             let Some(pid) = pidv.as_str() else { continue; };
@@ -870,7 +896,7 @@ pub fn build_loadout_template_engine(
         .get("research_card_ids")
         .cloned()
         .unwrap_or_else(|| Value::Array(vec![]));
-    let opts = serde_json::json!({
+    let mut opts = serde_json::json!({
         "planType": if plan_type.is_empty() { Value::Null } else { Value::String(plan_type) },
         "planIgnoreProduceCardWhiteList": research_whitelist,
         "rules": Value::Object(rules_map),
@@ -893,12 +919,10 @@ pub fn build_loadout_template_engine(
         "attributePermils": { "vocal": b_vo, "dance": b_da, "visual": b_vi },
         "turnGimmicks": turn_gimmicks,
         "startTurn": 1,
-        "hostedAudition": online_hosted,
-        "selectMenuLimit": if online_hosted { 0 } else { crate::judge::SELECT_MENU_LIMIT },
-        "extendLastTurnTarget": online_hosted,
         "skipInitialTurnStart": false,
         "strict": true,
     });
+    rules.apply(&mut opts);
     let bytes = serde_json::to_vec(&opts).map_err(|e| format!("encode template opts: {e}"))?;
     let engine = Engine::from_json(Arc::clone(&idx.master), &bytes)?;
     Ok((engine, raw_deck, params, limit_turn, draw_per_turn))

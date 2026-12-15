@@ -22,6 +22,7 @@
 //!        distilled public policy (and optional `GKNet` policy/advantage model) that never
 //!        peek at hidden deck order, penalizing brittle clairvoyant illusions.
 
+use super::rollout::WorldEvaluator;
 use super::strata::DrawStrata;
 use super::*;
 use crate::sim::{gnrpa_solve_fast_deadline, FastEngine};
@@ -97,9 +98,11 @@ fn nn_public_rollout_sim(
     g: &NnGuidance<'_>,
     menu: &mut Vec<i32>,
     nn_ws: &mut crate::nn::PolicyWorkspace,
-) -> (i32, u64) {
+    deadline: Instant,
+) -> Option<(i32, u64)> {
     let mut steps = 0u64;
     while !b.is_finished() && steps < 140 {
+        if Instant::now() >= deadline { return None; }
         let _ = legal_menu_sim(b, menu);
         if menu.is_empty() {
             break;
@@ -125,7 +128,7 @@ fn nn_public_rollout_sim(
         }
         steps += 1;
     }
-    (b.score_of(), steps)
+    Some((b.score_of(), steps))
 }
 
 /// In Screen each stage draws a fresh Latin block. For a replay bank, borrow
@@ -152,24 +155,6 @@ impl<'a> WorldBatch<'a> {
             board
         }).collect();
         Self { boards: Cow::Owned(boards), seeds }
-    }
-}
-
-/// Seed mode always uses the live Select driver, even in local evaluation.
-/// Screen retains its independent rollout implementation.
-fn search_world(
-    board: &FastEngine,
-    deadline: Instant,
-    inner: usize,
-    seed: u32,
-    actions: &[i32],
-    vote_rounds: Option<usize>,
-) -> (i32, i32, u64, u64) {
-    if let Some(limit) = vote_rounds {
-        route::anytime::vote(board, deadline, seed, actions, limit)
-    } else {
-        gnrpa_solve_fast_deadline(board, deadline, 2, inner, seed, Some(actions))
-            .map_or((i32::MIN, -1, 0, 0), |(rank, act, r, st)| (rank.score, act, r, st))
     }
 }
 
@@ -335,22 +320,33 @@ fn bounded_world_map<R: Send>(
 }
 
 #[derive(Clone, Copy)]
-struct Prelock<'a> {
-    candidates: &'a [Engine],
-    hosted: Option<usize>,
+enum ScreenMode<'a> {
+    Public(Option<&'a NnGuidance<'a>>),
+    Prelock { candidates: &'a [Engine], hosted: Option<usize> },
+}
+
+impl ScreenMode<'_> {
+    fn evaluator(self, inner: usize, budget_ms: u64) -> WorldEvaluator {
+        match self {
+            Self::Public(_) => WorldEvaluator::FastGnrpa { inner },
+            // Bound each short comparison to 10² + 10² + 16² samples in
+            // both stages. Fast actions cannot monopolize the first solve.
+            Self::Prelock { .. } => WorldEvaluator::AnytimeVote {
+                rounds: if budget_ms <= 90 { 3 } else { usize::MAX },
+            },
+        }
+    }
 }
 
 /// Return the decision and the number of distinct replay hypotheses used.
-#[allow(clippy::too_many_arguments)]
 fn solve_core(
     base: &Engine,
     legal: &[i32],
     seed: u32,
-    budget_ms: u64,
+    deadline: Instant,
     threads: usize,
     worlds: usize,
-    nn: Option<&NnGuidance<'_>>,
-    prelock: Option<Prelock<'_>>,
+    mode: ScreenMode<'_>,
 ) -> R<(Cell, usize)> {
     let start = Instant::now();
     if legal.is_empty() {
@@ -380,17 +376,34 @@ fn solve_core(
         ));
     }
 
-    let base_budget_ms = if prelock.is_some() { budget_ms } else { budget_ms.max(40) };
+    let early = |votes: &[(usize, u32, f64)], used: u32, rollouts: u64, steps: u64| {
+        let action = match votes.first() {
+            Some(&(i, count, _)) if count > 0 => actions[i],
+            _ => heuristic_choose_action(base, &actions).unwrap(),
+        };
+        (data!({
+            "action": action,
+            "mode": "ismcts-early",
+            "earlyStop": true,
+            "rollouts": rollouts as i64,
+            "steps": steps as i64,
+            "deepWorlds": 0,
+            "elapsedMs": start.elapsed().as_secs_f64() * 1000.0
+        }), used.count_ones() as usize)
+    };
+    if start >= deadline { return Ok(early(&[], 0, 0, 0)); }
+
+    // Round only for the width heuristics. Every stage is bounded by the
+    // caller's absolute cutoff, including a public fallback after a lost lock.
+    let base_budget_ms = deadline.saturating_duration_since(start).as_nanos().div_ceil(1_000_000) as u64;
     let workers = threads.clamp(1, 24);
     let rem_turns = (base.limit_turn - base.turn).max(0);
-    // A short pre-lock comparison uses at most 10² + 10² + 16² samples
-    // per job, under the existing deadline. This limits how much more work
-    // a cheap action or fast core can do and saves time for the first plan.
-    // Apply the same ceiling in both stages. Screen uses a separate solver.
-    let vote_rounds = prelock.map(|_| if base_budget_ms <= 90 { 3 } else { usize::MAX });
-    let hosted = prelock.and_then(|p| p.hosted);
+    let prelock = matches!(mode, ScreenMode::Prelock { .. });
+    let (nn, proposals, hosted) = match mode {
+        ScreenMode::Public(nn) => (nn, &[][..], None),
+        ScreenMode::Prelock { candidates, hosted } => (None, candidates, hosted),
+    };
     let mut rng = if seed == 0 { 0x9e37_79b9 } else { seed };
-    let proposals = prelock.map(|p| p.candidates).unwrap_or_default();
     let candidates = strata::candidate_worlds(proposals, u32::BITS as usize, &mut rng)?;
     let public_root;
     let root_sim = if let Some(board) = candidates.first() {
@@ -402,8 +415,8 @@ fn solve_core(
     };
 
     // --- Stage 0: Exact Endgame / Belief-Expectimax ---
-    let exact_ms = if prelock.is_some() { base_budget_ms / 3 } else { base_budget_ms };
-    let exact_dl = start + Duration::from_millis(exact_ms.min(600));
+    let exact_ms = if prelock { base_budget_ms / 3 } else { base_budget_ms };
+    let exact_dl = (start + Duration::from_millis(exact_ms.min(600))).min(deadline);
     if let Some((winner, _, steps, mode_tag)) =
         try_exact_endgame(root_sim, &actions, seed, exact_dl, workers, &candidates, hosted)
     {
@@ -419,6 +432,8 @@ fn solve_core(
             candidates.len(),
         ));
     }
+
+    if Instant::now() >= deadline { return Ok(early(&[], 0, 0, 0)); }
 
     // --- Optional Root NN Prior & Counterfactual Advantage (0.02–0.05 ms on SimCore) ---
     let (nn_root_score, nn_top_idx): (Vec<f32>, Option<usize>) = if let Some(g) = nn {
@@ -450,10 +465,10 @@ fn solve_core(
     // One bit per sampled hypothesis; the screen and duel can overlap on a
     // small bank. Never report a reused deal as fresh evidence.
     let mut used = 0u32;
-    let option_ln = if prelock.is_some() {
+    let option_ln = if prelock {
         let max_draw = actions.iter().filter(|&&a| a >= 0)
             .map(|&a| super::card_draw_amount(base, a as usize)).max();
-        let short = route::anytime::opening_multipliers(root_sim);
+        let short = zeal::opening_multipliers(root_sim);
         actions.iter().map(|&a| {
             if (0..64).contains(&a) && short & (1 << a) != 0 {
                 0.86_f64.ln()
@@ -480,20 +495,21 @@ fn solve_core(
         // worker batches rather than spawning one thread per world.
         let w1 = workers.clamp(12, 24);
         let stage1_ms = (base_budget_ms * 26) / 100;
-        let stage1_dl = if prelock.is_some() {
+        let stage1_dl = if prelock {
             let now = Instant::now();
-            let left = (start + Duration::from_millis(base_budget_ms)).saturating_duration_since(now);
+            let left = deadline.saturating_duration_since(now);
             now + Duration::from_millis(stage1_ms.min(115)).min(left / 3)
         } else {
-            start + Duration::from_millis(stage1_ms.clamp(45, 115))
-        };
+            start + Duration::from_millis(stage1_ms.clamp(45, 115).min(base_budget_ms / 3))
+        }.min(deadline);
+        let evaluator = mode.evaluator(14, base_budget_ms);
         let s1 = WorldBatch::new(root_sim, &candidates[..w1.min(candidates.len())], w1, &mut rng);
         let batches = s1.boards.len().div_ceil(workers);
         let world_slice = stage1_dl.saturating_duration_since(Instant::now()) / batches as u32;
         let s1_res = bounded_world_map(s1.boards.len(), workers, |wi| {
             let _hold = AutoDeckHoldGuard::set(hosted);
             let world_dl = (Instant::now() + world_slice).min(stage1_dl);
-            search_world(&s1.boards[wi], world_dl, 14, s1.seeds[wi] ^ 0x2468_ace0, &actions, vote_rounds)
+            evaluator.price(&s1.boards[wi], world_dl, s1.seeds[wi] ^ 0x2468_ace0, &actions)
         });
 
         let mut votes = vec![0u32; na];
@@ -594,7 +610,7 @@ fn solve_core(
         }
         // Do not let the exploratory vote prune every playable alternative
         // to spending an early drink, or the draw that buys more information.
-        if prelock.is_some() {
+        if prelock {
             if let Some(&(i, _, _)) = stage1_votes.iter().find(|&&(i, _, _)| {
                 actions[i] >= 0 && finalists_idx.iter().all(|&f| adjustment(f) < adjustment(i))
             }) {
@@ -621,13 +637,14 @@ fn solve_core(
     }
 
     // --- Stage 2: Fan-Budget Top-Two/Three Dual-Track Paired-CRN Duel ---
+    if Instant::now() >= deadline {
+        return Ok(early(&stage1_votes, used, total_rollouts, total_steps));
+    }
     let elapsed_s1 = start.elapsed().as_millis() as u64;
     let rem_base = base_budget_ms.saturating_sub(elapsed_s1).max(40);
     let stage2_ms = (((rem_base as f64) * contention_mult).round() as u64).clamp(60, 1800);
-    let mut stage2_dl = Instant::now() + Duration::from_millis(stage2_ms);
-    if prelock.is_some() {
-        stage2_dl = stage2_dl.min(start + Duration::from_millis(base_budget_ms));
-    }
+    let stage2_dl = (Instant::now() + Duration::from_millis(stage2_ms)).min(deadline);
+    let evaluator = mode.evaluator(16, base_budget_ms);
 
     let nf = finalists_idx.len();
     let finalists: Vec<i32> = finalists_idx.iter().map(|&i| actions[i]).collect();
@@ -661,7 +678,7 @@ fn solve_core(
     let n_jobs = nw * nf;
     let t_count = workers.min(n_jobs).max(1);
     let batches = n_jobs.div_ceil(t_count) as u64;
-    let per_job = if prelock.is_some() {
+    let per_job = if prelock || base_budget_ms < 60 {
         // The Screen minimum slice can otherwise consume a short prelock
         // budget on one row before its paired challengers have even started.
         let left = track1_dl.saturating_duration_since(Instant::now());
@@ -695,7 +712,7 @@ fn solve_core(
                     let seed = worlds_ref.seeds[wi] ^ 0x55aa_33cc;
                     let act = fin_ref[fi];
                     let j_dl = (now + per_job).min(track1_dl);
-                    let search = || search_world(w, j_dl, 16, seed, &[act], vote_rounds);
+                    let search = || evaluator.price(w, j_dl, seed, &[act]);
                     let (sc, r, s) = if rem_turns == 0 {
                         let (line, st, proven) = endgame::fixed_before_sim(w, 20_000, j_dl, Some(&[act]));
                         if proven && line.rank.score > i32::MIN {
@@ -752,24 +769,12 @@ fn solve_core(
     // deadline left no comparison, retain a multi-world vote or the public
     // rollout preference, without consulting any incomplete row.
     let min_paired = if candidates.is_empty() { 1 } else { 2 };
-    if prelock.is_some() && deep_paired_n < min_paired {
-        let action = match stage1_votes.first() {
-            Some(&(i, votes, _)) if votes > 0 => actions[i],
-            _ => heuristic_choose_action(base, &actions).unwrap(),
-        };
-        return Ok((data!({
-            "action": action,
-            "mode": "ismcts-early",
-            "earlyStop": true,
-            "rollouts": total_rollouts as i64,
-            "steps": total_steps as i64,
-            "deepWorlds": 0,
-            "elapsedMs": start.elapsed().as_secs_f64() * 1000.0
-        }), used.count_ones() as usize));
+    if deep_paired_n < min_paired && (prelock || Instant::now() >= deadline) {
+        return Ok(early(&stage1_votes, used, total_rollouts, total_steps));
     }
     used |= paired_candidates;
     let mut deep_mean_ln = vec![0.0f64; nf];
-    if deep_paired_n >= 4 || prelock.is_some() {
+    if deep_paired_n >= 4 || prelock {
         for fi in 0..nf {
             deep_mean_ln[fi] = deep_sum_ln[fi] / deep_paired_n as f64;
         }
@@ -851,7 +856,11 @@ fn solve_core(
                             let (sc, st) = if b.is_finished() {
                                 (b.score_of(), 0)
                             } else {
-                                nn_public_rollout_sim(&mut b, g, &mut menu, &mut nn_ws)
+                                let Some(result) = nn_public_rollout_sim(&mut b, g, &mut menu, &mut nn_ws, stage2_dl) else {
+                                    ok = false;
+                                    break;
+                                };
+                                result
                             };
                             steps += st;
                             rollouts += 1;
@@ -949,12 +958,12 @@ pub fn choose(
     base: &Engine,
     legal: &[i32],
     seed: u32,
-    budget_ms: u64,
+    deadline: Instant,
     threads: usize,
     worlds: usize,
     nn: Option<&NnGuidance<'_>>,
 ) -> R<Cell> {
-    let (meta, _) = solve_core(base, legal, seed, budget_ms, threads, worlds, nn, None)?;
+    let (meta, _) = solve_core(base, legal, seed, deadline, threads, worlds, ScreenMode::Public(nn))?;
     Ok(meta)
 }
 
@@ -966,14 +975,14 @@ pub fn choose_prelock(
     base: &Engine,
     legal: &[i32],
     seed: u32,
-    budget_ms: u64,
+    deadline: Instant,
     threads: usize,
     worlds: usize,
     candidates: &[Engine],
     online_auto_deck_hold: Option<usize>,
 ) -> R<Cell> {
-    let prelock = Prelock { candidates, hosted: online_auto_deck_hold };
-    let (mut meta, used) = solve_core(base, legal, seed, budget_ms, threads, worlds, None, Some(prelock))?;
+    let mode = ScreenMode::Prelock { candidates, hosted: online_auto_deck_hold };
+    let (mut meta, used) = solve_core(base, legal, seed, deadline, threads, worlds, mode)?;
     meta["candidateWorlds"] = data!(used as i64);
     Ok(meta)
 }
@@ -1052,7 +1061,11 @@ pub fn eval_root_actions_ismcts(
                     let (nsc, _) = if b.is_finished() {
                         (b.score_of(), 0)
                     } else {
-                        nn_public_rollout_sim(&mut b, g, &mut menu, &mut nn_ws)
+                        let Some(result) = nn_public_rollout_sim(&mut b, g, &mut menu, &mut nn_ws, deadline) else {
+                            ok = false;
+                            break;
+                        };
+                        result
                     };
                     val_ln = 0.72 * val_ln + 0.28 * (nsc.max(1) as f64).ln();
                 }
@@ -1216,15 +1229,28 @@ mod tests {
         let b = last_turn_draw_board(false);
         let sim = FastEngine::try_from_engine(&b).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
+        let mode = ScreenMode::Prelock { candidates: &[], hosted: None };
+        let evaluator = mode.evaluator(16, 90);
         for actions in [&[-1, -2][..], &[-1], &[-2]] {
-            let run = || search_world(&sim, until, 16, 7, actions, Some(3));
+            let run = || evaluator.price(&sim, until, 7, actions);
             let result = run();
             assert_eq!(result.2, 10 * 10 + 10 * 10 + 16 * 16);
             assert!(result.0 >= 0 && actions.contains(&result.1));
             assert_eq!(result, run());
         }
-        let expired = search_world(&sim, Instant::now(), 16, 7, &[-1, -2], Some(3));
-        assert_eq!(expired, (i32::MIN, -1, 0, 0));
+        for evaluator in [evaluator, ScreenMode::Public(None).evaluator(14, 25)] {
+            assert_eq!(evaluator.price(&sim, Instant::now(), 7, &[-1, -2]), (i32::MIN, -1, 0, 0));
+        }
+    }
+
+    #[test]
+    fn expired_public_screen_never_restarts_a_minimum_window() {
+        let b = synthetic_multi_turn_board();
+        for menu in [&[0, -1][..], &[0, 1, -1]] {
+            let res = choose(&b, menu, 42, Instant::now(), 1, 8, None).unwrap();
+            assert_eq!(n(&res["rollouts"]), 0);
+            assert_eq!(n(&res["action"]), heuristic_choose_action(&b, menu).unwrap());
+        }
     }
 
     #[test]
@@ -1245,7 +1271,7 @@ mod tests {
             }
         }
         let choose = |root: &Engine, bank: &[Engine]| {
-            choose_prelock(root, &[-1, -2], 7, 600, 1, 8, bank, None).unwrap()
+            choose_prelock(root, &[-1, -2], 7, Instant::now() + Duration::from_millis(600), 1, 8, bank, None).unwrap()
         };
         let public = choose(&b, &losing[..1]);
         assert_eq!(n(&public["candidateWorlds"]), 0);
@@ -1271,7 +1297,7 @@ mod tests {
         other.rng = 1234;
         let decide = |other: Engine| {
             let bank = [b.clone(), other];
-            choose_prelock(&bank[0], &[-1, -2], 7, 300, 1, 8, &bank, None).unwrap()
+            choose_prelock(&bank[0], &[-1, -2], 7, Instant::now() + Duration::from_millis(300), 1, 8, &bank, None).unwrap()
         };
         let miss = decide(other.clone());
         assert_eq!(n(&miss["deepWorlds"]), 2);
@@ -1353,7 +1379,7 @@ mod tests {
     #[test]
     fn ismcts_prefers_buff_setup_for_high_multiplier_burst_without_nn() {
         let b = synthetic_multi_turn_board();
-        let res = choose(&b, &[0, 1, -1], 42, 160, 4, 8, None).unwrap();
+        let res = choose(&b, &[0, 1, -1], 42, Instant::now() + Duration::from_millis(160), 4, 8, None).unwrap();
         assert_eq!(n(&res["action"]), 1, "expected buff setup card, got {res:?}");
     }
 
@@ -1371,7 +1397,7 @@ mod tests {
         b.turn = 1;
         b.limit_turn = 1;
         b.drinks.push(Drink::new(data!("juice")).unwrap());
-        let res = choose(&b, &[-1, -2], 7, 150, 2, 8, None).unwrap();
+        let res = choose(&b, &[-1, -2], 7, Instant::now() + Duration::from_millis(150), 2, 8, None).unwrap();
         assert_eq!(n(&res["action"]), -2);
         assert_eq!(s(&res["mode"]), "ismcts-exact-det");
     }

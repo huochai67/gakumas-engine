@@ -9,9 +9,8 @@
 //!   - Automatically clamps local think budget to leave safe RTT headroom below `step_seconds`.
 mod journal;
 mod ponder;
-use journal::{match_completed, prior_receipts, HostedReceipt, SeedSearch};
-use ponder::PonderLog;
-use crate::policy::{decide_action, ObsTracker, PimcConfig};
+use journal::{match_completed, prior_receipts, HostedReceipt, PonderLog, SeedSearch};
+use crate::policy::{HostedSession, PimcConfig};
 use crate::problem::BenchMasterIndex;
 use crate::runner::EpisodeRow;
 use engine_core::R;
@@ -151,16 +150,12 @@ pub fn run_hosted_eval(
     }
 
     let step_seconds = if is_dev { 5.0 } else { cfg.step_seconds };
-    // Clamp local thinking budget for safe single-step network RTT headroom (leaves >=2.2s under step=10s).
-    let max_safe_ms = ((step_seconds * 1000.0) - 1800.0).max(200.0) as u64;
-    let mut pimc = cfg.pimc.clone();
-    pimc.step_cap_ms = max_safe_ms.min(7800);
-    if pimc.budget_ms > max_safe_ms {
+    let pimc = cfg.pimc.for_hosted(step_seconds);
+    if pimc.budget_ms < cfg.pimc.budget_ms {
         eprintln!(
             "Clamping local PIMC budget {}ms -> {}ms to leave RTT headroom under step_seconds={}",
-            pimc.budget_ms, max_safe_ms, step_seconds
+            cfg.pimc.budget_ms, pimc.budget_ms, step_seconds
         );
-        pimc.budget_ms = max_safe_ms;
     }
 
     let label = if is_dev {
@@ -382,13 +377,8 @@ pub fn run_hosted_eval(
             .to_owned();
         let mut obs = open.get("obs").cloned().unwrap_or(Value::Null);
         let loadout = open.get("loadout").cloned().unwrap_or(Value::Null);
-        let mut tracked = ObsTracker::for_hosted(ep_t0, cfg.wall_ms, open_elapsed);
-        let mut current = pimc.clone();
+        let mut session = HostedSession::new(ep_t0, cfg.wall_ms, open_elapsed, &pimc);
         let mut ponder = PonderLog::default();
-        let mut previous_ponder_ms = 0.0;
-        // Public comparisons must not depend on an evaluation's slot number,
-        // even as a source of artificial randomness. Match LocalJudge's tape.
-        let mut world_rng = crate::policy::PUBLIC_TAPE_START;
         let mut step_ms = Vec::new();
         let mut total_rollouts = 0u64;
         let mut final_score = 0i32;
@@ -398,10 +388,7 @@ pub fn run_hosted_eval(
         let mut err_msg = None;
 
         for _ in 0..300 {
-            tracked.observe(&obs);
-            current.episode_ms = tracked.foreground_ms(pimc.episode_ms, &obs);
-            let predicted = SeedSearch::forecast(&tracked);
-            let mut dec = match decide_action(idx, &obs, &loadout, &mut tracked, &mut world_rng, &current) {
+            let step = match session.decide(idx, &obs, &loadout, step_ms.len()) {
                 Ok(d) => d,
                 Err(e) => {
                     let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
@@ -409,24 +396,14 @@ pub fn run_hosted_eval(
                     break;
                 }
             };
+            let dec = step.decision;
             step_ms.push((dec.elapsed_ms * 100.0).round() / 100.0);
             if let Some(stats) = &mut seed_search {
-                stats.observe(&tracked, &dec, step_ms.len() - 1, &obs, predicted);
+                stats.observe(step.event, dec.elapsed_ms, step_ms.len() - 1, &obs);
             }
             total_rollouts += dec.rollouts;
-            if dec.meta["ponderImproved"] == true { ponder.improved += 1; }
-            if dec.meta["ponderPaused"] == true { ponder.pauses += 1; }
-            if previous_ponder_ms > 0.0 { dec.meta["previousPonderMs"] = previous_ponder_ms.into(); }
-            tracked.record_action(&obs, &dec.action);
-            let spare_ms = tracked.ponder_ms(pimc.episode_ms);
-            let job = if tracked.skipped_ponder(spare_ms) {
-                ponder.skipped += 1;
-                None
-            } else if spare_ms >= 10 {
-                let seed = world_rng.wrapping_add((step_ms.len() as u32).wrapping_mul(0x9e37_79b9));
-                tracked.ponder_job(&pimc, spare_ms, seed)
-            } else { None };
-            let reply = ponder.send(job, || api_request(
+            ponder.observe(step.event.decision, &step.ponder);
+            let reply = ponder::send(step.ponder, || api_request(
                 &agent,
                 &cfg.base_url,
                 &token,
@@ -435,17 +412,13 @@ pub fn run_hosted_eval(
                 Some(&serde_json::json!({
                     "action": dec.action,
                     "meta": dec.meta,
-                    "client_ms": ((dec.elapsed_ms + previous_ponder_ms) * 100.0).round() / 100.0,
+                    "client_ms": step.client_ms,
                 })),
             ));
-            previous_ponder_ms = reply.search_ms;
-            tracked.note_round_trip(reply.elapsed, reply.overlap);
+            let rollouts = session.complete_step(reply.elapsed, reply.overlap, reply.search_ms, reply.quote);
+            total_rollouts += rollouts;
+            ponder.account(reply.search_ms, reply.overlap, rollouts);
             if let Some((_, steps)) = &mut request_log { steps.push(reply.elapsed.as_secs_f64() * 1000.0); }
-            if let Some((route, agreed)) = reply.quote {
-                total_rollouts += route.rollouts;
-                ponder.rollouts += route.rollouts;
-                tracked.open_plan.offer(route, agreed);
-            }
             let rep = match reply.response {
                 Ok(v) => v,
                 Err(e) => {

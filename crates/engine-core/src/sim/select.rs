@@ -220,8 +220,13 @@ pub fn pick_auto_deck_hold(
 /// Count only enough preceding combinations to decide whether the limit is
 /// reached. A zero limit leaves native and hosted protocols unrestricted.
 pub fn in_menu(n: usize, hi: usize, picks: &[usize], limit: u16) -> bool {
+    menu_admits(n, hi, picks.iter().copied(), limit)
+}
+
+pub(super) fn menu_admits(n: usize, hi: usize, picks: impl ExactSizeIterator<Item = usize>, limit: u16) -> bool {
     if limit == 0 { return true; }
-    if picks.len() > hi || hi > n || picks.last().is_some_and(|&i| i >= n) { return false; }
+    let len = picks.len();
+    if len > hi || hi > n { return false; }
     let mut remaining = u64::from(limit);
     let mut skip = |size: usize, take: usize| {
         // SimCore has u16 card handles. Stop while the accumulator still
@@ -235,14 +240,14 @@ pub fn in_menu(n: usize, hi: usize, picks: &[usize], limit: u16) -> bool {
         remaining -= count;
         true
     };
-    for k in (picks.len()+1..=hi).rev() {
+    for k in (len+1..=hi).rev() {
         if !skip(n, k) { return false; }
     }
     let mut start = 0;
-    for (j, &i) in picks.iter().enumerate() {
-        if i < start || n - i < picks.len() - j { return false; }
+    for (j, i) in picks.enumerate() {
+        if i < start || i >= n || n - i < len - j { return false; }
         for earlier in start..i {
-            if !skip(n - earlier - 1, picks.len() - j - 1) { return false; }
+            if !skip(n - earlier - 1, len - j - 1) { return false; }
         }
         start = i + 1;
     }
@@ -795,13 +800,24 @@ impl SelectDriver for EndgameCaptureSelect {
 // 6. WireSelectMode (single cold enum driver for Engine / wire sessions)
 // ============================================================================
 
-/// Silent hosted replay driver (used by `search::replay_hosted_command` without TLS hooks).
+/// Select facts from a completed silent hosted command.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct HostedPicks {
+    pub ranked_hold: bool,
+    pub ranked_tutor: bool,
+    pub forced: bool,
+    pub prompts: usize,
+    /// The entire issued transcript agreed with independently chosen answers.
+    pub matched_issued: bool,
+}
+
+/// Silent hosted replay driver for [`crate::Engine::replay_hosted_command`].
 #[derive(Clone, Default, Debug)]
 pub struct SilentHostedSelect {
     pub deck_len: usize,
     pub remaining: Option<Vec<Vec<usize>>>,
     pub rem_cursor: usize,
-    pub facts: crate::search::HostedPicks,
+    pub facts: HostedPicks,
     pub(crate) audit_hand: bool,
     pub last_error: Option<String>,
     pending: Option<PendingPrompt>,
@@ -813,20 +829,20 @@ impl SilentHostedSelect {
             deck_len,
             remaining: issued,
             rem_cursor: 0,
-            facts: crate::search::HostedPicks::default(),
+            facts: HostedPicks::default(),
             audit_hand: false,
             last_error: None,
             pending: None,
         }
     }
 
-    pub fn finish_facts(&self) -> crate::search::HostedPicks {
+    pub fn finish_facts(&self) -> HostedPicks {
         let matched = self.facts.prompts != 0
             && self
                 .remaining
                 .as_ref()
                 .is_some_and(|v| self.rem_cursor == v.len());
-        crate::search::HostedPicks {
+        HostedPicks {
             matched_issued: matched,
             ..self.facts
         }

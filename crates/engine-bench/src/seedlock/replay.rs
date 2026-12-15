@@ -129,7 +129,7 @@ pub(super) fn match_revealed_select_indices(prompt: &Value, revealed: &[(String,
 pub(super) fn replay_step_resilient(eng: &mut Engine, step: &HistoryStep, hosted_deck_len: Option<usize>) -> bool {
     if let Some(n) = hosted_deck_len {
         return if step.selects.is_empty() {
-            engine_core::search::replay_hosted_probe(eng, step.action, n).is_ok()
+            eng.replay_hosted_probe(step.action, n).is_ok()
         } else {
             eng.step_with_selects(step.action, step.selects.clone()).is_ok()
         };
@@ -242,7 +242,7 @@ impl SeedTracker {
                     // A forecast is never evidence for eliminating another seed.
                     board.step_with_selects(step.action, Vec::new())
                 } else {
-                    engine_core::search::replay_hosted_probe(board, step.action, n)
+                    board.replay_hosted_probe(step.action, n)
                 };
                 if let Err(error) = result {
                     let cap = Instant::now() + SELECT_AUDIT_SLICE;
@@ -253,7 +253,7 @@ impl SeedTracker {
                 }
                 if !board.unsupported.is_empty() { return Err((i + 1, Unproven)); }
             } else if let Some(n) = hosted.filter(|_| step.selects.is_empty()) {
-                if let Err(err) = engine_core::search::replay_hosted_probe(board, step.action, n) {
+                if let Err(err) = board.replay_hosted_probe(step.action, n) {
                     // An unclassified prompt (e.g. from a triggered effect)
                     // cannot eliminate a deal solely because it needs a choice.
                     let issue = if err.starts_with("SELECT_REQUIRED ") { Unproven } else { Rejected("command") };
@@ -302,7 +302,7 @@ impl SeedTracker {
         let single_index = expected.as_deref().and_then(|p| match p {
             [pick] => match pick.as_slice() { [i] => Some(*i), _ => None }, _ => None,
         });
-        match engine_core::search::replay_hosted_command(&mut trial, step.action, n, expected) {
+        match trial.replay_hosted_command(step.action, n, expected) {
             Ok(facts) => {
                 // The server's final tie break can differ on generated copies.
                 // Reconstruct the already completed pick only when exactly one

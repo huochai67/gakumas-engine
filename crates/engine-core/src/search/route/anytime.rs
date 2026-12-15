@@ -5,97 +5,9 @@ use super::*;
 mod coordination;
 mod frontier;
 mod refine;
-mod zeal;
 
 pub(in crate::search) use coordination::Agreement;
 use coordination::Exchange;
-pub(in crate::search) use zeal::opening_multipliers;
-
-pub(in crate::search) struct Rollout {
-    pub(in crate::search) deadline: Instant,
-    pub(in crate::search) prior: Option<(&'static prior::Model, f32)>,
-    zeal: Option<zeal::Timing>,
-    tempo: bool,
-    save_drinks: bool,
-    dates: Option<drink_timing::Timing>,
-}
-
-impl Rollout {
-    #[inline]
-    pub(in crate::search) fn bias(&self, b: &LiveSim, a: i32) -> f32 {
-        let tempo = if self.tempo {
-            drink_timing::tempo_bias(b, a)
-        } else {
-            0.0
-        };
-        let hold = if self.save_drinks && a < -1 {
-            match b.limit_turn() - b.turn() {
-                5.. => -3.0,
-                ..=2 => 0.8,
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
-        let stance = self.zeal.as_ref().map_or(0.0, |timing| timing.bias(b, a));
-        stance + hold + (tempo + self.dates.as_ref().map_or(0.0, |d| d.bias(b, a)))
-    }
-}
-
-/// Price a single deal for pre-lock voting. Reuse the same compact NRPA path,
-/// Select driver and learned logits as the full-information solve. No
-/// checkpoints or route bank are needed for a vote. The caller pairs worlds.
-pub(in crate::search) fn vote(
-    board: &crate::sim::FastEngine,
-    deadline: Instant,
-    seed: u32,
-    actions: &[i32],
-    round_limit: usize,
-) -> (i32, i32, u64, u64) {
-    let root = board.clone_with_selector(live_selector(true));
-    let mut arena = NrpaFastArena::new(&root, 2);
-    let mut stats = SearchStats {
-        steps: 0,
-        rollouts: 0,
-    };
-    let mut rank = LineRank::MIN;
-    let mut action = -1;
-    let mut rng = seed;
-    for round in 0..round_limit {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let scale = [1.15, 0.8, 1.45, 0.0][round % 4];
-        let rollout = Rollout {
-            deadline,
-            prior: (scale > 0.0).then(|| (&*prior::MODEL, scale)),
-            zeal: zeal::Timing::new(&root, round),
-            tempo: scale == 0.0,
-            save_drinks: false,
-            dates: None,
-        };
-        let width = if round % 4 == 2 { 16 } else { 10 };
-        nrpa_portfolio_rec_fast::<true>(
-            2,
-            &root,
-            &mut rng,
-            &rollout,
-            width,
-            1,
-            0.95,
-            1.0,
-            Some(actions),
-            &mut stats,
-            &mut arena,
-        );
-        let line = &arena.level_bests[2];
-        if line.rank > rank {
-            rank = line.rank;
-            action = line.first_action;
-        }
-    }
-    (rank.score, action, stats.rollouts, stats.steps)
-}
 
 // One champion per setup, priced at the terminal, not at the cut. A new setup can displace
 // the weakest challenger even if its first conversion is poor, but never the champion.
@@ -124,6 +36,29 @@ impl Bank {
     }
 }
 
+use coordination::{LaneSpec, Role};
+
+fn has_review_conversion(root: &LiveSim) -> bool {
+    use crate::sim::master::EffectOp;
+
+    for pool in [0, 1, 2, 4] {
+        for i in 0..root.pool_len(pool) {
+            let mut found = false;
+            root.visit_play_effects(root.pool_card_at(pool, i), |effect| {
+                found |= matches!(
+                    effect.op,
+                    EffectOp::ExamReviewDependReviewConsumptionSum
+                        | EffectOp::ExamLessonDependExamReview
+                );
+            });
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct Lane<'a> {
     root: &'a LiveSim,
     legal: &'a [i32],
@@ -133,7 +68,6 @@ struct Lane<'a> {
     arena: NrpaFastArena,
     stats: SearchStats,
     siblings: Vec<i32>,
-    actions: Vec<i32>,
     trial: Vec<RecordedCommand>,
     winner: Vec<RecordedCommand>,
     checkpoints: Vec<LiveSim>,
@@ -285,7 +219,7 @@ impl Lane<'_> {
                 None,
                 self.legal,
                 &mut self.rng,
-                &mut self.actions,
+                &mut self.arena.scratch,
                 &mut self.trial,
                 self.deadline,
                 &mut self.stats,
@@ -352,7 +286,7 @@ impl Lane<'_> {
                     first,
                     self.legal,
                     &mut self.rng,
-                    &mut self.actions,
+                    &mut self.arena.scratch,
                     &mut self.trial,
                     self.deadline,
                     &mut self.stats,
@@ -394,7 +328,8 @@ impl Lane<'_> {
 
     fn run(
         mut self,
-        lane: usize,
+        spec: LaneSpec,
+        refine: bool,
         mut bank: Bank,
         exchange: Option<&Exchange>,
         agreement: Option<&Agreement>,
@@ -405,34 +340,35 @@ impl Lane<'_> {
             p.actual.clear();
             p.hint.clear();
         });
-        // Some effects convert an accumulated review resource only late
-        // in the exam. Preserve their setup while re-learning the finish.
-        let refine = lane % 4 == 1
+        let lane = spec.index;
+        let refine = refine && matches!(spec.role, Role::Refine);
+        let forward = matches!(spec.role, Role::Forward)
             && self.opts.objective.is_max_score()
-            && self.opts.level >= 2
-            && self.root.limit_turn() - self.root.turn() > 2
-            && self.root.has_review_conversion();
+            && self.opts.level > 0
+            && self.root.limit_turn() - self.root.turn() >= 4;
+        let vote = |score, now| match (agreement, exchange) {
+            (Some(stop), Some(ex)) => stop.ready(spec, score, ex, now),
+            _ => false,
+        };
         let mut generation = 0;
-        while Instant::now() < self.deadline {
-            if let (Some(stop), Some(ex)) = (agreement, exchange) {
-                let score = bank.0.first().map_or(i32::MIN, |(_, g)| g.rank.eff_score);
-                if stop.ready(lane, score, ex, Instant::now()) {
-                    break;
-                }
-            }
+        loop {
+            // Account for the final completed generation even when no time
+            // remains to start another one. Never grant another search slice.
+            let now = Instant::now();
+            let best = bank.0.first().map_or(i32::MIN, |(_, g)| g.rank.eff_score);
+            if vote(best, now) || now >= self.deadline { break; }
             // Independent restarts and the forward beam donate improvements.
             // Import only on the other lanes to avoid early convergence.
-            if lane % 2 == 1 && generation % 4 == 0 {
+            if spec.imports() && generation % 4 == 0 {
                 if let Some(ex) = exchange {
                     ex.refresh(&mut bank, self.root, self.legal);
                 }
             }
-            let forward = lane % 4 == 2
-                && self.opts.objective.is_max_score()
-                && self.opts.level > 0
-                && self.root.limit_turn() - self.root.turn() >= 4;
             let challenger = if forward {
-                self.frontier(generation, exchange)
+                self.frontier(generation, |leader| {
+                    if let Some(ex) = exchange { ex.publish(leader); }
+                    agreement.is_some() && vote(best.max(leader.rank.eff_score), Instant::now())
+                })
             } else if refine && !bank.0.is_empty() && generation % 4 != 0 {
                 self.refine(&bank, generation)
             } else if generation % 4 == 3 && !bank.0.is_empty() {
@@ -525,13 +461,21 @@ pub(in crate::search) fn solve(
         }
     }
     let hosted = AUTO_DECK_HOLD_INIT_LEN.get();
-    let exchange = (opts.threads > 1 && opts.objective.is_max_score()).then(Exchange::new);
+    let mut team = LaneSpec::team(opts.threads);
+    let exchange = (team.len() > 1 && opts.objective.is_max_score()).then(Exchange::new);
     if let (Some(ex), Some((_, g))) = (&exchange, initial.0.first()) {
         ex.publish(g);
     }
     let early_stop = agreement.filter(|a| a.can_stop_early());
     let at_join = agreement.filter(|a| !a.can_stop_early());
-    let run = |lane: usize, bank| {
+    // Review converters reward preserving setup while re-learning the finish.
+    // All refinement workers share the same immutable root.
+    let refine = team.len() > 1
+        && opts.objective.is_max_score()
+        && opts.level >= 2
+        && root.limit_turn() - root.turn() > 2
+        && has_review_conversion(&root);
+    let run = |spec: LaneSpec, bank| {
         // Live sampling, checkpoint repair, strict replay and exact tail probes
         // all reconstruct selectors on the executing thread.
         let _hold = AutoDeckHoldGuard::set(hosted);
@@ -543,31 +487,31 @@ pub(in crate::search) fn solve(
             deadline,
             rng: opts
                 .seed
-                .wrapping_add((lane as u32).wrapping_mul(0x9e37_79b9)),
+                .wrapping_add((spec.index as u32).wrapping_mul(0x9e37_79b9)),
             arena,
             stats: SearchStats {
                 steps: 0,
                 rollouts: 0,
             },
             siblings: Vec::new(),
-            actions: Vec::new(),
             trial: Vec::new(),
             winner: Vec::new(),
             checkpoints: Vec::new(),
         }
-        .run(lane, bank, exchange.as_ref(), early_stop)
+        .run(spec, refine, bank, exchange.as_ref(), early_stop)
     };
     // All checkpoints, RNG tapes and policy tables remain private to a worker.
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (1..opts.threads.clamp(1, 32))
-            .map(|i| scope.spawn(move || run(i, Bank::default())))
+        let owner = team.next().unwrap();
+        let workers: Vec<_> = team
+            .clone()
+            .map(|spec| scope.spawn(move || run(spec, Bank::default())))
             .collect();
-        let (mut best, mut stats) = run(0, initial);
-        for (i, worker) in workers.into_iter().enumerate() {
+        let (mut best, mut stats) = run(owner, initial);
+        for (spec, worker) in team.zip(workers) {
             let (line, st) = worker.join().unwrap();
             if let Some(votes) = at_join {
-                // Spawn order starts at lane one. Zero always owns the incumbent.
-                votes.record(i + 1, line.rank.score);
+                votes.record(spec, line.rank.score);
             }
             stats.steps += st.steps;
             stats.rollouts += st.rollouts;

@@ -29,13 +29,13 @@ fn session_with_route(tracker: SeedTracker, commands: Vec<RecordedCommand>, scor
     session.seed_tracker = tracker;
     session.open_plan = OpenPlan::new(engine_core::search::route::RouteResult {
         commands, score, rollouts: 0, exhaustive: true,
-    }, turn);
+    }, turn, false);
     session
 }
 
 fn settle(session: &mut ObsTracker, idx: &BenchMasterIndex, obs: &Value, lo: &Value) {
     let issued = session.open_plan.issued.take();
-    let receipt = session.seed_tracker.sync_obs(idx, obs, lo, 0, issued);
+    let receipt = session.seed_tracker.sync_obs(idx, obs, lo, Instant::now(), issued);
     session.open_plan.confirm(receipt);
 }
 
@@ -172,8 +172,8 @@ fn hosted_silent_hold_releases_after_draw_and_rejects_changed_face() {
     active.scan_state = None;
     active.candidates = vec![(25,7)];
     let mut bank = active.clone();
-    active.sync_obs(&idx, &before, &lo, 500, None);
-    bank.sync_obs(&idx, &before, &lo, 0, None);
+    active.sync_obs(&idx, &before, &lo, Instant::now() + Duration::from_millis(500), None);
+    bank.sync_obs(&idx, &before, &lo, Instant::now(), None);
     assert!(active.is_locked() && !bank.is_locked());
 
     let certified = active.clone();
@@ -204,7 +204,7 @@ fn hosted_silent_hold_releases_after_draw_and_rejects_changed_face() {
     let mut contradicted = active.clone();
     let mut wrong = next.clone();
     wrong["hand"][0]["g"] = json!(["unobserved-growth"]);
-    contradicted.sync_obs(&idx, &wrong, &lo, 500, None);
+    contradicted.sync_obs(&idx, &wrong, &lo, Instant::now() + Duration::from_millis(500), None);
     assert!(contradicted.failed && !contradicted.is_locked());
     let mut different = active.clone();
     let mut alternate = crate::judge::LocalJudge::new(&idx, &problem, 25).unwrap();
@@ -212,11 +212,11 @@ fn hosted_silent_hold_releases_after_draw_and_rejects_changed_face() {
     alternate.step(&json!(["select",[other]])).unwrap();
     let different_screen = alternate.public_obs();
     let planned = RecordedCommand { action: 0, selects: vec![vec![pick]] };
-    let receipt = different.sync_obs(&idx, &different_screen, &lo, 500, Some(planned));
+    let receipt = different.sync_obs(&idx, &different_screen, &lo, Instant::now() + Duration::from_millis(500), Some(planned));
     assert!(matches!(receipt, CommandReceipt::Unmatched));
     assert_eq!(different.locked_engine.as_ref().unwrap().pools.hand, explicit.locked_engine.as_ref().unwrap().pools.hand);
     for tracker in [&mut active, &mut bank] {
-        tracker.sync_obs(&idx, &next, &lo, 500, None);
+        tracker.sync_obs(&idx, &next, &lo, Instant::now() + Duration::from_millis(500), None);
         assert_eq!(tracker.locked_seed, Some(25));
         let e = tracker.locked_engine.as_ref().unwrap();
         assert_eq!(e.rng, judge.engine_ref().rng);
@@ -238,7 +238,7 @@ fn hosted_silent_hold_releases_after_draw_and_rejects_changed_face() {
     for aligned in [true, false] {
         let mut session = session_with_route(certified.clone(), tape.clone(), quote);
         let menu = before["legal"].as_array().unwrap();
-        let first = session.decide_open(&before, menu, 0, &cfg, &mut 1, Instant::now()).unwrap();
+        let first = session.decide_open(&before, menu, Instant::now(), &cfg, &mut 1, Instant::now()).unwrap();
         assert_eq!(first.action, play);
         session.record_action(&before, &play);
         if aligned {
@@ -249,7 +249,7 @@ fn hosted_silent_hold_releases_after_draw_and_rejects_changed_face() {
             assert_eq!(answer.action, json!(["select", [pick]]));
             prompted.record_action(&prompt, &answer.action);
             settle(&mut prompted, &idx, &next, &lo);
-            let d = prompted.decide_open(&next, next["legal"].as_array().unwrap(), 0,
+            let d = prompted.decide_open(&next, next["legal"].as_array().unwrap(), Instant::now(),
                 &cfg, &mut 1, Instant::now()).unwrap();
             assert_eq!(d.action, json!(["end"]));
             assert_eq!(d.meta["routeRepriced"], false);
@@ -259,7 +259,7 @@ fn hosted_silent_hold_releases_after_draw_and_rejects_changed_face() {
         }
         settle(&mut session, &idx, &next, &lo);
         assert!(session.seed_tracker.is_locked() && session.seed_tracker.history.last().unwrap().selects.is_empty());
-        let choice = session.decide_open(&next, next["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now());
+        let choice = session.decide_open(&next, next["legal"].as_array().unwrap(), Instant::now(), &cfg, &mut 1, Instant::now());
         if aligned {
             let d = choice.unwrap();
             assert_eq!(d.meta["routeRepriced"], true);
@@ -298,7 +298,7 @@ fn unobserved_hand_pick_cannot_prune_an_ambiguous_opening() {
         tracker.setup_turn1_scan(&idx, &before, &lo);
         tracker.scan_state = None;
         tracker.candidates = vec![(7,7),(25,7)];
-        tracker.sync_obs(&idx, &before, &lo, 500, None);
+        tracker.sync_obs(&idx, &before, &lo, Instant::now() + Duration::from_millis(500), None);
         assert_eq!(tracker.candidates.len(), 2);
         let play = json!(["play",0]);
         tracker.record_action(&before, &play);
@@ -320,7 +320,7 @@ fn unobserved_hand_pick_cannot_prune_an_ambiguous_opening() {
             engine_core::sim::NoopObserver, Default::default()).unwrap();
         let screen = SimScreenCheck::from_screen(&ReplayScreen::read(&after).unwrap());
         assert_eq!(screen.try_transfer(&mut sim, 0), (!twins).then_some(true));
-        tracker.sync_obs(&idx, &after, &lo, 0, None);
+        tracker.sync_obs(&idx, &after, &lo, Instant::now(), None);
         assert!(!tracker.is_locked());
         tracker.finish_probe_audit(&after, Instant::now() + Duration::from_secs(1));
         assert!(tracker.history.last().unwrap().selects.is_empty());
@@ -384,7 +384,7 @@ fn completed_transfer_keeps_only_a_uniquely_observed_physical_branch() {
             RecordedCommand { action:-1, selects:Vec::new() }];
         let quote = engine_core::search::route::replay_route_score(&parent, &line, Some(12)).unwrap();
         let mut session = session_with_route(tracker, line, quote);
-        let d = session.decide_open(&before, before["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now()).unwrap();
+        let d = session.decide_open(&before, before["legal"].as_array().unwrap(), Instant::now(), &cfg, &mut 1, Instant::now()).unwrap();
         assert_eq!(d.action, drink);
         session.record_action(&before, &d.action);
         let answer = json!(["select",[pick]]);
@@ -408,7 +408,7 @@ fn completed_transfer_keeps_only_a_uniquely_observed_physical_branch() {
             assert_eq!(board.pools.deck, judge.engine_ref().pools.deck);
             assert_eq!(board.pools.hand, judge.engine_ref().pools.hand);
             assert_eq!(tracker.history.last().unwrap().selects.is_empty(), !explicit);
-            let next_decision = session.decide_open(&next, next["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now());
+            let next_decision = session.decide_open(&next, next["legal"].as_array().unwrap(), Instant::now(), &cfg, &mut 1, Instant::now());
             if matches_plan {
                 let d = next_decision.unwrap();
                 assert_eq!(d.action, json!(["end"]));
@@ -425,11 +425,11 @@ fn completed_transfer_keeps_only_a_uniquely_observed_physical_branch() {
     let mut one = crate::judge::LocalJudge::new(&idx, &problem, 25).unwrap().engine_ref().clone();
     one.pools.deck.truncate(2);
     let mut two = one.clone();
-    assert!(engine_core::search::replay_hosted_command(&mut two, -2, 12, None).is_err());
+    assert!(two.replay_hosted_command(-2, 12, None).is_err());
     one.pools.deck.truncate(1);
     let physical = one.pools.deck[0];
     assert!(one.clone().step_with_selects(-2, Vec::new()).is_err());
-    let picks = engine_core::search::replay_hosted_command(&mut one, -2, 12, Some(vec![vec![0]])).unwrap();
+    let picks = one.replay_hosted_command(-2, 12, Some(vec![vec![0]])).unwrap();
     assert!(picks.matched_issued && picks.prompts == 1);
     assert!(picks.forced && !picks.ranked_hold);
     assert_eq!(one.pools.hand.last(), Some(&physical));
@@ -437,6 +437,7 @@ fn completed_transfer_keeps_only_a_uniquely_observed_physical_branch() {
 
 #[test]
 fn pondered_routes_require_the_actual_receipt_legal_menu_and_terminal_price() {
+    use crate::policy::open_plan::{PonderQuote, PonderRequest};
     use engine_core::{data, master_pack::REQUIRED_TABLES, search::route::RouteResult, Master};
     use serde_json::json;
     let mut tables = data!({});
@@ -460,17 +461,17 @@ fn pondered_routes_require_the_actual_receipt_legal_menu_and_terminal_price() {
         locked_seed:Some(25), locked_burn:Some(7), lock_turn:Some(1),
         replay_screens:vec![ReplayScreen::read(&before).unwrap()], locked_engine:Some(root),
         ..Default::default() };
-    session.open_plan = OpenPlan::new(route(&[-2,-1,-1,-1], 0), 1);
-    assert!(session.ponder_job(&cfg, 20, 3).is_none());
-    let first = session.decide_open(&before, before["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now()).unwrap();
+    session.open_plan = OpenPlan::new(route(&[-2,-1,-1,-1], 0), 1, false);
+    assert!(matches!(session.ponder_job(&cfg, 20, 3), PonderRequest::Idle));
+    let first = session.decide_open(&before, before["legal"].as_array().unwrap(), Instant::now(), &cfg, &mut 1, Instant::now()).unwrap();
     session.record_action(&before, &first.action);
     judge.step(&first.action).unwrap();
     let next = judge.public_obs();
-    assert!(session.ponder_job(&cfg, 0, 3).is_none());
-    assert!(session.ponder_job(&cfg, 20, 3).is_some());
+    assert!(matches!(session.ponder_job(&cfg, 0, 3), PonderRequest::Idle));
+    assert!(matches!(session.ponder_job(&cfg, 20, 3), PonderRequest::Run(_)));
     let mut waiting = session.clone();
     waiting.seed_tracker.locked_missing_prompt = Some("SELECT_REQUIRED".into());
-    assert!(waiting.ponder_job(&cfg, 20, 3).is_none());
+    assert!(matches!(waiting.ponder_job(&cfg, 20, 3), PonderRequest::Idle));
     let line = [-3,-1,-1,-1];
     let price = engine_core::search::route::replay_route_score(judge.engine_ref(), &route(&line, 0).commands, Some(3)).unwrap();
     assert!(price > 0);
@@ -480,14 +481,14 @@ fn pondered_routes_require_the_actual_receipt_legal_menu_and_terminal_price() {
         let mut t = session.clone();
         let old_score = price + i32::from(fault == "price");
         let parent = if fault == "parent" { -1 } else { -2 };
-        t.open_plan = OpenPlan::new(route(&line, old_score), 1);
+        t.open_plan = OpenPlan::new(route(&line, old_score), 1, false);
         t.open_plan.issued = Some(cmd(parent));
-        t.open_plan.offer(route(&[-1, -3, -1, -1], old_score), fault != "no-vote");
+        t.open_plan.offer(PonderQuote { route: route(&[-1, -3, -1, -1], old_score), agreed: fault != "no-vote" });
         settle(&mut t, &idx, &next, &lo);
         if fault == "correction" { t.open_plan.invalidate_price(); }
         let mut obs = next.clone();
         if fault == "observation" { obs["num"]["block"] = json!(-1); }
-        let d = t.decide_open(&obs, next["legal"].as_array().unwrap(), 0, &cfg, &mut 1, Instant::now());
+        let d = t.decide_open(&obs, next["legal"].as_array().unwrap(), Instant::now(), &cfg, &mut 1, Instant::now());
         if fault != "none" {
             assert!(d.is_none_or(|d| d.meta["ponderPaused"] != true), "{fault}");
             continue;
@@ -498,12 +499,10 @@ fn pondered_routes_require_the_actual_receipt_legal_menu_and_terminal_price() {
         assert_eq!(d.meta["provenOptimal"], false);
         assert_ne!(d.meta["independentAgreement"], true);
         t.record_action(&obs, &d.action);
-        assert!(!t.skipped_ponder(0));
-        assert!(t.skipped_ponder(30));
-        assert!(t.ponder_job(&cfg, 30, 1).is_none());
+        assert!(matches!(t.ponder_job(&cfg, 0, 1), PonderRequest::Idle));
+        assert!(matches!(t.ponder_job(&cfg, 30, 1), PonderRequest::Skipped));
         t.open_plan.invalidate_price();
-        assert!(!t.skipped_ponder(30));
-        assert!(t.ponder_job(&cfg, 30, 1).is_some());
+        assert!(matches!(t.ponder_job(&cfg, 30, 1), PonderRequest::Run(_)));
     }
     for fault in ["none","menu","observation","price","parent","truncated","correction"] {
         let mut t = session.clone();
@@ -518,10 +517,10 @@ fn pondered_routes_require_the_actual_receipt_legal_menu_and_terminal_price() {
             "truncated" => { trial.commands.pop(); }
             _ => (),
         }
-        t.open_plan.offer(trial, true);
+        t.open_plan.offer(PonderQuote { route: trial, agreed: true });
         settle(&mut t, &idx, &next, &lo);
         if fault == "correction" { t.open_plan.invalidate_price(); }
-        let d = t.decide_open(&obs, &legal, 0, &cfg, &mut 1, Instant::now());
+        let d = t.decide_open(&obs, &legal, Instant::now(), &cfg, &mut 1, Instant::now());
         if fault == "none" {
             let received = d.unwrap();
             assert_eq!(received.action, json!(["drink",0]));
@@ -562,7 +561,7 @@ fn corrected_route_reprices_only_a_complete_legal_consumed_suffix() {
         ..Default::default() };
     let mut session = session_with_route(tracker, tape, old_score);
     let wire_menu = |obs: &Value| obs["legal"].as_array().unwrap().clone();
-    let first = session.decide_open(&before, &wire_menu(&before), 0, &cfg, &mut 1, Instant::now()).unwrap();
+    let first = session.decide_open(&before, &wire_menu(&before), Instant::now(), &cfg, &mut 1, Instant::now()).unwrap();
     assert_eq!(first.meta["routeRepriced"], false);
     assert_eq!(first.meta["planScore"], old_score);
     session.record_action(&before, &first.action);
@@ -587,11 +586,11 @@ fn corrected_route_reprices_only_a_complete_legal_consumed_suffix() {
             "unissued" => { t.open_plan.commands_at_search = t.open_plan.commands.len(); }
             _ => unreachable!(),
         }
-        assert!(t.decide_open(&obs, &menu, 0, &cfg, &mut 1, Instant::now()).is_none(), "{fault}");
+        assert!(t.decide_open(&obs, &menu, Instant::now(), &cfg, &mut 1, Instant::now()).is_none(), "{fault}");
     }
     public.step_with_selects(-3, Vec::new()).unwrap();
     public.step_with_selects(-1, Vec::new()).unwrap();
-    let d = session.decide_open(&next, &legal, 0, &cfg, &mut 1, Instant::now()).unwrap();
+    let d = session.decide_open(&next, &legal, Instant::now(), &cfg, &mut 1, Instant::now()).unwrap();
     assert_eq!(d.meta["routeRepriced"], true);
     assert_eq!(d.meta["provenOptimal"], false);
     assert_eq!(d.rollouts, 0);
@@ -640,7 +639,7 @@ fn middle_search_preserves_the_true_seed_across_partial_replay() {
     // Both shuffles deal g,f,e. Their remaining decks begin d,h,c and c,h,d.
     tracker.scan_state = None;
     tracker.candidates = vec![(7,7),(25,7)];
-    tracker.sync_obs(&idx, &obs, &lo, 500, None);
+    tracker.sync_obs(&idx, &obs, &lo, Instant::now() + Duration::from_millis(500), None);
     assert_eq!(tracker.candidates, [(7,7),(25,7)]);
     tracker.finish_probe_audit(&obs, Instant::now() + Duration::from_secs(1));
     assert!(!tracker.is_locked() && !tracker.failed, "setup time is not additional public evidence");
@@ -651,7 +650,7 @@ fn middle_search_preserves_the_true_seed_across_partial_replay() {
     assert_eq!(obs["hand"][3]["id"], "d");
     // Finding d reveals nothing about which top card remained. Start a
     // partial pass, with only the false hypothesis checked on this screen.
-    tracker.sync_obs(&idx, &obs, &lo, 0, None);
+    tracker.sync_obs(&idx, &obs, &lo, Instant::now(), None);
     assert!(!tracker.is_locked());
     let probe = tracker.replay_public(7,7).unwrap();
     let mut tops = tracker.public_worlds(&probe, 2, 0, Instant::now() + Duration::from_secs(1)).iter()
@@ -665,12 +664,12 @@ fn middle_search_preserves_the_true_seed_across_partial_replay() {
     judge.step(&drink).unwrap();
     obs = judge.public_obs();
     assert_eq!(obs["hand"][4]["id"], "c");
-    tracker.sync_obs(&idx, &obs, &lo, 0, None);
+    tracker.sync_obs(&idx, &obs, &lo, Instant::now(), None);
     tracker.finish_probe_audit(&obs, Instant::now() + Duration::from_secs(1));
     assert_eq!(tracker.locked_seed, Some(25));
     // A later public face contradiction is not a license to inject the raw queue.
     obs["deck"][0]["u"] = json!(1);
-    tracker.sync_obs(&idx, &obs, &lo, 500, None);
+    tracker.sync_obs(&idx, &obs, &lo, Instant::now() + Duration::from_millis(500), None);
     assert!(tracker.failed && !tracker.is_locked());
 }
 

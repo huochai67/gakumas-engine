@@ -27,7 +27,7 @@ fn wire_gauges(b: &Engine, hosted: bool) -> [i64; WIRE_GAUGES.len()] {
 
 fn sync_replay_tracker(idx: &BenchMasterIndex, loadout: &Value, obs: &Value, base: &Engine, tracked: &mut ObsTracker,
                        before_correction: impl FnOnce(&Engine)) -> bool {
-    tracked.seed_tracker.sync_obs(idx, obs, loadout, 700, None);
+    tracked.seed_tracker.sync_obs(idx, obs, loadout, Instant::now() + Duration::from_millis(700), None);
     if !obs["status"].is_array() { return false; }
     if let Some(locked) = &tracked.seed_tracker.locked_engine { before_correction(locked); }
     tracked.seed_tracker.sync_public_gauges(base, obs["v"] == "uiobs.v2")
@@ -224,7 +224,7 @@ fn check_impl(idx: &BenchMasterIndex, loadout: &Value, replay: &Value, mode: Rep
         // replay-valid boards, without looking at the following observation.
         let outcome = if choices.is_empty() && source == "locked" {
             if let Some(n) = tracked.seed_tracker.online_auto_deck_hold() {
-                engine_core::search::replay_hosted_command(&mut model, code, n, None).map(|used| {
+                model.replay_hosted_command(code, n, None).map(|used| {
                     if used.ranked_hold { row["hostedImplicitHold"] = true.into(); }
                     if used.ranked_tutor { row["hostedImplicitTutor"] = true.into(); }
                     if used.forced { row["hostedForcedSelect"] = true.into(); }

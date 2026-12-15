@@ -1,12 +1,13 @@
 //! Append-only local episode receipts. Resume only against matching scores.
-use super::ponder::PonderLog;
-use crate::{EpisodeRow, ObsTracker};
+use crate::policy::{open_plan::{PlanStatus, PonderRequest, PonderUpdate}, DecisionEvent, SeedEvent};
+use crate::EpisodeRow;
 use engine_core::R;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 // Only the local Hosted JSONL has request clocks. Its flattened episode fields
 // remain the same ones read by resume and the common offline comparison tools.
@@ -54,7 +55,7 @@ struct Loss {
     // First observation that could no longer be authenticated, zero based.
     step: usize,
     turn: Option<i64>,
-    reason: Option<String>,
+    reason: Option<&'static str>,
     predicted_score: Option<i32>,
     observed_score: Option<i64>,
 }
@@ -64,8 +65,8 @@ struct Loss {
 #[serde(rename_all = "camelCase")]
 pub(super) struct SeedSearch {
     first_lock_turn: Option<i32>,
-    last_plan_score: Option<i64>,
-    first_plan_score: Option<i64>,
+    last_plan_score: Option<i32>,
+    first_plan_score: Option<i32>,
     search_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     agreement_at_search: Option<usize>,
@@ -77,46 +78,67 @@ pub(super) struct SeedSearch {
 }
 
 impl SeedSearch {
-    // A pending Select has no unique predicted successor yet.
-    pub(super) fn forecast(tracker: &ObsTracker) -> Option<i32> {
-        let seed = &tracker.seed_tracker;
-        if seed.waiting_for_select() {
-            return None;
-        }
-        Some(seed.locked_engine.as_ref()?.score_of())
-    }
-
-    pub(super) fn observe(
-        &mut self,
-        tracker: &ObsTracker,
-        decision: &crate::Decision,
-        step: usize,
-        obs: &Value,
-        predicted_score: Option<i32>,
-    ) {
-        self.scan_ms = self.scan_ms.max(tracker.seed_tracker.scan_ms);
-        if let Some(turn) = tracker.seed_tracker.lock_turn {
+    pub(super) fn observe(&mut self, event: SeedEvent, elapsed_ms: f64, step: usize, obs: &Value) {
+        self.scan_ms = self.scan_ms.max(event.scan_ms);
+        if let Some(turn) = event.lock_turn {
             self.first_lock_turn.get_or_insert(turn);
         } else if self.first_lock_turn.is_some() && !self.retired {
             self.retired = true;
             self.loss = Some(Loss {
                 step,
                 turn: obs["exam"]["turn"].as_i64(),
-                reason: decision.meta["publicCause"].as_str().map(str::to_owned),
-                predicted_score,
+                reason: match event.decision {
+                    DecisionEvent::Public(cause) => Some(cause),
+                    _ => None,
+                },
+                predicted_score: event.predicted_score,
                 observed_score: obs["num"]["score"].as_i64(),
             });
         }
-        if let Some(score) = decision.meta["planScore"].as_i64() {
-            self.first_plan_score.get_or_insert(score);
-            self.last_plan_score = Some(score);
-            self.search_count += usize::from(!decision.early_stop);
-            if decision.meta["independentAgreement"] == true {
+        if let DecisionEvent::Plan(plan) = event.decision {
+            self.first_plan_score.get_or_insert(plan.score);
+            self.last_plan_score = Some(plan.score);
+            self.search_count += usize::from(plan.searched());
+            if plan.status == PlanStatus::ForegroundPaused {
                 self.agreement_at_search.get_or_insert(self.search_count);
             }
         } else if self.first_plan_score.is_none() {
-            self.before_plan_ms += decision.elapsed_ms;
+            self.before_plan_ms += elapsed_ms;
         }
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PonderLog {
+    attempts: usize,
+    improved: usize,
+    pauses: usize,
+    skipped: usize,
+    search_ms: f64,
+    overlap_ms: f64,
+    rollouts: u64,
+}
+
+impl PonderLog {
+    pub(super) fn observe(&mut self, decision: DecisionEvent, request: &PonderRequest) {
+        if let DecisionEvent::Plan(plan) = decision {
+            match plan.ponder {
+                PonderUpdate::Improved => self.improved += 1,
+                PonderUpdate::Paused => self.pauses += 1,
+                PonderUpdate::None => (),
+            }
+        }
+        if matches!(request, PonderRequest::Skipped) { self.skipped += 1; }
+    }
+
+    pub(super) fn account(&mut self, search_ms: Option<f64>, overlap: Duration, rollouts: u64) {
+        // Count completed workers, including those that returned no quote.
+        let Some(search_ms) = search_ms else { return; };
+        self.attempts += 1;
+        self.search_ms += search_ms;
+        self.overlap_ms += overlap.as_secs_f64() * 1000.0;
+        self.rollouts += rollouts;
     }
 }
 
@@ -196,30 +218,33 @@ mod tests {
 
     #[test]
     fn receipt_tracks_lock_and_loss_without_exporting_candidates() {
+        use crate::policy::open_plan::PlanEvent;
+        use engine_core::search::open::OpenDecisionSource::{PlanCache, PlanReplan, PlanSolve};
         let mut stats = SeedSearch::default();
-        let mut tracker = ObsTracker::default();
-        let mut d = crate::Decision {
-            action: serde_json::json!(["end"]),
-            meta: serde_json::json!({}),
-            elapsed_ms: 35.0,
-            rollouts: 0,
-            early_stop: true,
+        let mut event = SeedEvent {
+            decision: DecisionEvent::Public("awaiting-lock"), lock_turn: None,
+            scan_ms: 0.0, predicted_score: None,
         };
-        stats.observe(&tracker, &d, 0, &Value::Null, None);
-        tracker.seed_tracker.scan_ms = 21.5;
-        tracker.seed_tracker.lock_turn = Some(2);
-        tracker.seed_tracker.locked_seed = Some(1_234_567);
-        d.meta = serde_json::json!({"planScore":71});
-        d.early_stop = false;
-        stats.observe(&tracker, &d, 0, &Value::Null, None);
-        d.meta["planScore"] = 90.into();
-        d.early_stop = true;
-        stats.observe(&tracker, &d, 0, &Value::Null, None);
-        tracker.seed_tracker = Default::default();
-        d.meta = serde_json::json!({"publicCause":"public-contradiction"});
+        stats.observe(event, 35.0, 0, &Value::Null);
+        event.scan_ms = 21.5;
+        event.lock_turn = Some(2);
+        let mut plan = PlanEvent { source: PlanSolve, score: 71, status: PlanStatus::Active, ponder: PonderUpdate::None };
+        event.decision = DecisionEvent::Plan(plan);
+        stats.observe(event, 50.0, 1, &Value::Null);
+        plan.source = PlanCache;
+        plan.score = 90;
+        plan.ponder = PonderUpdate::Improved;
+        event.decision = DecisionEvent::Plan(plan);
+        stats.observe(event, 0.2, 2, &Value::Null);
+        let mut ponder = PonderLog::default();
+        ponder.observe(event.decision, &PonderRequest::Idle);
+        event.decision = DecisionEvent::Public("public-contradiction");
+        event.lock_turn = None;
+        event.predicted_score = Some(56);
+        event.scan_ms = 0.0;
         let obs = serde_json::json!({"exam":{"turn":3}, "num":{"score":54}});
-        stats.observe(&tracker, &d, 3, &obs, Some(56));
-        stats.observe(&tracker, &d, 4, &Value::Null, None);
+        stats.observe(event, 25.0, 3, &obs);
+        stats.observe(event, 25.0, 4, &Value::Null);
         let v = serde_json::to_value(&stats).unwrap();
         assert_eq!(
             v,
@@ -229,10 +254,24 @@ mod tests {
                 "firstPlanScore":71, "lastPlanScore":90, "searchCount":1
             })
         );
-        d.early_stop = false;
-        d.meta = serde_json::json!({"planScore":91, "independentAgreement":true});
-        stats.observe(&tracker, &d, 0, &Value::Null, None);
-        stats.observe(&tracker, &d, 0, &Value::Null, None);
+        plan.status = PlanStatus::PonderPaused;
+        plan.ponder = PonderUpdate::Paused;
+        event.decision = DecisionEvent::Plan(plan);
+        stats.observe(event, 0.2, 5, &Value::Null);
+        ponder.observe(event.decision, &PonderRequest::Skipped);
+        ponder.account(Some(35.0), Duration::from_millis(35), 53);
+        ponder.account(Some(100.0), Duration::from_millis(50), 0);
+        ponder.account(Some(10.0), Duration::ZERO, 12);
+        ponder.account(None, Duration::ZERO, 0);
+        assert_eq!(serde_json::to_value(ponder).unwrap(), serde_json::json!({
+            "attempts":3, "improved":1, "pauses":1, "skipped":1,
+            "searchMs":145.0, "overlapMs":85.0, "rollouts":65
+        }));
+        plan.source = PlanReplan;
+        plan.status = PlanStatus::ForegroundPaused;
+        plan.ponder = PonderUpdate::None;
+        event.decision = DecisionEvent::Plan(plan);
+        stats.observe(event, 40.0, 6, &Value::Null);
         assert_eq!(serde_json::to_value(stats).unwrap()["agreementAtSearch"], 2);
     }
 

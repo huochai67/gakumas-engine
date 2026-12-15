@@ -15,7 +15,7 @@ impl SeedTracker {
     /// Proves that every seed surviving `replay_public_checked` must match each returned
     /// contiguous `q[start..start+len]` card-ID slice before the first non-top deck access,
     /// non-support-upgrade RNG call, select prompt, reshuffle, or post-draw hand inspection.
-    fn proven_queue_strips(&self) -> Vec<(usize, usize, [u16; 16])> {
+    fn proven_queue_strips(&self, deadline: Instant) -> Vec<(usize, usize, [u16; 16])> {
         use engine_core::{DECK_AUDIT_HAND_AFTER_DRAW, DECK_AUDIT_NONTOP, DECK_AUDIT_RNG};
         let Some((opening, after_screens)) = self.replay_screens.split_first() else { return Vec::new(); };
         if after_screens.len() != self.history.len() || self.history.is_empty() { return Vec::new(); }
@@ -44,6 +44,7 @@ impl SeedTracker {
             .chain(self.replay_hits.iter().copied().take(8))
             .chain((0..self.candidates.len().min(64)).map(|k| self.candidates[(k * stride) % self.candidates.len()]));
         for (sd, burn) in probe_keys {
+            if Instant::now() >= deadline { return Vec::new(); }
             if let Some(b) = instantiate_seed_engine(tpl, sd, burn) {
                 if opening.matches(&b) && b.unsupported.is_empty() {
                     witness = Some((sd, burn, b));
@@ -87,6 +88,7 @@ impl SeedTracker {
         let mut offset = 0usize;
         let mut strips = Vec::new();
         for (i, (step, after)) in self.history.iter().zip(after_screens).enumerate() {
+            if Instant::now() >= deadline { break; }
             let before = &self.replay_screens[i];
             if !step.selects.is_empty() || hosted.is_some() && step.possible_silent_hand_hold(before) {
                 if opening_trace() && strips.is_empty() { eprintln!("  [seedlock] prefilter stop step {i}: select/silent_hold"); }
@@ -163,19 +165,19 @@ impl SeedTracker {
 
     /// Soundly narrow a large candidate bank (`> LARGE_REPLAY_BANK`) in milliseconds using
     /// proven top-draw queue strips before running exhaustive `replay_public_checked`.
-    fn prefilter_large_bank(&mut self) {
+    fn prefilter_large_bank(&mut self, deadline: Instant) {
         use rayon::prelude::*;
-        if self.candidates.len() <= LARGE_REPLAY_BANK || self.history.is_empty() {
-            return;
-        }
-        let strips = self.proven_queue_strips();
-        if strips.is_empty() { return; }
+        let strips = self.proven_queue_strips(deadline);
+        if strips.is_empty() || Instant::now() >= deadline { return; }
         let t0 = Instant::now();
         let before_n = self.candidates.len();
         let mut jumps: Vec<(u8, opening::Jump)> = Vec::new();
-        for &(_, b) in &self.candidates {
-            if !jumps.iter().any(|(jb, _)| *jb == b) {
-                jumps.push((b, opening::Jump::new(b as usize)));
+        for chunk in self.candidates.chunks(16384) {
+            if Instant::now() >= deadline { return; }
+            for &(_, b) in chunk {
+                if !jumps.iter().any(|(jb, _)| *jb == b) {
+                    jumps.push((b, opening::Jump::new(b as usize)));
+                }
             }
         }
         let topup = self.topup.as_ref();
@@ -187,7 +189,7 @@ impl SeedTracker {
         let prefix = if topup.is_none() {
             QueuePrefix::new(deck_id_idx, is_init_flags, draw_cnt, &strips)
         } else { None };
-        let filtered: Vec<(u32, u8)> = self.candidates.par_iter().with_min_len(2048).copied().filter(|&(seed, burn)| {
+        let matches = |&(seed, burn): &(u32, u8)| {
             let rng = if let Some((_, j)) = jumps.iter().find(|(jb, _)| *jb == burn) {
                 j.state(seed.max(1))
             } else {
@@ -203,6 +205,13 @@ impl SeedTracker {
                 (q, n)
             };
             strips.iter().all(|&(start, len, ref ids)| q[..n].get(start..start + len) == Some(&ids[..len]))
+        };
+        // An interrupted chunk is not a rejection. Preserve every untested
+        // key in order; a later complete replay must still account for it.
+        let filtered: Vec<_> = self.candidates.par_chunks(2048).flat_map_iter(|chunk| {
+            let expired = Instant::now() >= deadline;
+            let matches = &matches;
+            chunk.iter().copied().filter(move |key| expired || matches(key))
         }).collect();
         if filtered.len() < before_n {
             if opening_trace() {
@@ -238,7 +247,7 @@ impl SeedTracker {
         if self.scan_state.is_some() && (Instant::now() >= deadline || !self.advance_turn1_scan(deadline)) { return; }
         if self.candidates.is_empty() { self.retire_replay(); return; }
         if self.candidates.len() > LARGE_REPLAY_BANK && !self.history.is_empty() && Instant::now() < deadline {
-            self.prefilter_large_bank();
+            self.prefilter_large_bank(deadline);
             if self.candidates.is_empty() { self.retire_replay(); return; }
         }
         let generation = self.replay_screens.len();
