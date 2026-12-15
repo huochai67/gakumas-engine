@@ -60,7 +60,13 @@ fn api_request(
 ) -> R<Value> {
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
     let backoffs_ms = [200u64, 500, 1200];
-    let max_attempts = backoffs_ms.len() + 1;
+    // Starting an eval, claiming a slot and playing a command all change
+    // server state. If the reply is lost, another POST may play the same
+    // slot on a *different* hand. Only repeat idempotent operations.
+    let max_attempts = if matches!(method, "GET" | "DELETE") { backoffs_ms.len() + 1 } else { 1 };
+    let endpoint = if path.starts_with("/api/episodes/") {
+        if path.ends_with("/step") { "/api/episodes/:id/step" } else { "/api/episodes/:id" }
+    } else { path };
     let mut last_err = String::new();
 
     for attempt in 0..max_attempts {
@@ -75,17 +81,18 @@ fn api_request(
             Ok(r) => {
                 let text = r
                     .into_string()
-                    .map_err(|e| format!("{method} {path} read body: {e}"))?;
+                    .map_err(|e| format!("{method} {endpoint} read body: {e}"))?;
                 return serde_json::from_str(&text)
-                    .map_err(|e| format!("{method} {path} invalid JSON: {e} ({text})"));
+                    .map_err(|e| format!("{method} {endpoint} invalid JSON: {e}"));
             }
             Err(ureq::Error::Status(code, r)) => {
-                let text = r.into_string().unwrap_or_default();
-                last_err = format!("{method} {path} -> HTTP {code}: {text}");
+                // The response may quote the private episode handle or request.
+                let _ = r.into_string();
+                last_err = format!("{method} {endpoint} -> HTTP {code}");
                 let retryable = matches!(code, 429 | 502 | 503 | 504);
                 if retryable && attempt + 1 < max_attempts {
                     eprintln!(
-                        "Transient HTTP {code} on {method} {path}, retrying ({}/{})...",
+                        "Transient HTTP {code} on {method} {endpoint}, retrying ({}/{})...",
                         attempt + 1,
                         max_attempts - 1
                     );
@@ -95,10 +102,11 @@ fn api_request(
                 return Err(last_err);
             }
             Err(ureq::Error::Transport(e)) => {
-                last_err = format!("{method} {path} transport error: {e}");
+                // ureq's Display includes the full URL. Keep only the error category.
+                last_err = format!("{method} {endpoint} transport error: {:?}", e.kind());
                 if attempt + 1 < max_attempts {
                     eprintln!(
-                        "Transient transport error on {method} {path} ({e}), retrying ({}/{})...",
+                        "Transient {last_err}, retrying ({}/{})...",
                         attempt + 1,
                         max_attempts - 1
                     );
@@ -110,6 +118,17 @@ fn api_request(
         }
     }
     Err(last_err)
+}
+
+// UIObs carries the zero-based decision index. A response for a later
+// decision cannot be authenticated as the successor of our command.
+fn check_next_step(reply: &Value, sent: usize) -> R<()> {
+    if let Some(index) = reply.pointer("/obs/i") {
+        if index.as_u64() != Some(sent as u64) {
+            return Err(format!("expected observation {sent}, received {index}; no action resent"));
+        }
+    }
+    Ok(())
 }
 
 pub fn run_hosted_eval(
@@ -439,11 +458,21 @@ pub fn run_hosted_eval(
                 over_steps = rep.pointer("/final/over_steps").or_else(|| rep.get("over_steps"))
                     .and_then(Value::as_u64).unwrap_or(0) as usize;
                 finished = true;
+                if let Some(steps) = rep.pointer("/final/decisions") {
+                    if steps.as_u64() != Some(step_ms.len() as u64) {
+                        err_msg = Some(format!("server finished with {steps} commands for {} decisions", step_ms.len()));
+                    }
+                }
                 final_score = rep
                     .pointer("/final/score")
                     .or_else(|| rep.get("score"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0) as i32;
+                break;
+            }
+            if let Err(e) = check_next_step(&rep, step_ms.len()) {
+                let _ = api_request(&agent, &cfg.base_url, &token, "DELETE", &format!("/api/episodes/{ep_id}"), None);
+                err_msg = Some(e);
                 break;
             }
             obs = rep.get("obs").cloned().unwrap_or(Value::Null);
@@ -488,6 +517,9 @@ pub fn run_hosted_eval(
             ep_t0.elapsed().as_secs_f64(),
             row.error.as_deref().map(|e| format!(" ERR={e}")).unwrap_or_default()
         );
+        if !row.finished {
+            eprintln!("Unfinished slot {}#{}. Resume evaluation {eval_id} to retry unfinished slots.", row.id, row.slot);
+        }
         rows.push(row);
     }
 
@@ -498,6 +530,60 @@ pub fn run_hosted_eval(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn never_repeat_a_post_with_an_uncertain_result() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        // Emulate a judge that already applied the POST but dropped its
+        // reply, and a gateway that returned 502 after forwarding it.
+        for status in [None, Some("502 Bad Gateway")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let root = format!("http://{}", listener.local_addr().unwrap());
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut input = BufReader::new(&socket);
+                    let mut len = None;
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" { break; }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = Some(v.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                    let mut body = vec![0; len.unwrap()];
+                    input.read_exact(&mut body).unwrap();
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(request["action"], serde_json::json!(["play", 1]));
+                    if let Some(code) = status {
+                        write!(socket, "HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                });
+                let action = serde_json::json!({"action":["play",1]});
+                let result = api_request(&agent, &root, "fixture", "POST", "/api/episodes/private-name/step", Some(&action));
+                worker.join().unwrap();
+                let error = result.unwrap_err();
+                assert!(!error.contains("private-name"));
+                assert!(error.contains(if status.is_none() { "transport error" } else { "HTTP 502" }));
+            });
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
+    fn never_use_an_out_of_sequence_observation_for_the_next_play() {
+        assert!(check_next_step(&serde_json::json!({"obs":{"i":3}}), 3).is_ok());
+        assert!(check_next_step(&serde_json::json!({"obs":{}}), 3).is_ok());
+        for index in [2, 4] {
+            assert!(check_next_step(&serde_json::json!({"obs":{"i":index}}), 3).is_err());
+        }
+    }
 
     #[test]
     fn invalid_hosted_policy_precedes_token_network_and_output() {

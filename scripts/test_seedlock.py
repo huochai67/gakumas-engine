@@ -300,6 +300,18 @@ class Reports(unittest.TestCase):
         self.assertIn("background pauses=1  skipped=5  receipts=1/2", out.getvalue())
         self.assertIn("attempts=2  accepted=0", out.getvalue())
 
+    def test_first_loss_reports_observation_and_preserves_older_receipts(self):
+        stats = dict(firstLockTurn=2, beforePlanMs=50., scanMs=20., retired=True, lastPlanScore=101)
+        row = dict(id="x", slot=1, score=99, seedSearch=stats)
+        loss = dict(step=4, turn=3, reason="public-contradiction", predictedScore=55, observedScore=51)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            report.report_times([row, dict(row, slot=2, seedSearch=dict(stats, loss=loss))])
+        self.assertIn("retired=2", out.getvalue())
+        self.assertIn("lost lock x#2  observation=4  turn=3", out.getvalue())
+        self.assertIn("predicted=55  actual=51", out.getvalue())
+        self.assertNotIn("lost lock x#1", out.getvalue())
+
     def test_receipts_require_complete_pairing(self):
         key = ("x", 0)
         server = {key: dict(id="x", seed_index=0, score=5, finished=True, decisions=2, over_steps=0)}
@@ -319,6 +331,42 @@ class Reports(unittest.TestCase):
             self.assertEqual(report.verified_server({key: dict(row, evalId="run1")}, path), server)
             with self.assertRaises(ValueError):
                 report.verified_server({key: dict(row, evalId="run2")}, path)
+
+    def test_retried_post_needs_a_matching_full_replay_and_clock_alignment(self):
+        k = ("x", 0)
+        final = dict(score=55, over_steps=0, finished=True)
+        game = dict(id="x", seed_index=0, decisions=3, route="p1 p1 e", **final)
+        receipt = dict(id="x", slot=0, evalId="evaluation", steps=2, stepMs=[75., 10.],
+                       openRequestMs=4., stepRequestMs=[15., 3.], **final)
+        steps = [dict(i=i, obs={"i": i}, action=["play", 1], token="p1",
+                      client_ms=75., algo_meta=dict(planScore=55)) for i in range(2)]
+        steps.append(dict(i=2, obs={"i": 2}, action=["end"], token="e",
+                          client_ms=19.1, algo_meta=dict(previousPonderMs=9.1)))
+        raw = dict(id="x", seed_index=0, run="run", steps=steps, route=game["route"],
+                   final=dict(final, decisions=3))
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            summary = Path(folder) / "official.json"
+            replay = Path(folder) / "full.json"
+            summary.write_text(json.dumps(dict(eval="evaluation", run="run", episodes=[game])))
+            replay.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(ValueError, "step count mismatch"):
+                report.verified_server({k: receipt}, summary)
+            self.assertEqual(report.verified_server({k: receipt}, summary, [replay]), {k: game})
+            self.assertEqual(receipt["steps"], 2)
+            with self.assertRaises(ValueError):
+                report.verified_server({k: receipt}, summary, [replay, replay])
+            for edits in (dict(run="other"), dict(route="p1 p0 e"), dict(id="other"),
+                          dict(final=dict(raw["final"], score=56)), dict(steps=steps[:2])):
+                replay.write_text(json.dumps(dict(raw, **edits)))
+                with self.assertRaises(ValueError):
+                    report.verified_server({k: receipt}, summary, [replay])
+            for change in (dict(action=["play", 0]), dict(algo_meta=dict(planScore=56)), dict(i=2),
+                           dict(client_ms=76.), dict(token="p0"), dict(obs={"i": 0})):
+                changed = [steps[0], dict(steps[1], **change), steps[2]]
+                with self.assertRaises(ValueError):
+                    report.repeated_delivery(k, receipt, game, dict(raw, steps=changed))
+            with self.assertRaises(ValueError):
+                report.repeated_delivery(k, dict(receipt, stepMs=[75., 10.02]), game, raw)
 
     def test_forecasts_use_parent_action_and_require_recorded_hand_menu(self):
         after = dict(predicted=3, observed=3)

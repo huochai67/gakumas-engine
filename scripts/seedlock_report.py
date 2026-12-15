@@ -129,7 +129,41 @@ def report_times(rows):
             print(f"independent agreement={len(paused)}/{len(stats)}  at first search={paused.count(1)}")
 
 
-def verify_receipts(receipts, server):
+def repeated_delivery(k, receipt, episode, replay):
+    """Account for one lost response on older clients, without editing either clock."""
+    steps, final = replay["steps"], replay["final"]
+    if (len(steps) != receipt["steps"] + 1 or len(steps) != episode["decisions"]
+            or len(receipt["stepMs"]) != receipt["steps"]
+            or final["decisions"] != len(steps)
+            or any(final[f] != receipt[f] for f in ("score", "finished", "over_steps"))
+            or replay["route"] != episode["route"]
+            or " ".join(t["token"] for t in steps) != replay["route"]):
+        raise ValueError(f"replay totals or route mismatch for {k}")
+
+    def delivery(step):
+        return step["action"], step["client_ms"], step["algo_meta"]
+
+    duplicates = [i for i in range(1, len(steps))
+                  if steps[i]["client_ms"] > 0 and steps[i]["algo_meta"]
+                  and delivery(steps[i-1]) == delivery(steps[i])]
+    if len(duplicates) != 1:
+        raise ValueError(f"expected one unambiguous repeated command for {k}")
+    duplicate = duplicates[0]
+    for i, step in enumerate(steps):
+        # The foreground times and client_ms are rounded independently.
+        # client_ms also includes any concurrent work on the previous turn.
+        ms = receipt["stepMs"][i - int(i >= duplicate)]
+        elapsed = ms + step["algo_meta"].get("previousPonderMs", 0)
+        if (i != step["i"] or i != step["obs"]["i"]
+                or not math.isclose(step["client_ms"], elapsed, rel_tol=0, abs_tol=.010001)):
+            raise ValueError(f"replay index or decision clock mismatch for {k} at {i}")
+    return duplicate
+
+
+def verify_receipts(receipts, server, retries=None):
+    retries = retries or {}
+    if not retries.keys() <= receipts.keys():
+        raise ValueError("unexpected retry replay outside this run")
     if receipts.keys() != server.keys():
         raise ValueError(f"missing on server={len(receipts.keys()-server.keys())} "
                          f"missing locally={len(server.keys()-receipts.keys())}")
@@ -139,19 +173,34 @@ def verify_receipts(receipts, server):
         for name in ["score", "finished", "over_steps"]:
             if r[name] != server[k].get(name, 0):
                 raise ValueError(f"{name} mismatch for {k}")
-        if r["steps"] != server[k]["decisions"] or len(r["stepRequestMs"]) != r["steps"]:
+        if len(r["stepRequestMs"]) != r["steps"]:
             raise ValueError(f"step count mismatch for {k}")
-    print(f"verified {len(receipts)} receipts against server episodes")
+        if k in retries:
+            index = repeated_delivery(k, r, server[k], retries[k])
+            print(f"confirmed duplicate delivery {k} at server step {index}: "
+                  f"local={r['steps']} server={server[k]['decisions']}")
+        elif r["steps"] != server[k]["decisions"]:
+            raise ValueError(f"step count mismatch for {k}")
+    print(f"verified {len(receipts)-len(retries)} exact receipts against server episodes")
+    if retries:
+        print(f"separately reconciled {len(retries)} with documented duplicate delivery")
 
 
-def verified_server(receipts, path):
+def verified_server(receipts, path, retry_paths=()):
     server = read(path)
     ids = {row["evalId"] for row in receipts.values() if row.get("evalId")}
-    if ids:
-        evaluation = json.loads(path.read_text(encoding="utf-8-sig")).get("eval")
-        if ids != {evaluation}:
-            raise ValueError("hosted receipt and server evaluation IDs differ")
-    verify_receipts(receipts, server)
+    header = json.loads(path.read_text(encoding="utf-8-sig"))
+    if ids and ids != {header.get("eval")}:
+        raise ValueError("hosted receipt and server evaluation IDs differ")
+    retries = {}
+    for replay_path in retry_paths:
+        raw = json.loads(replay_path.read_text(encoding="utf-8-sig"))
+        k = key(raw)
+        if (not ids or not header.get("run") or raw["run"] != header["run"] or k in retries
+                or k not in receipts or receipts[k].get("evalId") != header.get("eval")):
+            raise ValueError(f"wrong or duplicate retry replay for {k}")
+        retries[k] = raw
+    verify_receipts(receipts, server, retries)
     return server
 
 
@@ -290,6 +339,8 @@ def extend_sheet(source, output, version, receipts, server, reference):
             "opening_steps", "opening_matches_reference"]
     if any("agreementAtSearch" in e.get("seedSearch", {}) for e in receipts.values()):
         tags.append("agreement_at_search")
+    if any(server[k]["decisions"] != len(e["stepMs"]) for k, e in receipts.items()):
+        tags.append("extra_commands")
     tags.extend(("http_ms", "overlap_ms"))
     columns = [version + "_" + tag for tag in tags]
     for k, row in zip(keys, rows):
@@ -309,6 +360,8 @@ def extend_sheet(source, output, version, receipts, server, reference):
                   error, e["over_steps"], n, ok]
         if "agreement_at_search" in tags:
             values.append(stats.get("agreementAtSearch"))
+        if "extra_commands" in tags:
+            values.append(server[k]["decisions"] - len(e["stepMs"]))
         values.extend((sheet_ms(http), sheet_ms(overlap)))
         row.update(zip(columns, values))
     save_sheet(output, version, fields + columns, rows)
@@ -413,6 +466,8 @@ def main():
     p.add_argument("candidate", type=Path)
     p.add_argument("--base", type=Path)
     p.add_argument("--verify", type=Path, help="server run JSON for this candidate's receipts")
+    p.add_argument("--retry-replay", type=Path, action="append", default=[],
+                   help="with --verify, require full server replay proof of an older client's repeated delivery")
     p.add_argument("--openings", action="store_true",
                    help="split paired scores by matching prefixes before first plan (needs --base and --verify)")
     p.add_argument("--base-receipts", type=Path,
@@ -427,6 +482,8 @@ def main():
     p.add_argument("--problems", type=Path, help="optional problem JSON for mechanic tags")
     p.add_argument("--worst", type=int, default=0, help="show N largest paired losses")
     args = p.parse_args()
+    if args.retry_replay and not args.verify:
+        p.error("--retry-replay requires --verify")
     if (args.openings or args.extend_sheet) and (not args.base or not args.verify):
         p.error("opening and sheet comparisons need --verify for this run and --base for the reference run")
     if args.base_receipts and (not args.openings or args.extend_sheet):
@@ -446,7 +503,7 @@ def main():
               f"over={sum(e.get('over_steps', 0) for e in a.values())}")
     report_times(a.values())
     if args.verify:
-        server = verified_server(a, args.verify)
+        server = verified_server(a, args.verify, args.retry_replay)
     if args.trace:
         traces = local_traces(a, args.trace)
         local_summary(a, traces)
