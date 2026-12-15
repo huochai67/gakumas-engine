@@ -6,7 +6,7 @@
 > - **v1 – v5.1**（PIMC / GKNet-v2 / `nn` / 早期 `hybrid` & `seedlock`）：**Neon**
 > - **v6+**（`seedlock-fast` / `ismcts`、`GKNet-v3` 与后续保真及调度优化）：**Neon & Astra** 共同完成
 >
-> 主线 `main` 已完成仓库收口，仅保留 **各赛道唯一主力方案（`seedlock-fast` + `ismcts`）与纯网络模式（`nn`）**，并清理全部旧版模式与离线研究探针（`public-tree` / `hybrid` / `seedlock` v5.1 / `work_probe` / `opening_market` 等完整历史代码可通过 Git Tag `v0.3.2` 或分支 `archive/v6-v26-research` 查阅）。
+> 当前主线的 seed 策略为 [Seedlock-Fast v21](seedlock-v21.md)。[v11 至 v21 对照与版本记录](seedlock-short-budget.md) 单独维护。早期研究代码可查 Git 标签 `v0.3.2` 和分支 `archive/v6-v26-research`。下文方案名中的数字有时是研究序号，线上版本以完整 label 和评测号为准。
 
 ---
 
@@ -21,8 +21,8 @@
 ### 标准复现命令
 
 ```powershell
-# 1. Seedlock-Fast（seed 赛道主力，100% Zero-NN）
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode seedlock-fast --budget-ms 500 -j 24
+# 1. Seedlock-Fast v21（seed 赛道，内置条件策略表）
+.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\seed-probe.json --mode seedlock-fast --episode-ms 5000 --budget-ms 500 -j 24
 
 # 2. ISMCTS Dual-Track + GKNet-v3（screen 赛道主力，Hosted 请将 --mode 改为 --pimc-mode）
 .\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode ismcts --nn-model data\nn\gknet-v3.gknn --budget-ms 300 -j 24
@@ -122,3 +122,7 @@
 - **本地与线上实测验收**：
   - **合并 90 局（`Dev-60` + 零重叠 `Gen-30`，vs 干净全速 `v0.5.0`）**：`geo_vs_oracle` **`2.2326 → 2.3057 (+3.28%)`**（其中零重叠 `Gen-30` **`+8.81%`**）、`mean` **`+5.95%`**、配对 **`49W-13T-28L` (+21)**、`90/90` 锁种；
   - **线上 Hosted Formal Core-120 × 2（240 局，`sees=seed`, `-b 500 -j 24`, 直连）**：**Mean = `1,553,935.6`**（较 `v10-chokudai` **`+85,933 / +5.85%`**，配对 **`125W-41T-74L`**，相对 Geo **`1.0440× (+4.40%)`**），总 Rollout 达 **`83.58 亿`**（`10.69×` vs `v10-chokudai`），**`240/240` 完赛、`0/0` Err/Ov**，纯计算均时 **`23.92 s`**（最大 `28.02 s`），本地单步 `p50 = 0.9 ms`。
+
+### Seedlock-Fast v12 至 v21
+
+主线在 `69b683d` 上合入短预算算法。锁种前用多世界配对比较，锁种后共用明牌求解器。v21 继承 v19 的批量筛选、前缀复用与工作量限制，以及 v20 的三层集中修正。默认每局给 5 秒本地计算，HTTP 等待不占搜索额度。默认无需加载 GKNet。网络计时、精确复演和失锁诊断见[技术交接](seedlock-v21.md)，逐题比较和历史取舍见[实验记录](seedlock-short-budget.md)。

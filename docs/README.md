@@ -8,6 +8,8 @@
 
 ## 二、求解算法与版本日志（`docs/notes/`）
 
+- [Seedlock-Fast v21 交接](notes/seedlock-v21.md) 介绍运行方式、三档预算、锁种和搜索实现、计时、测试及失败处理。
+- [v11 到 v21 的实验和成绩](notes/seedlock-short-budget.md) 记录各版选择、未保留的实验、可比条件和线上核验结果。逐题表包括 [线上 240 局](notes/seedlock-hosted.csv)、[本地 12 局](notes/seedlock-probe.csv)、[早停 24 局](notes/seedlock-clock.csv) 和 [锁前估值](notes/seedlock-opening.csv)。
 - [notes/algorithms.md](notes/algorithms.md)：主线保留求解路线（`seedlock-fast` / `ismcts` / `nn`）、署名归属（Astra / Neon）、标准复现命令、历史五路线对照与 `v0 → Seedlock-Fast Next` 完整版本迭代日志。
 - [notes/seedlock-fast-next-experiments.md](notes/seedlock-fast-next-experiments.md)：基于 `SimCore v0.5.0` 算力跃升的 `Seedlock-Fast Next` 9 路线实验需求文档与验收红线。
 - [notes/seedlock-fast-next-log.md](notes/seedlock-fast-next-log.md)：`Seedlock-Fast Next` 完整配对消融日志（`Dev-60` / 零重叠 `Gen-30` / 线上 Hosted Core-120 × 2 `v11-simcore` `1,553,935.6` Mean 与 9 项淘汰实验复盘）。

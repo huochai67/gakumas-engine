@@ -33,6 +33,8 @@ def series(path, local):
                     tag: int(row[name + "_" + tag]) if row[name + "_" + tag] else None
                     for tag in ("lock_turn", "plan_error", "over", "opening_steps", "opening_matches_reference")
                 })
+                if name + "_extra_commands" in row:
+                    stats[name][-1]["extra"] = int(row[name + "_extra_commands"])
                 if name + "_agreement_at_search" in row:
                     value = row[name + "_agreement_at_search"]
                     stats[name][-1]["agreement"] = int(value) if value else None

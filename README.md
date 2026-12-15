@@ -17,10 +17,16 @@ gakumas-engine/
 │   ├── notes/                  # 引擎架构总结、求解算法路线与版本迭代日志
 │   └── reference/              # 游戏底层机制与规则审计参考
 ├── bench/
-│   └── dev60.json              # Dev-60 固定用例与种子清单（60 局，不含外部题干数据）
+│   ├── dev60.json              # Dev-60 固定用例与种子清单（60 局，不含外部题干数据）
+│   ├── seed-probe.json         # seed 赛道 12 局本地短测
+│   └── seed-replays.csv        # 锁种与命令预测的回放清单
 ├── scripts/
 │   ├── bench_simcore.ps1       # SimCore 六流派核心基准一键脚本
 │   ├── gkbench_watch.py        # 评测查询、成绩对比与回放辅助脚本
+│   ├── seedlock_report.py      # 核验回执与配对成绩，导出成绩表
+│   ├── seedlock_view.py        # 生成本地逐局交互报告
+│   ├── seedlock_pgo.py         # 本机 PGO 构建
+│   ├── train_seed_prior.py     # 用非核心题的自我对弈训练先验
 │   └── train_gknet.py          # GKNet 训练与导出脚本
 └── crates/
     ├── engine-core/            # 单内核 SimCore<O, S> 考试状态机（sim/ + wire 兼容门面）、MasterPack (.gkmp)、GKNet 推理、Seedlock/ISMCTS/GNRPA/Exact-DFS 求解器
@@ -34,17 +40,19 @@ gakumas-engine/
 
 ## 核心求解路线
 
-主线 `main` 精简收敛为 **各赛道唯一主力方案 + 纯网络快打模式**，共享同一套规则引擎与观测层保真底座（完整迭代日志、历史对照与复现命令见 [docs/notes/algorithms.md](docs/notes/algorithms.md)；早期实验与离线探针历史保存在 Git Tag `v0.3.2` 及分支 `archive/v6-v26-research`）：
+主线提供两条比赛路线和纯网络模式，三者共享同一套规则引擎和观测接口。版本沿革与历史测试见[算法索引](docs/notes/algorithms.md)。
 
 | # | 路线名称 | `--mode` / `--pimc-mode` | 赛道 (`sees`) | 署名 | 核心思路 |
 |---|---|---|---|---|---|
-| **1** | **Seedlock-Fast（`seed`）** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** | 锁种前由 ISMCTS 比较公开重放支持的候选世界；全池唯一认证后切换 OpenGNRPA，按回合滚动优化。失锁丢弃路线，退回纯 Screen。单局计算预算 28s。 |
+| **1** | **Seedlock-Fast v21** | **`seedlock-fast`** | **`seed`** | **Neon & Astra** | 用多个公开候选比较首招。全池唯一认证后采用 OpenGNRPA、回合前缀束搜索和后缀修补。默认每局 5 秒计算预算，HTTP 等待单独计时。 |
 | **2** | **ISMCTS Dual-Track（`screen` 唯一主力）** | **`ismcts`** | **`screen`** | **Neon & Astra** (`v0.3.2`) | 拉丁方分层抽牌 `DrawStrata` + 并发筛选与统计早停 + Fan-Budget 动态扩时 + 无确认偏误 Top-Two/Three 深搜双轨 + `GKNet-v3` (`trunk=384`) 动作中立非全知续演与不确定度门控 + 128-bit `ExactTt` 精确尾局 / Belief-Expectimax |
 | **3** | **Pure NN（纯网络快打）** | **`nn`** | `screen` | **Neon** (`v3 / v0.3.2`) | 零搜索（`< 0.5 ms/step`），直接由 `GKNet` 反事实优势头与策略头选牌 |
 
 > 完整历史五路线对比数据（`v0.2.0`–`v0.3.2`）见 [docs/notes/algorithms.md](docs/notes/algorithms.md) 与 [docs/notes/seedlock-fast-v10.md](docs/notes/seedlock-fast-v10.md)。
 
-`seedlock-fast` 与 `ismcts` 共用盲牌求解器。没有足够候选（包括只抽样到一个）时，仍从公开牌堆分层采样，不会提前当作明牌。锁种后复用同一回合内的路线和二次选牌；新回合或需要重新评估的早期饮料节点，用剩余路线热启动明牌搜索。下文历史跑分不代表这一版的成绩。
+**Seed 赛道从这里开始**　[运行、算法和限制](docs/notes/seedlock-v21.md) · [迭代记录和逐版对照](docs/notes/seedlock-short-budget.md) · [线上逐局表](docs/notes/seedlock-hosted.csv) · [本地逐局表](docs/notes/seedlock-probe.csv)
+
+`seedlock-fast` 与 `ismcts` 共用盲牌求解器。只有一个抽样候选时继续按公开牌池分层采样。锁定后保留已验证的完整路线，收到矛盾画面时撤销并退回公开决策。权重表随程序编译，运行 seed 模式无需 Python 或外部模型。下文旧版性能数据保留原测试口径。
 
 ---
 
@@ -118,8 +126,8 @@ cargo test --release -p engine-bench --test fast_differential fast_diff_full_571
 #    仓库已内置 bench\dev60.json；请将自行准备的 master.gkmp、题集 JSON 与 gknet-v3.gknn 置于 data\ 下
 .\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode ismcts --nn-model data\nn\gknet-v3.gknn --budget-ms 300 -j 24 -o data\bench\dev-ismcts.jsonl
 
-#    seed 赛道主力（Zero-NN，无需 --nn-model）
-.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode seedlock-fast --budget-ms 500 -j 24 -o data\bench\dev-seedlock-fast.jsonl
+#    seed 赛道 v21，默认计算预算 5 秒。用 bench/seed-probe.json 可以先测 12 局
+.\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\seed-probe.json --mode seedlock-fast --episode-ms 5000 --budget-ms 500 -j 24 -o data\bench\dev-seedlock-fast.jsonl
 
 #    纯网络快打（<0.5ms/step）
 .\target\release\gakumas.exe gkbench eval -p data\bench\hif-problems.json -m data\master.gkmp -c bench\dev60.json --mode nn --nn-model data\nn\gknet-v3.gknn -o data\bench\dev-nn.jsonl
@@ -133,6 +141,10 @@ cargo test --release -p engine-bench --test fast_differential fast_diff_full_571
 
 # 4. Hosted 评测客户端（默认 --mode dev 最多 4 局；正式提交需显式传 --mode formal --confirm-formal）
 .\target\release\gakumas.exe gkbench hosted -m data\master.gkmp --mode dev --set hif --pimc-mode ismcts --nn-model data\nn\gknet-v3.gknn --budget-ms 300 -j 24
+.\target\release\gakumas.exe gkbench hosted -m data\master.gkmp --mode dev --set hif --pimc-mode seedlock-fast --family gakumas-engine-seedlock --episode-ms 5000 --wall-ms 0
+
+# 5. 从已核验的表格生成本地交互报告，打开 data/seedlock-results.html
+python scripts/seedlock_view.py
 ```
 
 ---

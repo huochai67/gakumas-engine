@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
-<title>Seedlock · 短预算逐局对照</title>
+<title>Seedlock · 得分与解题时间</title>
 <style>
 *{box-sizing:border-box}
 :root{--ink:#152f3d;--muted:#516774;--green:#007965;--red:#b74723;--line:#d7e0e3}
@@ -62,10 +62,16 @@ circle:hover,circle.selected{stroke:var(--ink);stroke-width:2;opacity:1}
 #focus{min-height:26px;padding-top:4px;font-size:13px}
 #subset:not(:empty){display:flex;gap:6px 22px;flex-wrap:wrap;padding:10px 12px;background:#eff6f4;margin-top:10px;border-radius:6px;font-size:13px}
 #subset span{white-space:nowrap}
-#dist{margin:23px 0 12px}
-.vrow{display:grid;grid-template-columns:113px 1fr 72px;align-items:center;gap:9px;margin:14px 0;font-size:13px}
-.vrow b{text-align:right}.track{background:#edf2f2;border-radius:3px;overflow:hidden}.track i{display:block;height:10px;background:#94a9b1}
-.vrow.active{color:var(--green);font-weight:650}.active .track i{background:var(--green)}
+#dist{margin:12px 0}
+.vrow{display:grid;grid-template-columns:112px 1fr 56px 68px;align-items:center;gap:6px;padding:5px 4px;font-size:13px}
+.vrow b,.vrow span:last-child{text-align:right}
+.vrow.head{font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);margin-bottom:4px}
+button.vrow{width:100%;text-align:left;border:0;border-radius:4px}
+button.vrow:hover{background:#edf8f5}
+.vrow .track{background:#edf2f2;border-radius:3px;overflow:hidden}.track i{display:block;height:9px;background:#94a9b1}
+.vrow.active{color:var(--green);font-weight:650;background:#f3f8f7}.active .track i{background:var(--green)}
+#dist.long button.vrow{padding-block:2px}
+@media(max-width:1080px){.vrow{grid-template-columns:103px 1fr 49px 58px;font-size:12px}}
 hr{border:none;height:1px;background:var(--line);margin:16px 0}
 .trend{display:flex;justify-content:space-between;margin-top:8px;font-size:13px}
 input{cursor:text;width:160px}
@@ -78,7 +84,7 @@ td:first-child{font-family:Consolas,monospace;font-weight:650}
 tbody tr:hover,tbody tr.selected{background:#edf8f5}
 footer{margin-top:18px}footer p+p{margin-top:5px}
 @media(max-width:940px){.charts{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}.stats div:nth-child(3){border:0;padding-left:0}.stats div{padding:4px 0}.bar{display:grid;grid-template-columns:1fr 1fr}.bar label{justify-content:space-between}}
-@media(max-width:590px){main{margin-top:14px;width:94vw}h1{font-size:23px}.bar{display:flex;gap:8px;padding:10px}.bar label{width:100%;justify-content:space-between}.bar select{width:72%}.stats,.panel{padding:12px}.stats div+div{padding-left:10px}strong{font-size:21px}.stats small{font-size:11px}.title{gap:6px}.tools{gap:6px}#dist{margin-top:14px}.vrow{grid-template-columns:113px 1fr 66px}.note{font-size:12px}}
+@media(max-width:590px){main{margin-top:14px;width:94vw}h1{font-size:23px}.bar{display:flex;gap:8px;padding:10px}.bar label{width:100%;justify-content:space-between}.bar select{width:72%}.stats,.panel{padding:12px}.stats div+div{padding-left:10px}strong{font-size:21px}.stats small{font-size:11px}.title{gap:6px}.tools{gap:6px}#dist{margin-top:14px}.vrow{grid-template-columns:100px 1fr 48px 55px;gap:4px}.note{font-size:12px}}
 @media print{body{background:white}.panel{break-inside:avoid}.wrap{max-height:none}button,input{display:none}}
 </style>
 </head>
@@ -86,7 +92,7 @@ footer{margin-top:18px}footer p+p{margin-top:5px}
 <main>
 <header>
 <div><div class="eyebrow">H.I.F. · SEEDLOCK · GAKUMAS BENCH</div>
-<h1>短预算逐局对照</h1></div>
+<h1>Seedlock 得分与解题时间</h1></div>
 <nav aria-label="样本来源"><button id="hosted" aria-pressed="true">线上 core120</button><button id="local" aria-pressed="false">本地探针</button><button id="pause" aria-pressed="false">早停对照</button></nav>
 </header>
 <div class="bar">
@@ -115,7 +121,7 @@ footer{margin-top:18px}footer p+p{margin-top:5px}
 <p class="note">纵轴为对数刻度。移动到圆点上查看成绩，点击定位明细。</p>
 </section>
 <section class="panel">
-<div class="title"><h2>同一批题的平均用时</h2><small>秒</small></div>
+<div class="title"><h2>各版效率与得分</h2><small>点击行切换版本</small></div>
 <div id="dist"></div><hr>
 <h2>成对分差</h2>
 <div id="diffs"></div>
@@ -154,6 +160,7 @@ footer{margin-top:18px}footer p+p{margin-top:5px}
 const $=id=>document.getElementById(id), all=JSON.parse($("data").textContent);
 const names={reference:"best-known",v11:"v11 simcore","v12-sprint5":"v12 sprint5","v13-wall5":"v13 wall5","v14-rapid5":"v14 rapid5","v15-pause5":"v15 pause5","v16-vector3":"v16 vector3","v19-budget3":"v19 budget3",v12_5:"v12 · 5 s",v15_5:"v15 · 5 s",
  a0_5:"A0 · 5 s",a3_5:"A3 · 5 s",a4_5:"A4 · 5 s",a5_5:"A5 · 5 s",v13_5:"v13 · 5 s",v14_5:"v14 · 5 s",v14_10:"v14 · 10 s",v14_15:"v14 · 15 s",v16_3:"v16 · 3 s",v17_2:"v17 · 2 s",v19_3:"v19 · 3 s",
+ "v21-compute5":"v21 计算 5 s","v20-balanced":"v20 含网络 5 s",v15_5r:"v15 常规 · 5 s",v20_5r:"v20 常规 · 5 s",v20_3:"v20 PGO · 3 s",v20_5:"v20 PGO · 5 s",v21_5:"v21 PGO · 5 s",
  aggressive:"干劲",review:"好印象",stance:"姿态",full_power:"全力",lesson_buff:"集中",parameter_buff:"好调",any:"全部",compute:"计算",wall:"含网络",http:"HTTP",overlap:"重叠搜索"};
 const title=x=>names[x]||x, fmt=x=>Math.round(x).toLocaleString("en-US");
 const sign=x=>(x>0?"+":"")+fmt(x), avg=xs=>xs.reduce((a,b)=>a+b,0)/xs.length;
@@ -185,22 +192,25 @@ const agreementGroups={...groups,
  later:["后续搜索才早停",d=>d.agreement>1],
  none:["未触发同分早停",d=>d.agreement==null],
 };
-const availableGroups=()=>early?pauseGroups:rows[0].detail?.agreement!==undefined?agreementGroups:groups;
+function availableGroups(){
+ const current=early?pauseGroups:rows[0].detail?.agreement!==undefined?agreementGroups:groups;
+ return rows[0].detail?.extra!==undefined?{...current,extra:["服务器多执行命令",d=>d.extra>0]}:current;
+}
 function load(set){
  local=set!==0;early=set===2;dataset=all[set];const v=dataset.versions;
  ["hosted","local","pause"].forEach((id,i)=>$(id).setAttribute("aria-pressed",String(i===set)));
  opts("candidate",v.filter(x=>x!=="reference"),v[v.length-1]);
- opts("base",v,early?"v12_5":"v11");
+ opts("base",v,early?"v12_5":local?"v11":"reference");
  opts("group",["any",...new Set(dataset.cases.map(r=>r[1]).sort())],"any");
- opts("clock",local?["compute"]:dataset.transport?["wall","compute","http","overlap"]:["wall","compute"],local?"compute":"wall");
+ opts("clock",local?["compute"]:dataset.transport?["wall","compute","http","overlap"]:["wall","compute"],"compute");
  $("budget").value="all";
- $("method").textContent=local?"本地显式牌序 · 每个计划 4 局 · 包含本地裁判用时。只在探针内比较，格子编号与线上牌序无关。":"线上保密牌序 · 每个编成前两格 · 只比较相同题号和格子。不同版本的网络状况可能不同。";
+ $("method").textContent=local?"本地显式牌序 · 每个计划 4 局 · 包含本地裁判用时。只在探针内比较，格子编号与线上牌序无关。":"线上保密牌序 · 每个编成前两格 · 配对比较同一题号和格子。默认只看计算时间，v21 每局计算预算 5 秒。";
  if(early)$("method").textContent="本地 Dev-60 子集 · 24 个编成各一局 · 含裁判用时。版本间还存在开局和搜索差异，分差不可全归因于早停。";
  $("filter").replaceChildren();$("query").value="";update();
 }
 const timeName=()=>({1:"计算",2:"端到端",4:"HTTP",5:"重叠搜索"})[clock];
 function account(a){
- const box=$("account");box.hidden=!dataset.transport;
+ const box=$("account");box.hidden=!dataset.transport||clock===1;
  if(box.hidden)return;
  const mean=i=>avg(rows.map(r=>r.raw[a][i]));
  const compute=mean(1),wall=mean(2),http=mean(4),overlap=mean(5);
@@ -284,9 +294,21 @@ function update(){
  $("under10").replaceChildren(...[3,10,15].map(t=>node("span",t+"s 内 "+num(t*1000))));
  const versions=dataset.versions.filter(v=>v!=="reference").map(v=>[v,avg(rows.map(r=>r.raw[v][clock]))]);
  const max=Math.max(1,...versions.map(q=>q[1]));
- $("dist").replaceChildren(...versions.map(([id,ms])=>{
-   const row=node("div",null,"vrow"+(id===a?" active":"")),track=node("div",null,"track"),bar=node("i");
-   bar.style.width=100*ms/max+"%";track.append(bar);row.append(node("span",title(id)),track,node("b",secs(ms)));return row;
+ const dist=$("dist"),head=node("div",null,"vrow head");
+ head.append(node("span","版本"),node("span",timeName()),node("b","均时 s"),node("span","几何均比"));
+ dist.classList.toggle("long",versions.length>10);
+ dist.replaceChildren(head,...versions.map(([id,ms])=>{
+   const row=node("button",null,"vrow"+(id===a?" active":"")),track=node("div",null,"track"),bar=node("i");
+   const {ratio}=pairedStats(rows,id,b);
+   row.type="button";row.setAttribute("aria-pressed",String(id===a));row.dataset.series=id;
+   row.title=title(id)+" · "+timeName()+"均时 "+secs(ms)+" s · 对 "+title(b)+" 的配对几何均比 "+ratio.toFixed(4);
+   row.onclick=()=>{
+     $("candidate").value=id;update();
+     dist.querySelector("button.active").focus({preventScroll:true});
+   };
+   bar.style.width=100*ms/max+"%";track.append(bar);
+   row.append(node("span",title(id)),track,node("b",secs(ms)),node("span",ratio.toFixed(4),tone(ratio-1)));
+   return row;
  }));
  $("diffs").replaceChildren(...[["胜局合计多得","win"],["负局合计少得","loss"],["总分差","all"]].map(([label,which])=>{
    const t=rows.reduce((s,r)=>s+(which==="all"||tone(r.gap)===which?r.gap:0),0);
@@ -296,6 +318,7 @@ function update(){
  $("filter").hidden=!details;
  $("diagnosis").textContent=details?"末次误差为预估分减实分。开局列比较首次规划前的操作与 best-known 快照。明细筛选不影响上方统计。":"";
  if(rows[0].detail?.agreement!==undefined)$("diagnosis").textContent+=" 早停按第一次触发的主动明牌搜索计数，同分不代表最优。";
+ if(rows[0].detail?.extra!==undefined)$("diagnosis").textContent+=" 多执行命令为完整回放确认的服务器额外执行次数，实分照录。";
  if(early&&details)$("diagnosis").textContent="早停列为首次触发的回合，误差为当时的路线分减实分。空缺表示未触发。明细筛选不影响上方统计。";
  $("filter").replaceChildren();
  if(details){
@@ -394,6 +417,7 @@ function table(){
  const heads=["题号与格子","流派",title($("candidate").value)+" 分数",title($("base").value)+" 分数","分差","比值",timeName()+" s","对照 s"];
  if(rows[0].detail)heads.push(...(early?["早停","误差"]:["锁定","末次误差","开局","超时步"]));
  if(rows[0].detail?.agreement!==undefined)heads.push("早停于第几次搜索");
+ if(rows[0].detail?.extra!==undefined)heads.push("多执行命令");
  h.append(...heads.map(t=>node("th",t)));$("head").replaceChildren(h);
  const frag=document.createDocumentFragment();
  for(const r of shown){
@@ -405,12 +429,14 @@ function table(){
      else cells.push(d.lock_turn==null?"未锁":"T"+d.lock_turn,d.plan_error==null?"—":sign(d.plan_error),
        d.opening_matches_reference==null?"—":d.opening_steps+" 步"+(d.opening_matches_reference?"相同":"不同"),d.over);
      if(d.agreement!==undefined)cells.push(d.agreement??"—");
+     if(d.extra!==undefined)cells.push(d.extra);
    }
    tr.append(...cells.map((v,i)=>node("td",v,i===4||i===5?tone(r.gap):"")));
    if(r.detail){
      if(!early&&r.detail.lock_turn==null)tr.cells[8].className="loss";
      if(r.detail.plan_error)tr.cells[9].className="loss";
      if(r.detail.over)tr.cells[11].className="loss";
+     if(r.detail.extra)tr.lastElementChild.className="loss";
    }
    tr.onmouseenter=()=>highlight(r);
    tr.onclick=()=>highlight(r);
