@@ -297,9 +297,18 @@ pub(super) fn queue_after_burn(mut rng: u32, deck_len: usize, deck_id_idx: &[u16
 /// Instantiate an exact `Engine` for `(seed, burn)` from the pre-built unshuffled template.
 pub(super) fn instantiate_seed_engine(template: &Engine, seed: u32, burn: u8) -> Option<Engine> {
     let mut eng = template.clone();
-    let mut rng = if seed == 0 { 1 } else { seed };
-    for _ in 0..burn {
-        advance(&mut rng);
+    deal_opening(&mut eng, seed, burn, None)?;
+    Some(eng)
+}
+
+/// Both the draw-filter witness and the final proof start from the same
+/// unshuffled template. A precomputed jump may replace the scalar burn.
+pub(super) fn deal_opening(eng: &mut Engine, seed: u32, burn: u8, jump: Option<&opening::Jump>) -> Option<()> {
+    let mut rng = seed.max(1);
+    if let Some(jump) = jump {
+        rng = jump.state(rng);
+    } else {
+        for _ in 0..burn { advance(&mut rng); }
     }
     let n = eng.pools.deck.len();
     for i in (1..n).rev() {
@@ -307,8 +316,7 @@ pub(super) fn instantiate_seed_engine(template: &Engine, seed: u32, burn: u8) ->
         eng.pools.deck.swap(i, j);
     }
     eng.rng = rng;
-    eng.fire_opening_audition_entry().ok()?;
-    Some(eng)
+    eng.fire_opening_audition_entry().ok()
 }
 
 #[derive(Clone)]

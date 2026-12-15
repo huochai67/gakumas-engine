@@ -47,6 +47,9 @@ impl HostedClock {
         debug_assert!(overlap <= elapsed);
         self.overlap += overlap;
         self.spent = self.spent.saturating_add(elapsed);
+        if self.target.is_zero() {
+            return;
+        }
         self.step = Some(self.step.map_or(elapsed, |old| {
             // Charge an outlier in full for this request, but avoid predicting
             // that same network stall on every future play.
@@ -136,6 +139,27 @@ impl HostedClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_only_gives_the_same_decision_window_after_any_http_delay() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let config = crate::PimcConfig { episode_ms: 5000, budget_ms: 500, ..Default::default() };
+        let mut local = ObsTracker::for_episode(start);
+        let mut online = ObsTracker::for_hosted(start, 0, ms(720));
+        let mut spent = 0;
+        let mut network = 720;
+        for rtt in [50, 1500, 84, 5900, 20, 35] {
+            spent += 650;
+            network += rtt;
+            online.note_round_trip(ms(rtt), Duration::ZERO);
+            assert_eq!(online.foreground_ms(config.episode_ms, &Value::Null), 5000);
+            assert_eq!(online.ponder_ms(config.episode_ms), 0);
+            let a = start + ms(spent);
+            let b = a + ms(network);
+            assert_eq!(local.budget.deadline(a, &config) - a, online.budget.deadline(b, &config) - b);
+        }
+    }
 
     #[test]
     fn overlap_is_charged_exactly_once_even_across_fractional_steps() {

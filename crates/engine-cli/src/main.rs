@@ -171,7 +171,7 @@ enum GkbenchCmd {
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
         worlds: usize,
-        /// Worker threads per decision
+        /// Worker threads per decision (seedlock-fast defaults to 24)
         #[arg(short = 'j', long, default_value_t = 16, default_value_if("mode", "seedlock-fast", "24"))]
         threads: usize,
         /// GNRPA nesting level (1 or 2)
@@ -320,7 +320,7 @@ enum GkbenchCmd {
         set: String,
         /// Run label (ignored in `dev` mode which locks `gakumas-engine-pimc-dev`)
         #[arg(long, default_value = "gakumas-engine-pimc-v1",
-            default_value_if("pimc_mode", "seedlock-fast", "gakumas-engine-seedlock-v20"))]
+            default_value_if("pimc_mode", "seedlock-fast", "gakumas-engine-seedlock-v21"))]
         label: String,
         /// Leaderboard family grouping
         #[arg(long, default_value = "gakumas-engine-pimc", default_value_if("pimc_mode", "seedlock-fast", "gakumas-engine-seedlock"))]
@@ -355,15 +355,16 @@ enum GkbenchCmd {
         /// Nominal local think budget in ms (seedlock-fast defaults to 500; hosted also reserves RTT)
         #[arg(short, long, default_value_t = 3000, default_value_if("pimc_mode", "seedlock-fast", "500"))]
         budget_ms: u64,
-        /// Total seedlock-fast compute budget in ms, including search overlapped with HTTP
+        /// Compute budget for one seedlock-fast game, in ms. HTTP time is excluded.
         #[arg(long, default_value_t = engine_bench::policy::DEFAULT_SEED_EPISODE_MS)]
         episode_ms: u64,
-        /// Soft target including HTTP (seedlock-fast defaults to 5000 ms). 0 disables pacing and background search.
-        #[arg(long, default_value_t = 0, default_value_if("pimc_mode", "seedlock-fast", "5000"))]
+        /// Optional seed-only target including HTTP. 0 uses the compute budget alone (no background search).
+        #[arg(long, default_value_t = 0)]
         wall_ms: u64,
         /// Sampled worlds per step (0 = auto dynamic scaling with budget)
         #[arg(short, long, default_value_t = 0)]
         worlds: usize,
+        /// Worker threads per decision (seedlock-fast defaults to 24)
         #[arg(short = 'j', long, default_value_t = 16, default_value_if("pimc_mode", "seedlock-fast", "24"))]
         threads: usize,
         #[arg(long, default_value_t = 2)]
@@ -1497,8 +1498,8 @@ mod tests {
             assert_eq!(family, want);
             assert_eq!(episode_ms, 5000);
             if mode == "seedlock-fast" {
-                assert_eq!((budget_ms, wall_ms, threads, seeds), (500, 5000, 24, 2));
-                assert_eq!(label, "gakumas-engine-seedlock-v20");
+                assert_eq!((budget_ms, wall_ms, threads, seeds), (500, 0, 24, 2));
+                assert_eq!(label, "gakumas-engine-seedlock-v21");
             } else {
                 assert_eq!((budget_ms, wall_ms, threads, seeds), (3000, 0, 16, 8));
                 assert_eq!(label, "gakumas-engine-pimc-v1");

@@ -1,6 +1,6 @@
 //! Reproduce public command history on one candidate. An implicit choice
 //! may be inferred only after its consequences have become observable.
-use super::scan::{advance, next_rand};
+use super::scan::deal_opening;
 use super::wire::{ReplayFace, ReplayScreen};
 use super::{opening, CommandReceipt, SeedTracker, SELECT_AUDIT_SLICE};
 use engine_core::{arr, Engine};
@@ -228,20 +228,7 @@ impl SeedTracker {
         let (opening, after) = self.replay_screens.split_first().ok_or((0, Rejected("missing opening")))?;
         if after.len() != self.history.len() { return Err((after.len(), Rejected("history alignment"))); }
         board.reset_from(tpl);
-        let mut rng = if let Some(j) = jump {
-            j.state(seed.max(1))
-        } else {
-            let mut r = seed.max(1);
-            for _ in 0..burn { advance(&mut r); }
-            r
-        };
-        let n = board.pools.deck.len();
-        for i in (1..n).rev() {
-            let j = next_rand(&mut rng, (i + 1) as u32) as usize;
-            board.pools.deck.swap(i, j);
-        }
-        board.rng = rng;
-        board.fire_opening_audition_entry().map_err(|_| (0, Rejected("opening engine")))?;
+        deal_opening(board, seed, burn, jump).ok_or((0, Rejected("opening engine")))?;
         if !opening.matches(board) { return Err((0, Rejected("opening screen"))); }
         let hosted = self.online_auto_deck_hold();
         for (i, (step, screen)) in self.history.iter().zip(after).enumerate() {
