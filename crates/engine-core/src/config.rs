@@ -112,7 +112,7 @@ impl ExamRules {
             fire_dealt_hand_effects: contest,
             direct_lesson_count_only: contest,
             queue_repeats_before_triggers: contest,
-            allow_deck_append: contest && settings.random_position_end != 0,
+            allow_deck_append: native && settings.random_position_end != 0,
         };
         (rules, context)
     }

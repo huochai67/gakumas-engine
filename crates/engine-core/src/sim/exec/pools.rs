@@ -9,7 +9,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // ------------------------------------------------------------------
     // Pools, Draw, Move, Shuffle, Support Upgrades (inline + cold overflow)
     // ------------------------------------------------------------------
-    // The updated contest rule admits insertion after the final card. Moves
+    // The updated native rule admits insertion after the final card. Moves
     // and newly generated cards must advance exactly the same RNG stream.
     #[inline]
     pub(super) fn deck_insert_bound(&self) -> u32 {

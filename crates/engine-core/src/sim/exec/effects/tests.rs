@@ -20,25 +20,34 @@ fn opening() -> Cell {
 }
 
 #[test]
-fn native_contest_random_insert_can_append_without_shifting_the_next_draw() {
+fn random_insert_respects_the_native_exam_setting_and_preserves_hosted_order() {
     let mut t = tables();
     t["ProduceCard"] = data!([{"id":"a"},{"id":"b"}]);
     let master = master(t);
-    for (fixed, expected) in [(true, "a"), (false, "b")] {
+    for (contest, hosted, fixed, expected) in [
+        (true, false, true, "a"),
+        (true, false, false, "b"),
+        (false, false, true, "a"),
+        (false, false, false, "b"),
+        (false, true, true, "b"),
+    ] {
         let mut opts = opening();
         opts["deck"] = data!([{"id":"a"}]);
         opts["initialHand"] = data!([{"id":"b"}]);
         opts["randomState"] = data!(u32::MAX);
         opts["rules"] = data!({"fixMoveCardDeckRandomPositionEnable":fixed});
         opts["audit"] = data!(true);
-        opts["autoSelectContext"] = data!({"examType":"Contest"});
+        if contest {
+            opts["autoSelectContext"] = data!({"examType":"Contest"});
+        }
+        opts["hostedAudition"] = data!(hosted);
         let mut sim = FastEngine::from_opening_cell(master.clone(), opts).unwrap();
         let b = sim.hand_card_at(0);
         let mut generated = sim.clone();
         sim.move_cards(&[b], MovePos::DeckRandom, false).unwrap();
         generated.remove_from_all_piles(b);
         generated.place_created_only(&[b], MovePos::DeckRandom);
-        assert_eq!(sim.card_id_of(sim.pool_card_at(1, 0)), expected);
+        assert_eq!(sim.card_id_of(sim.pool_card_at(1, 0)), expected, "contest={contest} hosted={hosted} fixed={fixed}");
         assert_eq!(sim.copy_piles_u16(), generated.copy_piles_u16());
         assert_eq!(sim.rng(), generated.rng());
     }
