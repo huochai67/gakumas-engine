@@ -9,7 +9,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // Enchantments (single u64 bitmask scan, ZERO alloc!)
     // ------------------------------------------------------------------
     #[inline(always)]
-    pub(super) fn enchant_def(&self, e: &FastEnchant) -> FastEnchantDef {
+    pub(crate) fn enchant_def(&self, e: &FastEnchant) -> FastEnchantDef {
         if (e.flags & ENC_IS_OPENING) != 0 {
             self.round.opening_enchants[e.def_idx as usize]
         } else {
@@ -140,7 +140,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Ok(true)
     }
 
-    pub(super) fn activate_enchant(&mut self, i: usize) -> FR {
+    pub(crate) fn activate_enchant(&mut self, i: usize) -> FR {
         let e = *self.enchant_ref(i);
         if (e.flags & ENC_DEAD) != 0 {
             return Ok(());

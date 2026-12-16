@@ -577,7 +577,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     }
 
     #[inline(always)]
-    pub(super) fn record_select(&mut self, picks: std::ops::Range<usize>) {
+    pub(super) fn record_select(&mut self, picks: impl Iterator<Item = usize>) {
         if !self.select_rec.is_null() {
             unsafe { (*self.select_rec).push(picks.collect()); }
         }

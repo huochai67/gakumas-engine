@@ -20,6 +20,59 @@ fn opening() -> Cell {
 }
 
 #[test]
+fn native_contest_random_insert_can_append_without_shifting_the_next_draw() {
+    let mut t = tables();
+    t["ProduceCard"] = data!([{"id":"a"},{"id":"b"}]);
+    let master = master(t);
+    for (fixed, expected) in [(true, "a"), (false, "b")] {
+        let mut opts = opening();
+        opts["deck"] = data!([{"id":"a"}]);
+        opts["initialHand"] = data!([{"id":"b"}]);
+        opts["randomState"] = data!(u32::MAX);
+        opts["rules"] = data!({"fixMoveCardDeckRandomPositionEnable":fixed});
+        opts["audit"] = data!(true);
+        opts["autoSelectContext"] = data!({"examType":"Contest"});
+        let mut sim = FastEngine::from_opening_cell(master.clone(), opts).unwrap();
+        let b = sim.hand_card_at(0);
+        let mut generated = sim.clone();
+        sim.move_cards(&[b], MovePos::DeckRandom, false).unwrap();
+        generated.remove_from_all_piles(b);
+        generated.place_created_only(&[b], MovePos::DeckRandom);
+        assert_eq!(sim.card_id_of(sim.pool_card_at(1, 0)), expected);
+        assert_eq!(sim.copy_piles_u16(), generated.copy_piles_u16());
+        assert_eq!(sim.rng(), generated.rng());
+    }
+}
+
+#[test]
+fn optional_contest_hold_does_not_displace_a_better_card() {
+    let mut t = tables();
+    t["ProduceCardSearch"] = data!([{"id":"s","cardPositionType":"Deck"}]);
+    t["ProduceExamEffect"] = data!([
+        {"id":"pick","effectType":"ExamCardMove","produceCardSearchId":"s","pickRangeType":"Select",
+         "pickCountMin":0,"pickCountMax":1,"movePositionType":"Hold"},
+        {"id":"hit","effectType":"ExamLesson","effectValue1":40,"effectCount":1}
+    ]);
+    t["ProduceCard"] = data!([
+        {"id":"x","playEffects":[{"produceExamEffectId":"pick"}]},
+        {"id":"weak","playEffects":[]},{"id":"best","playEffects":[{"produceExamEffectId":"hit"}]}
+    ]);
+    let mut opts = opening();
+    opts["rules"] = data!({"holdLimit":1});
+    opts["initialHand"] = data!([{"id":"x"},{"id":"x"}]);
+    opts["deck"] = data!([{"id":"weak"},{"id":"best"}]);
+    opts["audit"] = data!(true);
+    opts["autoSelectContext"] = data!({"examType":"Contest"});
+    let mut sim = FastEngine::from_opening_cell(master(t), opts).unwrap();
+    let mut choices = Vec::new();
+    sim.step_recording_selects(0, &mut choices).unwrap();
+    assert_eq!(choices, [vec![1]]);
+    sim.step_recording_selects(0, &mut choices).unwrap();
+    assert_eq!(choices, [Vec::<usize>::new()]);
+    assert_eq!(sim.card_id_of(sim.pool_card_at(4, 0)), "best");
+}
+
+#[test]
 fn concentration_layers_that_expire_together_keep_the_judges_rounding_order() {
     let master = master(tables());
     let kind = StatusKind::lessonBuffMultiple;

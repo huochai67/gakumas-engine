@@ -361,6 +361,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             fc.added_grow_count &= GROW_COUNT_MASK;
         }
 
+        // In native contest play the command is constructed before its queued
+        // trigger effects execute. A newly granted repeat is for the next play.
+        let queued_repeats = if self.round.exam_rules.queue_repeats_before_triggers && usable {
+            self.take_effect_play_count_buff(card)?
+        } else {
+            0
+        };
+
         // Fire ExamCardPlay + ExamPlayTurnCountInterval + ExamPlayCountInterval with pre-payment gate!
         if self.has_phase_enchants(PhaseKind::ExamCardPlay)
             || self.has_phase_enchants(PhaseKind::ExamPlayTurnCountInterval)
@@ -385,7 +393,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
         let has_consume = consume_qn > 0 || !consume_ov.is_empty();
         if usable {
-            let repeats = self.take_effect_play_count_buff(card)?;
+            let repeats = if queued_repeats != 0 { queued_repeats } else { self.take_effect_play_count_buff(card)? };
             let fc = *self.card_ref(card);
             let form = self.fm().forms[fc.form_idx as usize];
             if (fc.flags & CARD_HAS_CUSTOM_PLAYS) == 0 {

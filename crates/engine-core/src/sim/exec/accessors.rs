@@ -363,6 +363,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             if !hand.is_empty() && !self.round.supports.is_empty() {
                 self.check_support_upgrades(hand)?;
             }
+            // The contest deal bypasses draw(), but each dealt card still
+            // enters the hand before the first turn's triggers and AI search.
+            if self.round.exam_rules.fire_dealt_hand_effects {
+                for &c in hand {
+                    self.apply_card_move_trigger(c, crate::master::MOVE_TRIG_HAND, false)?;
+                }
+            }
             if self.round.hosted_audition {
                 self.tick_phase(PhaseKind::StartPlay, EVT_NONE)?;
             }

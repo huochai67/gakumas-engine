@@ -31,6 +31,8 @@ gakumas-engine/
 └── crates/
     ├── engine-core/            # 单内核 SimCore<O, S> 考试状态机（sim/ + wire 兼容门面）、MasterPack (.gkmp)、GKNet 推理、Seedlock/ISMCTS/GNRPA/Exact-DFS 求解器
     ├── engine-deck/            # 培育技能卡奖励决策：对多套可能的终考卡组做配对 Mean 估值
+    ├── engine-contest/         # 竞技场单局、成组胜率、战报核对与有限编队搜索
+    ├── engine-contest-model/   # 赛前阵容、规则和战报的共享数据契约
     ├── engine-corpus/          # .gkc Zstd 语料容器、ProduceHistory protobuf 解码、开局提取与严格审计（直连 SimCore<AuditObserver, HistoryReplaySelect>）
     ├── engine-bench/           # gakumas-bench 盲牌评测套件（本地 Judge、策略调度、Oracle/对比器、Hosted 客户端）
     ├── engine-ffi/             # C ABI 动态库 (cdylib: gakumas_engine，热路径直连 SimCore)
@@ -38,6 +40,23 @@ gakumas-engine/
 ```
 
 ---
+
+## 竞技场离线模拟
+
+使用 Pilot 导出的 `pvp_state` 快照和同版本规则包。预测需包含 `ProduceExamAutoEvaluation`、`ProduceExamAutoGrowEffectEvaluation` 和 `ProduceExamAutoResourceEvaluation` 等原生自动出牌表。资源条件表可以为空，但缺表或含不支持的自动评分规则时拒绝预测。它复现参赛角色的有限视野策略，不是为玩家找高分路线的求解器。估算不能视为已知下一场结果。
+
+```powershell
+gakumas contest preview.json -m master.gkmp --mode play --rival high --seed 42
+gakumas contest preview.json -m master.gkmp --mode simulate --samples 128 --seed 42 -j 8
+gakumas contest inventory.json -m master.gkmp --mode optimize --rival middle --candidate-limit 64
+gakumas contest battle.json -m master.gkmp --mode replay
+gakumas contest battle.json -m master.gkmp --mode predict --rules preview.json
+gakumas contest battle.json -m master.gkmp --mode verify --preview preview.json --rival high
+```
+
+`replay` 使用实录指令核对计分；`predict` 以战报入场数据盲算。没有赛季规则时用 `--rules` 指定同版本预览。`verify` 则从对应赛前预览及对手位置重建入场数据，按战报角色种子盲算；`inputExact` 统计入场数据匹配数，`aligned` 还要求全部出牌、属性分、舞台结算和比赛胜负一致。校验不通过时退出码为 1。
+
+`simulate` 按整场比赛联合采样，各对手复用同组种子。`optimize` 对已知策略的组合初筛，最多取 3 支候选队，与基线使用独立于搜索的种子流复评。返回的 `baselineWinRate` 和 `winRate` 使用请求的种子与场次，不保证全局最优；`unknownStrategyPairs` 是缺少策略的配对数。超时不输出部分样本的胜率。
 
 ## 核心求解路线
 

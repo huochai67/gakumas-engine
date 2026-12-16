@@ -43,6 +43,9 @@ pub const REQUIRED_TABLES: &[&str] = &[
 ];
 
 pub const OPTIONAL_TABLES: &[&str] = &[
+    "ProduceExamAutoEvaluation",
+    "ProduceExamAutoGrowEffectEvaluation",
+    "ProduceExamAutoResourceEvaluation",
     "ProduceCustomizeItem",
     "Produce",
     "IdolCard",

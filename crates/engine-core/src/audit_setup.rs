@@ -3,7 +3,7 @@
 use crate::model::next_rand;
 use crate::*;
 
-fn turn_schedule(mut seed: u32, limit: usize, weights: &Cell) -> R<Vec<&'static str>> {
+fn turn_schedule(seed: &mut u32, limit: usize, weights: &Cell) -> R<Vec<&'static str>> {
     let mut ranked = [("vocal", 0), ("dance", 0), ("visual", 0)];
     for (attr, weight) in &mut ranked {
         *weight = weights[*attr]
@@ -33,7 +33,7 @@ fn turn_schedule(mut seed: u32, limit: usize, weights: &Cell) -> R<Vec<&'static 
     let mut counts = [first, second, slots - first - second];
     let mut targets = Vec::with_capacity(limit);
     for remaining in (1..=slots).rev() {
-        let pick = next_rand(&mut seed, remaining as u32) as usize;
+        let pick = next_rand(seed, remaining as u32) as usize;
         let i = if pick < counts[0] {
             0
         } else if pick < counts[0] + counts[1] {
@@ -50,6 +50,23 @@ fn turn_schedule(mut seed: u32, limit: usize, weights: &Cell) -> R<Vec<&'static 
     Ok(targets)
 }
 
+fn shuffle(order: &mut [usize], rng: &mut u32) {
+    for i in (1..order.len()).rev() {
+        order.swap(i, next_rand(rng, i as u32 + 1) as usize);
+    }
+}
+
+/// Contest consumes one continuous RNG stream: schedule, initial shuffle, exam.
+/// A captured audit can instead supply an independent shuffle-entry word.
+pub fn contest_opening(mut seed: u32, limit: usize, weights: &Cell, cards: usize)
+    -> R<(Vec<&'static str>, Vec<usize>, u32)>
+{
+    let schedule = turn_schedule(&mut seed, limit, weights)?;
+    let mut order = (0..cards).collect::<Vec<_>>();
+    shuffle(&mut order, &mut seed);
+    Ok((schedule, order, seed))
+}
+
 pub fn audit_prepare(opts: &Cell) -> R<Cell> {
     let fixed = opts["deckOrder"].as_array().ok_or("missing deck order")?;
     let mut rng = opts["randomState"]
@@ -63,9 +80,7 @@ pub fn audit_prepare(opts: &Cell) -> R<Cell> {
             (v <= 0, v.max(0), i)
         });
     } else {
-        for i in (1..order.len()).rev() {
-            order.swap(i, next_rand(&mut rng, i as u32 + 1) as usize);
-        }
+        shuffle(&mut order, &mut rng);
     }
     let schedule = if opts["weights"].is_null() {
         None
@@ -74,11 +89,11 @@ pub fn audit_prepare(opts: &Cell) -> R<Cell> {
             .as_u64()
             .filter(|&n| n > 0 && n <= u32::MAX as u64)
             .ok_or("invalid schedule turn limit")? as usize;
-        let seed = opts["seed"]
+        let mut seed = opts["seed"]
             .as_u64()
             .and_then(|x| u32::try_from(x).ok())
             .ok_or("missing schedule seed")?;
-        Some(turn_schedule(seed, limit, &opts["weights"])?)
+        Some(turn_schedule(&mut seed, limit, &opts["weights"])?)
     };
     Ok(data!({"order":order, "randomState":rng, "turnTargets":schedule}))
 }

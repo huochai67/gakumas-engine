@@ -9,6 +9,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // ------------------------------------------------------------------
     // Pools, Draw, Move, Shuffle, Support Upgrades (inline + cold overflow)
     // ------------------------------------------------------------------
+    // The updated contest rule admits insertion after the final card. Moves
+    // and newly generated cards must advance exactly the same RNG stream.
+    #[inline]
+    pub(super) fn deck_insert_bound(&self) -> u32 {
+        self.deck_len() as u32 + u32::from(self.round.exam_rules.allow_deck_append)
+    }
+
     pub(super) fn shuffle_u16_slice(&mut self, slice: &mut [u16]) {
         let n = slice.len();
         for i in (1..n).rev() {
@@ -132,6 +139,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.shuffle_grave_into_deck()?;
                 if self.has_pool_overflow() {
                     // Spill remaining draw into overflow path
+                    if O::ENABLED && !is_turn_start {
+                        self.observer.on_effect_draw(dn);
+                    }
                     self.st.hand[h..h + dn].iter_mut().enumerate().for_each(|(i, s)| *s = drawn[i] as u8);
                     self.st.hand_len = (h + dn) as u8;
                     if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
@@ -157,6 +167,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         if O::ENABLED && dn > 0 {
             self.observer.on_deck_audit(crate::DECK_AUDIT_DREW);
+            if !is_turn_start {
+                self.observer.on_effect_draw(dn);
+            }
         }
         for k in 0..dn {
             self.st.hand[h + k] = drawn[k] as u8;
@@ -198,6 +211,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         if O::ENABLED {
             self.observer.on_deck_audit(crate::DECK_AUDIT_DREW);
+            if !is_turn_start {
+                self.observer.on_effect_draw(drawn.len());
+            }
         }
         self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().hand.extend_from_slice(&drawn);
         if !self.round.supports.is_empty() && self.can_roll_arrival_support_upgrades() {
@@ -806,7 +822,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.st.deck_len = (dn + sl) as u8;
             }
             MovePos::DeckRandom => {
-                let bound = self.st.deck_len as u32;
+                let bound = self.deck_insert_bound();
                 if sel.len() == 1 {
                     let dn = self.st.deck_len as usize;
                     let pos = self.next_rand(bound) as usize;
@@ -936,7 +952,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.overflow.as_deref_mut().unwrap().pools.as_mut().unwrap().deck.splice(0..0, sel.iter().copied());
             }
             MovePos::DeckRandom => {
-                let bound = self.deck_len() as u32;
+                let bound = self.deck_insert_bound();
                 let mut keyed: Vec<(usize, usize, u16)> = sel
                     .iter()
                     .enumerate()

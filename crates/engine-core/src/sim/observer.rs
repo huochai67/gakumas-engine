@@ -366,6 +366,9 @@ pub trait SimObserver: Clone + Default {
     fn on_rng_draw(&mut self) {}
 
     #[inline(always)]
+    fn on_effect_draw(&mut self, _count: usize) {}
+
+    #[inline(always)]
     fn on_grow_applied(&mut self, _card: u16, _gid: u16, _self_grant: bool) {}
 
     #[inline(always)]

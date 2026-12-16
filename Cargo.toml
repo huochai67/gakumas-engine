@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/engine-core",
     "crates/engine-deck",
+    "crates/engine-contest",
+    "crates/engine-contest-model",
     "crates/engine-corpus",
     "crates/engine-bench",
     "crates/engine-ffi",

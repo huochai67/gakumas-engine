@@ -10,6 +10,7 @@ macro_rules! native_span {
 }
 
 pub mod audit_setup;
+pub mod native_auto;
 mod bootstrap;
 mod card;
 mod config;

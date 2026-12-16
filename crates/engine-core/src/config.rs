@@ -29,6 +29,7 @@ macro_rules! settings {
 }
 settings! {
     turn_start_distribute => "turnStartDistribute",
+    random_position_end => "fixMoveCardDeckRandomPositionEnable",
     turn_end_recovery_stamina => "examTurnEndRecoveryStamina",
     hand_limit => "handLimit",
     hold_limit => "holdLimit",
@@ -76,6 +77,47 @@ settings! {
     lesson_value_multiple_depend_review_or_aggressive_multiple_permil => "examLessonValueMultipleDependReviewOrAggressiveMultiplePermil",
 }
 
+/// Compile the opening's exam profile once. Effect execution consumes rules,
+/// not the caller's exam identifier, observer or recording settings.
+#[derive(Clone, Copy)]
+pub(crate) struct ExamRules {
+    pub(crate) rank_move_targets: bool,
+    pub(crate) rank_offered_cards: bool,
+    pub(crate) select_includes_current_turn: bool,
+    pub(crate) fire_dealt_hand_effects: bool,
+    pub(crate) direct_lesson_count_only: bool,
+    pub(crate) queue_repeats_before_triggers: bool,
+    pub(crate) allow_deck_append: bool,
+}
+
+impl ExamRules {
+    fn resolve<'a>(opts: &'a Cell, settings: &Settings) -> (Self, &'a Cell) {
+        // Older reconstructions carry the exam type only in autoSelectContext.
+        // Competition also ranks duplicate recorded targets, but does not use
+        // Contest's deal, growth, command timing or automatic pick rules.
+        let auto = &opts["autoSelectContext"];
+        let exam = s(opts.get("examType").unwrap_or(&auto["examType"]));
+        let native = !b(&opts["hostedAudition"]);
+        let contest = native && exam == "Contest";
+        let use_auto = native && matches!(exam, "Contest" | "Competition") && b(auto);
+        let context = if use_auto {
+            auto
+        } else {
+            &opts["selectionContext"]
+        };
+        let rules = Self {
+            rank_move_targets: contest || use_auto,
+            rank_offered_cards: contest,
+            select_includes_current_turn: contest,
+            fire_dealt_hand_effects: contest,
+            direct_lesson_count_only: contest,
+            queue_repeats_before_triggers: contest,
+            allow_deck_append: contest && settings.random_position_end != 0,
+        };
+        (rules, context)
+    }
+}
+
 /// Immutable rules for one opening. Forks share these, never the input board or replay transcript.
 #[derive(Clone)]
 pub struct Config {
@@ -105,7 +147,7 @@ pub struct Config {
     pub(crate) support_cards: Box<[Cell]>,
     pub(crate) turn_gimmicks: Box<[Cell]>,
     pub(crate) grow_pins: Cell,
-    pub(crate) auto_select: bool,
+    pub(crate) exam_rules: ExamRules,
     pub(crate) select_plan_three: bool,
     pub(crate) select_effect_type: Box<str>,
     #[allow(dead_code)]
@@ -113,20 +155,11 @@ pub struct Config {
 }
 impl Config {
     pub(crate) fn new(defaults: &Cell, opts: &mut Cell) -> Self {
-        let auto = if b(&opts["audit"]) {
-            &opts["autoSelectContext"]
-        } else {
-            &Cell::Null
-        };
-        let context = if auto.is_null() {
-            &opts["selectionContext"]
-        } else {
-            auto
-        };
         let overrides = &opts["rules"];
         let mut settings = Settings::default();
         settings.apply(defaults);
         settings.apply(overrides);
+        let (exam_rules, context) = ExamRules::resolve(opts, &settings);
         let rule = |key: &str| overrides.get(key).unwrap_or(&defaults[key]);
         let turn_end_recovery = if opts["turnEndStaminaRecovery"].is_null() {
             settings.turn_end_recovery_stamina
@@ -147,7 +180,7 @@ impl Config {
         Self {
             settings,
             cache_id,
-            auto_select: b(auto),
+            exam_rules,
             select_plan_three: crate::selection::enum_name(&context["planType"]) == "Plan3",
             select_effect_type: crate::selection::enum_name(&context["mainEffectType"]).into(),
             turn_end_recovery,

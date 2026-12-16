@@ -1,6 +1,6 @@
 //! Compiled, integer-indexed, read-only tables for `FastEngine`.
 //! Built lazily once per `Master` (`OnceLock<FastMaster>`) and once per opening (`FastRound`).
-use crate::config::{Config, Settings};
+use crate::config::{Config, ExamRules, Settings};
 use crate::master::{ClauseKind, Master, MOVE_TRIG_NONE};
 use crate::{arr, b, n, refs, s, Cell};
 use std::collections::HashMap;
@@ -447,6 +447,23 @@ impl EffectOp {
                 | Self::ExamMultipleFullPowerLesson
         )
     }
+
+    // IsLessonEffectType admits direct scoring effects, including those whose
+    // value depends on a gauge. A status that might score later is not one.
+    pub(crate) const fn is_lesson_effect(self) -> bool {
+        self.is_lesson_source() || matches!(
+            self,
+            Self::ExamLessonFix
+                | Self::ExamLessonDependBlock
+                | Self::ExamLessonDependBlockAndSearchCount
+                | Self::ExamLessonDependExamCardPlayAggressive
+                | Self::ExamLessonDependExamReview
+                | Self::ExamLessonDependParameterBuff
+                | Self::ExamLessonDependStamina
+                | Self::ExamLessonDependStaminaConsumptionSum
+                | Self::ExamLessonDependBlockConsumptionSum
+        )
+    }
 }
 
 #[repr(u8)]
@@ -579,6 +596,7 @@ pub(crate) const FORM_STAT_GRAVE_PLAY: u8 = 1 << 1;
 pub(crate) const FORM_STAT_RESTRICT: u8 = 1 << 2;
 pub(crate) const FORM_ACCEPTS_LESSON_VALUE: u8 = 1 << 3;
 pub(crate) const FORM_ACCEPTS_LESSON_COUNT: u8 = 1 << 4;
+pub(crate) const FORM_HAS_LESSON_EFFECT: u8 = 1 << 5;
 
 pub(crate) const SEARCH_STAT_NONE: u8 = 0;
 pub(crate) const SEARCH_STAT_LOST_PLAY: u8 = 1;
@@ -948,8 +966,7 @@ pub(crate) struct FastRound {
     pub card_search_grows: Vec<u16>,
     /// Drink ID strings parallel to drink slots (for audit `op: "drink", id: ...` lookup)
     pub drink_ids: Vec<std::sync::Arc<str>>,
-    /// Native auto-select evaluation context (for moveTargets tie-breaking)
-    pub auto_select: bool,
+    pub exam_rules: ExamRules,
     pub select_plan_three: bool,
     pub select_effect_type: Box<str>,
     /// Per-card customizer raw modifiers for `evaluate_card_select` tie-breaking (indexed by card handle)
@@ -1846,6 +1863,9 @@ impl FastMaster {
                 groups.iter().any(|g| s(g).contains("exam_lesson-"))
             };
             if accepts_count { status_bits |= FORM_ACCEPTS_LESSON_COUNT; }
+            if roots.iter().any(|l| effects[l.effect_idx as usize].op.is_lesson_effect()) {
+                status_bits |= FORM_HAS_LESSON_EFFECT;
+            }
             let pm_norm = norm_key_cell(&row["playMovePositionType"]);
             if pm_norm.ends_with("LOST") || pm_norm.ends_with('6') {
                 status_bits |= FORM_STAT_LOST_PLAY;
@@ -2386,7 +2406,7 @@ impl FastRound {
             card_search_grows_spans: Vec::new(),
             card_search_grows: Vec::new(),
             drink_ids: Vec::new(),
-            auto_select: cfg.auto_select,
+            exam_rules: cfg.exam_rules,
             select_plan_three: cfg.select_plan_three,
             select_effect_type: cfg.select_effect_type.clone(),
             card_custom_raw: Vec::new(),

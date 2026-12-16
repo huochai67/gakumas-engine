@@ -918,7 +918,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             let hand_slots = self.hand_slots();
             match dest {
                 MovePos::DeckRandom => {
-                    let bound = self.deck_len() as u32;
+                    let bound = self.deck_insert_bound();
                     let mut keyed: Vec<(usize, usize, u16)> = cards
                         .iter()
                         .enumerate()
@@ -964,7 +964,15 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         } else {
             match dest {
                 MovePos::DeckRandom => {
-                    let bound = self.st.deck_len as u32;
+                    let bound = self.deck_insert_bound();
+                    if cards.len() == 1 {
+                        let end = self.st.deck_len as usize;
+                        let pos = self.next_rand(bound) as usize;
+                        self.st.deck.copy_within(pos..end, pos + 1);
+                        self.st.deck[pos] = cards[0] as u8;
+                        self.st.deck_len += 1;
+                        return 0;
+                    }
                     let mut keyed: Vec<(usize, usize, u8)> = cards
                         .iter()
                         .enumerate()
@@ -1232,7 +1240,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         } else {
             2
         };
-        let term = (self.st.limit_turn - self.st.turn) / divisor + 1;
+        let remaining = self.st.limit_turn - self.st.turn + i32::from(self.round.exam_rules.select_includes_current_turn);
+        let term = remaining / divisor + 1;
         let effect_type = self.round.select_effect_type.as_ref();
         let weights = [term, -1]
             .iter()
@@ -1453,7 +1462,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             };
             let mut index = first;
             let mut c = out.as_slice()[first];
-            if self.round.auto_select && candidates.len() > 1 {
+            if self.round.exam_rules.rank_move_targets && candidates.len() > 1 {
                 let evaluate = |s: &mut Self, id| if sr.is_fresh_pool {
                     s.evaluate_card_select_form(id)
                 } else {
@@ -1520,6 +1529,49 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Ok(n)
     }
 
+    // Native automatic exams rank the actual offered forms. Preserve the
+    // original candidate index for tied scores, including physical duplicates.
+    #[cold]
+    fn pick_contest_cards(&mut self, sr: FastSearch, eff: FastEffect, min: usize, max: usize, out: &mut SmallU16) -> FR<usize> {
+        let mut scores = Vec::with_capacity(out.len());
+        for (index, &id) in out.as_slice().iter().enumerate() {
+            let score = if sr.is_fresh_pool {
+                self.evaluate_card_select_form(id)?
+            } else {
+                self.evaluate_card_select_card(id)?
+            };
+            scores.push((score, index, id));
+        }
+        let discard = eff.op == EffectOp::ExamCardMove && matches!(eff.move_pos, MovePos::Lost | MovePos::Grave);
+        scores.sort_unstable_by(|a, b| {
+            let order = a.0.total_cmp(&b.0);
+            (if discard { order } else { order.reverse() }).then_with(|| a.1.cmp(&b.1))
+        });
+        // Choose the best admissible prefix. Incoming held cards evict the
+        // oldest first; optional picks must strictly improve the retained sum.
+        let hold_limit = self.round.settings.hold_limit.max(0) as usize;
+        let hold = eff.move_pos == MovePos::Hold;
+        let free = hold_limit.saturating_sub(self.hold_len());
+        let upper = max.min(scores.len()).min(if hold { hold_limit.max(min) } else { max });
+        let mut take = min.min(upper);
+        let mut best = if take == 0 { 0.0 } else { f64::NEG_INFINITY };
+        let mut value = 0.0;
+        for (i, &(score, _, _)) in scores.iter().take(upper).enumerate() {
+            value += if discard { -score } else { score };
+            if hold && i >= free && i - free < self.hold_len() {
+                value -= self.evaluate_card_select_card(self.pool_card_at(4, i - free))?;
+            }
+            if i + 1 >= min && value > best {
+                take = i + 1;
+                best = value;
+            }
+        }
+        self.record_select(scores[..take].iter().map(|row| row.1));
+        out.clear();
+        for &(_, _, id) in &scores[..take] { out.push(id); }
+        Ok(take)
+    }
+
     pub(super) fn pick_cards_impl(&mut self, sidx: u16, count: i32, eff: FastEffect, upgrade_only: bool, out: &mut SmallU16) -> FR<usize> {
         let sr = self.fm().searches[sidx as usize];
         let hooked = eff.pick_is_select && S::HAS_HOOK && self.selector.has_active_hook();
@@ -1577,6 +1629,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         }
         let nc = out.len();
         if nc == 0 { return Ok(0); }
+        if self.round.exam_rules.rank_offered_cards && eff.pick_is_select && !S::HAS_HOOK && !S::HAS_MOVE_TARGETS {
+            if sr.order == SearchOrder::Random && !ordered_random {
+                for _ in 0..nc { self.next_key(); }
+                self.order_cards(out.as_mut_slice(), SearchOrder::Random);
+            }
+            out.truncate(limit);
+            return self.pick_contest_cards(sr, eff, min.max(0) as usize, max.max(min).max(0) as usize, out);
+        }
         if eff.pick_is_select
             && S::HAS_MOVE_TARGETS
             && self.selector.move_targets_len() > 0

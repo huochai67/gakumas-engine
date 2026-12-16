@@ -1070,14 +1070,12 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 .map_or(0, |o| o.extra_cards.len());
 
         // Plain cards can share the template's compiled round unchanged.
-        if bctx.cfg.auto_select {
+        if bctx.cfg.exam_rules.rank_move_targets && !custom_mods.is_empty() {
             let round = Arc::make_mut(&mut self.round);
             if round.card_custom_raw.len() <= card_idx {
                 round.card_custom_raw.resize(card_idx + 1, Cell::Null);
             }
-            if !custom_mods.is_empty() {
-                round.card_custom_raw[card_idx] = Cell::array(custom_mods.clone());
-            }
+            round.card_custom_raw[card_idx] = Cell::array(custom_mods.clone());
         }
 
         let mut growth_enchant_override: Option<u16> = None;

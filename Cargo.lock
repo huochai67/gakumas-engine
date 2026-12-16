@@ -287,6 +287,7 @@ version = "0.6.0"
 dependencies = [
  "clap",
  "engine-bench",
+ "engine-contest",
  "engine-core",
  "engine-corpus",
  "engine-deck",
@@ -295,6 +296,24 @@ dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "engine-contest"
+version = "0.6.0"
+dependencies = [
+ "engine-contest-model",
+ "engine-core",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-contest-model"
+version = "0.6.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

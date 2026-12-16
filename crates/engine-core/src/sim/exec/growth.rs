@@ -25,7 +25,14 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             | GrowKind::LessonCountReduce => {
                 let own = match kind {
                     GrowKind::BlockAdd | GrowKind::BlockReduce => form.flags & FORM_HAS_BLOCK != 0,
-                    GrowKind::LessonCountAdd | GrowKind::LessonCountReduce => form.status_bits & FORM_ACCEPTS_LESSON_COUNT != 0,
+                    GrowKind::LessonCountAdd | GrowKind::LessonCountReduce => {
+                        let mask = if self.round.exam_rules.direct_lesson_count_only {
+                            FORM_HAS_LESSON_EFFECT
+                        } else {
+                            FORM_ACCEPTS_LESSON_COUNT
+                        };
+                        form.status_bits & mask != 0
+                    }
                     _ => form.status_bits & FORM_ACCEPTS_LESSON_VALUE != 0,
                 };
                 if own { return true; }
@@ -37,7 +44,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                             let ei = rule.effect_idx as usize;
                             let accepts = match kind {
                                 GrowKind::BlockAdd | GrowKind::BlockReduce => fm.effects[ei].op == EffectOp::ExamBlock,
-                                GrowKind::LessonCountAdd | GrowKind::LessonCountReduce => fm.effect_meta[ei].lesson_count_target,
+                                GrowKind::LessonCountAdd | GrowKind::LessonCountReduce => {
+                                    if self.round.exam_rules.direct_lesson_count_only {
+                                        fm.effects[ei].op.is_lesson_effect()
+                                    } else {
+                                        fm.effect_meta[ei].lesson_count_target
+                                    }
+                                }
                                 _ => fm.effects[ei].op.is_lesson_source(),
                             };
                             if accepts {

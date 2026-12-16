@@ -244,6 +244,7 @@ fn item_enchant_grant(row: &Cell) -> Option<(&Arc<str>, i32)> {
 
 /// Immutable, versioned rule pack. Indices and derived forms are shared by all branches.
 pub struct Master {
+    master_version: Option<Box<str>>,
     tables: HashMap<String, Table>,
     card_table: Table,
     effect_table: Table,
@@ -549,6 +550,7 @@ impl Master {
         static NEXT_MASTER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let cache_id = NEXT_MASTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            master_version: pack["masterVersion"].as_str().filter(|v| !v.is_empty()).map(Into::into),
             card_table,
             effect_table,
             programs,
@@ -577,6 +579,12 @@ impl Master {
             fast: OnceLock::new(),
         })
     }
+
+    /// Source revision recorded by the pack builder, not the binary format version.
+    pub fn master_version(&self) -> Option<&str> {
+        self.master_version.as_deref()
+    }
+
     fn named_table(&self, name: &str) -> Option<&Table> {
         match name {
             "ProduceCard" => Some(&self.card_table),
@@ -587,6 +595,11 @@ impl Master {
             _ => self.tables.get(name),
         }
     }
+    /// An observed empty table is different from a table the exporter never read.
+    pub fn has_table(&self, table: &str) -> bool {
+        self.named_table(table).is_some()
+    }
+
     pub fn table(&self, table: &str) -> &[Cell] {
         self.named_table(table)
             .map(|t| t.rows.as_ref())

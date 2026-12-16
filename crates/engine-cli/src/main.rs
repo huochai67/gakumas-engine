@@ -6,6 +6,7 @@
 //!   - `solve`                        Open-info multi-threaded GNRPA solver
 //!   - `bench`                        Multi-threaded fork+step / fork+line throughput benchmark
 //!   - `open-bench`                   Paired, replay-checked open-information budget comparison
+mod contest;
 mod deck;
 mod open_bench;
 
@@ -45,6 +46,8 @@ struct Cli {
 enum Commands {
     /// Score visible card rewards against paired hypothetical final decks
     Deck(deck::DeckArgs),
+    /// Offline contest replay, prediction, paired sampling and lineup search
+    Contest(contest::ContestArgs),
     /// Manage compiled `.gkmp` master rule packs
     Master {
         #[command(subcommand)]
@@ -569,6 +572,7 @@ fn run() -> R<i32> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Deck(args) => args.run(),
+        Commands::Contest(args) => args.run(),
         Commands::Master { action } => match action {
             MasterCmd::Build { src, out, level } => {
                 let t0 = Instant::now();
