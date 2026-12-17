@@ -1712,6 +1712,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             for (i, &c) in e.pools.lost.iter().enumerate() { st.lost[i] = c as u8; }
         }
 
+        if !e.panic_costs.is_empty() {
+            let ov = overflow.get_or_insert_with(|| Box::new(OverflowState::default()));
+            ov.panic_costs.clone_from(&e.panic_costs);
+        }
         if !e.future_deck.is_empty() {
             let ov = overflow.get_or_insert_with(|| Box::new(OverflowState::default()));
             ov.future_deck = e

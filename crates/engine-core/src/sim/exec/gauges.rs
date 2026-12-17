@@ -434,6 +434,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             StatusKind::parameterBuff
             | StatusKind::parameterBuffPerTurn
             | StatusKind::staminaConsumptionDown
+            | StatusKind::panic
             | StatusKind::staminaConsumptionAdd
             | StatusKind::blockRestriction
             | StatusKind::stanceLock

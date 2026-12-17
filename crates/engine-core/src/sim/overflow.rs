@@ -42,6 +42,8 @@ pub(crate) struct OverflowState {
     pub extra_gimmick_turn_fired: Vec<bool>,
     /// Layered `future_deck` draw piles (each sub-deck is shuffled on refill when `deck` empties).
     pub future_deck: Vec<Vec<u16>>,
+    /// Per-physical-card costs rolled at turn start, only allocated for Panic.
+    pub panic_costs: Vec<(u16, i32)>,
     /// Overflow transient queues.
     pub extra_phase_queue: Vec<u16>,
     pub extra_pending_arrivals: Vec<u16>,
@@ -79,6 +81,7 @@ impl Default for OverflowState {
             extra_gimmick_done: Vec::new(),
             extra_gimmick_turn_fired: Vec::new(),
             future_deck: Vec::new(),
+            panic_costs: Vec::new(),
             extra_phase_queue: Vec::new(),
             extra_pending_arrivals: Vec::new(),
             extra_deferred_after: Vec::new(),

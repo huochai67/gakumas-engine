@@ -707,6 +707,7 @@ struct PlannedMove {
 /// objective changes or a larger search budget.
 #[derive(Debug)]
 pub struct OpenGnrpaSession {
+    panic_deal: Option<PanicDeal>,
     plan: VecDeque<PlannedMove>,
     pending_selects: VecDeque<PlannedSelect>,
     expected_score: Option<i32>,
@@ -728,6 +729,7 @@ impl Default for OpenGnrpaSession {
 impl OpenGnrpaSession {
     pub fn new() -> Self {
         Self {
+            panic_deal: None,
             plan: VecDeque::new(),
             pending_selects: VecDeque::new(),
             expected_score: None,
@@ -941,6 +943,14 @@ impl OpenGnrpaSession {
         let mut hand_drift = None;
         let mut incumbent = VecDeque::new();
         let has_drinks = snap.drinks.iter().any(|d| !d.id.is_empty());
+        // Keep the original slot identities even on plan-cache hits. A replan
+        // later in this turn can see a shorter hand and a different RNG state.
+        if self.panic_deal.as_ref().is_some_and(|d| d.turn != snap.current_turn) {
+            self.panic_deal = None;
+        }
+        if self.panic_deal.is_none() {
+            self.panic_deal = PanicDeal::observe(snap);
+        }
 
         if self.last_objective.is_some_and(|prev| prev != opts.objective) {
             drift_reason = Some("objective changed".into());
@@ -1163,7 +1173,8 @@ impl OpenGnrpaSession {
 
         // One-shot full-board solve.
         let t0 = Instant::now();
-        let (board, drink_slot_map, cell) = solve_snapshot(master, snap, opts, incumbent)?;
+        let (board, drink_slot_map, cell) =
+            solve_snapshot(master, snap, opts, incumbent, self.panic_deal.as_ref())?;
         let mut raw: Value = serde_json::to_value(&cell)
             .map_err(|e| format!("failed to serialize solve result: {e}"))?;
         let expected_score = raw
@@ -1269,7 +1280,7 @@ pub fn solve_open_snapshot(
     snap: &OpenBoardSnapshot,
     opts: &SolveOptions,
 ) -> R<(Engine, Vec<usize>, Cell)> {
-    solve_snapshot(master, snap, opts, VecDeque::new())
+    solve_snapshot(master, snap, opts, VecDeque::new(), PanicDeal::observe(snap).as_ref())
 }
 
 fn solve_snapshot(
@@ -1277,8 +1288,9 @@ fn solve_snapshot(
     snap: &OpenBoardSnapshot,
     opts: &SolveOptions,
     incumbent: VecDeque<PlannedMove>,
+    deal: Option<&PanicDeal>,
 ) -> R<(Engine, Vec<usize>, Cell)> {
-    let (board, drink_slot_map) = snap.build_engine(master)?;
+    let (board, drink_slot_map) = snap.build_engine_with_deal(master, deal)?;
     if board.is_finished() {
         return Err("exam already finished".into());
     }
@@ -1303,6 +1315,59 @@ fn solve_snapshot(
         .unwrap_or_default();
     let cell = super::solve_open_sim(&root, *opts, Some(&root_filter), commands);
     Ok((board, drink_slot_map, cell))
+}
+
+#[derive(Debug)]
+struct PanicDeal {
+    turn: i32,
+    after: u32,
+    slots: Vec<Option<String>>,
+}
+
+impl PanicDeal {
+    fn observe(snap: &OpenBoardSnapshot) -> Option<Self> {
+        // Opening cards are dealt before the first turn-start enchant.
+        if snap.current_turn <= 1 || snap.turn_card_play_count != 0 || snap.is_turn_card_play_end
+            || !snap.status_effects.iter().any(|s| {
+                short_enum(s["type"].as_str().unwrap_or("")) == "Panic"
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            turn: snap.current_turn,
+            after: snap.random_state,
+            slots: snap.hand.iter().map(|c| c.guid.clone()).collect(),
+        })
+    }
+
+    fn restore(&self, engine: &mut Engine, snap: &OpenBoardSnapshot) -> R {
+        let candidates = &engine.config.settings.panic_stamina;
+        if candidates.is_empty() {
+            return Err("ExamPanic missing produceExamPanicStaminaCandidates".into());
+        }
+        let costs = crate::sim::exec::panic_deal_costs(self.after, self.slots.len(), candidates);
+        if engine.pools.hand.len() != snap.hand.len() {
+            return Err("ExamPanic hand changed during hydration".into());
+        }
+        let original = snap.turn_card_play_count == 0 && self.after == snap.random_state
+            && snap.hand.iter().map(|c| &c.guid).eq(&self.slots);
+        for (i, card) in snap.hand.iter().enumerate() {
+            let slot = if original {
+                i
+            } else if let Some(guid) = card.guid.as_deref().filter(|g| !g.is_empty()) {
+                let Some(slot) = self.slots.iter().position(|s| s.as_deref() == Some(guid)) else {
+                    continue; // drawn after the initial deal
+                };
+                slot
+            } else {
+                continue;
+            };
+            let handle = u16::try_from(engine.pools.hand[i]).map_err(|_| "ExamPanic card handle overflow")?;
+            engine.panic_costs.push((handle, costs[slot]));
+        }
+        Ok(())
+    }
 }
 
 impl OpenBoardSnapshot {
@@ -1355,10 +1420,17 @@ impl OpenBoardSnapshot {
     /// Hydrate an exact deterministic [`Engine`] from this snapshot using `master`, also returning
     /// `drink_slot_map[engine_drink_idx] -> live_drink_slot_idx` (accounting for engine drink merging).
     pub fn build_engine(&self, master: &Arc<Master>) -> R<(Engine, Vec<usize>)> {
+        self.build_engine_with_deal(master, PanicDeal::observe(self).as_ref())
+    }
+
+    fn build_engine_with_deal(&self, master: &Arc<Master>, deal: Option<&PanicDeal>) -> R<(Engine, Vec<usize>)> {
         let (board_json, drink_slot_map) = self.to_board_json(master);
         let bytes = serde_json::to_vec(&board_json)
             .map_err(|e| format!("failed to serialize board json: {e}"))?;
         let mut engine = Engine::from_json(Arc::clone(master), &bytes)?;
+        if let Some(deal) = deal.filter(|_| engine.has("panic")) {
+            deal.restore(&mut engine, self)?;
+        }
         let live_plays = if self.is_turn_card_play_end {
             self.turn_card_play_count.max(engine.play_per_turn)
         } else {
@@ -1404,6 +1476,8 @@ impl OpenBoardSnapshot {
                         }
                     } else if let Cell::Bool(bv) = v {
                         rules_map.insert(k.to_owned(), Value::Bool(*bv));
+                    } else if k == "produceExamPanicStaminaCandidates" {
+                        rules_map.insert(k.to_owned(), json!(v));
                     }
                 }
             }
@@ -2159,6 +2233,7 @@ fn build_baseline_statuses(status_effects: &[Value]) -> Vec<Value> {
             "BuffConsumptionAdd" => Some(("buffConsumptionAdd", val)),
             "BuffConsumptionDown" => Some(("buffConsumptionDown", val)),
             "StaminaConsumptionAdd" => Some(("staminaConsumptionAdd", val)),
+            "Panic" => Some(("panic", 0)),
             "StaminaConsumptionAddFix" => Some(("staminaConsumptionAddFix", val)),
             "StaminaConsumptionAddDown" => Some(("staminaConsumptionAddDown", 0)),
             "StaminaConsumptionDown" => Some(("staminaConsumptionDown", val)),
@@ -2501,6 +2576,7 @@ mod tests {
         tables["ExamSetting"] = data!([
             {
                 "id": "p_exam_setting-1",
+                "produceExamPanicStaminaCandidates": [1,2,3,4,5,6,7,7,8,8,9,9,10,11,12,13,14,15],
                 "turnStartDistribute": 2,
                 "examTurnEndRecoveryStamina": 2,
                 "handLimit": 5
@@ -2514,6 +2590,37 @@ mod tests {
             }))
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn panic_deal_survives_a_midturn_replan_without_resampling() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.current_turn = 2;
+        snap.random_state = 3031685243;
+        snap.status_effects_captured = true;
+        snap.status_effects = vec![json!({"type":"Panic","turn":4,"isTurnLimited":true}),
+            json!({"type":"StaminaConsumptionDownFix","turn":4,"value":4})];
+        snap.hand = ["x","y","z"].map(|guid| OpenCard {
+            guid: Some(guid.to_owned()), ..make_card("card_cheap_score")
+        }).to_vec();
+        let deal = PanicDeal::observe(&snap).unwrap();
+        let (mut board, _) = snap.build_engine(&master).unwrap();
+        let hand = board.pools.hand.clone();
+        // Captured costs 7/6/1 before the fixed discount of 4.
+        assert_eq!(hand.iter().map(|&c| board.card_stats(c).unwrap().stamina)
+            .collect::<Vec<_>>(), [3, 2, 0]);
+        assert_eq!(board.rng, snap.random_state);
+        snap.turn_card_play_count = 1;
+        snap.hand.remove(0);
+        snap.hand.swap(0, 1);
+        snap.random_state = 1;
+        assert!(PanicDeal::observe(&snap).is_none());
+        let (mut board, _) = snap.build_engine_with_deal(&master, Some(&deal)).unwrap();
+        let hand = board.pools.hand.clone();
+        assert_eq!(board.card_stats(hand[0]).unwrap().stamina, 0);
+        assert_eq!(board.card_stats(hand[1]).unwrap().stamina, 2);
+        assert_eq!(board.rng, 1);
     }
 
     fn make_card(id: &str) -> OpenCard {

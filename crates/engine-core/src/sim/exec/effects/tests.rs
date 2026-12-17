@@ -19,6 +19,85 @@ fn opening() -> Cell {
         "planType":"ProducePlanType_Plan1","skipInitialTurnStart":true,"randomState":12345})
 }
 
+fn panic_opening() -> (Arc<Master>, Cell) {
+    let mut t = tables();
+    t["ProduceCard"] = data!([
+        {"id":"a","stamina":2},
+        {"id":"b","costType":"ProduceCardCostType_ExamReview","costValue":1}
+    ]);
+    t["ProduceExamEffect"] = data!([{
+        "id":"panic","effectType":"ProduceExamEffectType_ExamPanic","effectTurn":2
+    }]);
+    let opts = data!({
+        "startTurn":1,"limitTurn":5,"playPerTurn":3,"drawPerTurn":3,
+        "autoEndTurn":false,"skipInitialTurnStart":true,"randomState":1861778424,
+        "rules":{"produceExamPanicStaminaCandidates":[1,2,3,4,5,6,7,7,8,8,9,9,10,11,12,13,14,15]},
+        "deck":[{"id":"a"},{"id":"a"},{"id":"b"},{"id":"a"},{"id":"a"},{"id":"a"}],
+        "turnGimmicks":[{"when":"turnStart","turn":2,"actions":[{"op":"effect","id":"panic"}]}]
+    });
+    (master(t), opts)
+}
+
+#[test]
+fn panic_rolls_once_per_hand_slot_and_keeps_physical_card_costs() {
+    let (m, opts) = panic_opening();
+    let mut wire = Engine::new(m.clone(), opts.clone()).unwrap();
+    let direct = FastEngine::from_opening_cell(m, opts).unwrap();
+    let imported = FastEngine::try_from_engine_diag(&wire).unwrap();
+    for mut sim in [direct, imported] {
+        sim.step(-1).unwrap();
+        // Tower turn 14: after recycling, the three RNG words index 7, 5, 0.
+        // Slot 2 pays Review instead of stamina but still consumes its roll.
+        assert_eq!(sim.rng(), 3031685243);
+        assert_eq!(sim.layer_turns(StatusKind::panic), 2);
+        let [a,b,c] = [0,1,2].map(|i| sim.hand_card_at(i));
+        assert_eq!([a,b,c].map(|id| sim.card_stats(id).unwrap().0.stamina), [7,6,0]);
+        assert_eq!(sim.card_stats(c).unwrap().0.review, 1);
+        sim.st.stamina = 6;
+        assert!(!sim.can_play_card(0));
+        assert!(sim.can_play_card(1));
+        sim.st.stamina = 20;
+        sim.step(0).unwrap();
+        assert_eq!(sim.stamina(), 13);
+        assert_eq!(sim.hand_card_at(0), b);
+        assert_eq!(sim.card_stats(b).unwrap().0.stamina, 6);
+        assert_eq!(sim.rng(), 3031685243);
+        sim.step(-1).unwrap();
+        assert_eq!(sim.layer_turns(StatusKind::panic), 1);
+        assert_eq!(sim.card_stats(a).unwrap().0.stamina, 2);
+        sim.step(-1).unwrap();
+        assert!(!sim.has_layer(StatusKind::panic));
+        assert!(sim.unmodeled().is_empty());
+    }
+    wire.step(-1).unwrap();
+    let card = wire.pools.hand[0];
+    assert_eq!(wire.card_stats(card).unwrap().stamina, 7);
+    wire.stamina = 20; // Force the wire projection to be imported again.
+    wire.step(0).unwrap();
+    assert_eq!((wire.stamina, wire.rng), (13,3031685243));
+}
+
+#[test]
+fn panic_missing_candidates_does_not_silently_price_a_route() {
+    let (m, mut opts) = panic_opening();
+    opts["rules"] = data!({});
+    let mut sim = FastEngine::from_opening_cell(m, opts).unwrap();
+    sim.step(-1).unwrap();
+    assert_eq!(sim.rng(), 1861778424);
+    assert_eq!(sim.unmodeled(), ["ExamPanic missing produceExamPanicStaminaCandidates"]);
+}
+
+#[test]
+fn panic_blocked_by_anti_debuff_does_not_draw_rng() {
+    let (m, opts) = panic_opening();
+    let mut sim = FastEngine::from_opening_cell(m, opts).unwrap();
+    sim.apply_status(StatusKind::antiDebuff, 0, 999, 0, 0, 1, NONE16).unwrap();
+    sim.step(-1).unwrap();
+    assert!(!sim.has_layer(StatusKind::antiDebuff));
+    assert!(!sim.has_layer(StatusKind::panic));
+    assert_eq!(sim.rng(), 1861778424);
+}
+
 #[test]
 fn random_insert_respects_the_native_exam_setting_and_preserves_hosted_order() {
     let mut t = tables();

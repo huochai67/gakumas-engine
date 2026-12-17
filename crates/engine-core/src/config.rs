@@ -6,13 +6,21 @@ use std::collections::{HashMap, HashSet};
 macro_rules! settings {
     ($($name:ident => $wire:literal),+ $(,)?) => {
         #[derive(Clone, Default)]
-        pub(crate) struct Settings { $(pub(crate) $name: i32,)+ other: HashMap<Box<str>, i32> }
+        pub(crate) struct Settings {
+            $(pub(crate) $name: i32,)+
+            pub(crate) panic_stamina: Arc<[i32]>,
+            other: HashMap<Box<str>, i32>,
+        }
         impl Settings {
             fn apply(&mut self, rows: &Cell) {
                 if let Some(fields) = rows.as_object() {
                     for (k, v) in fields {
                         match k {
                             $($wire => self.$name = n(v),)+
+                            "produceExamPanicStaminaCandidates" => {
+                                // Repeated entries are weights. Preserve master order.
+                                self.panic_stamina = arr(v).iter().map(n).collect();
+                            }
                             _ => { self.other.insert(k.into(), n(v)); }
                         }
                     }

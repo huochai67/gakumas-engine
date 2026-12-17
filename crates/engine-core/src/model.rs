@@ -314,6 +314,7 @@ pub struct WireOverlay {
     pub score_by_attr: Attr,
     pub pools: Pools,
     pub future_deck: Vec<Vec<C>>,
+    pub(crate) panic_costs: Vec<(u16, i32)>,
     // Moving a card only moves an index. Sibling branches initially share the physical
     // card records; only a growth/upgrade to that specific copy detaches its record.
     pub(crate) cards: Vec<Arc<Card>>,
@@ -372,6 +373,7 @@ impl Engine {
             score_by_attr: Attr::default(),
             pools: Pools::default(),
             future_deck: Vec::new(),
+            panic_costs: Vec::new(),
             cards: Vec::new(),
             statuses: StatusList::default(),
             enchantments: Enchantments::default(),
@@ -479,6 +481,7 @@ impl WireOverlay {
         self.pools.lost.clone_from(&src.pools.lost);
         self.pools.hold.clone_from(&src.pools.hold);
         self.future_deck.clone_from(&src.future_deck);
+        self.panic_costs.clone_from(&src.panic_costs);
         let common_cards = self.cards.len().min(src.cards.len());
         for i in 0..common_cards {
             if !Arc::ptr_eq(&self.cards[i], &src.cards[i]) {

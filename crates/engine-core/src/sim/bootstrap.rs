@@ -2048,6 +2048,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 "BuffConsumptionAdd" => ("buffConsumptionAdd", val),
                 "BuffConsumptionDown" => ("buffConsumptionDown", val),
                 "StaminaConsumptionAdd" => ("staminaConsumptionAdd", val),
+                "Panic" => ("panic", 0),
                 "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", val),
                 "StaminaConsumptionAddDown" => ("staminaConsumptionAddDown", 0),
                 "StaminaConsumptionDown" => ("staminaConsumptionDown", val),

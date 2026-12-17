@@ -351,7 +351,9 @@ fn project_state<S: SelectDriver>(sim: &SimCore<AuditObserver, S>, e: &mut WireO
         e.pools.hold.push(sim.pool_card_at(4, i) as usize);
     }
     e.future_deck.clear();
+    e.panic_costs.clear();
     if let Some(ov) = sim.overflow.as_deref() {
+        e.panic_costs.clone_from(&ov.panic_costs);
         for layer in &ov.future_deck {
             e.future_deck
                 .push(layer.iter().map(|&c| c as usize).collect());

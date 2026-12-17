@@ -1231,6 +1231,25 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         Ok(())
     }
 
+    // Roll once per hand slot, including cards paid with buffs. Only stamina
+    // costs use the result. A later hand reorder must not move a roll.
+    #[cold]
+    fn roll_panic_costs(&mut self) -> FR {
+        let n = self.round.settings.panic_stamina.len();
+        if n == 0 {
+            return self.record_unmodeled("ExamPanic missing produceExamPanicStaminaCandidates");
+        }
+        let count = self.hand_len();
+        self.ensure_overflow().panic_costs.reserve(count);
+        for i in 0..count {
+            let c = self.hand_card_at(i);
+            let index = self.next_rand(n as u32) as usize;
+            let cost = self.round.settings.panic_stamina[index];
+            self.ensure_overflow().panic_costs.push((c, cost));
+        }
+        Ok(())
+    }
+
     pub(super) fn end_turn_body(&mut self, automatic: bool) -> FR {
         if !automatic && !self.has_layer(StatusKind::staminaRecoverRestriction) {
             self.st.stamina = self.st.max_stamina.min(self.st.stamina + self.round.turn_end_recovery);
@@ -1253,6 +1272,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                     self.add_score(score)?;
                 }
             }
+        }
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.panic_costs.clear();
         }
         self.tick_statuses();
         if !automatic {
@@ -1437,6 +1459,9 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         self.st.defer_score_limit = prev_def;
         draw_res?;
         self.drain_force_plays(false)?;
+        if self.has_layer(StatusKind::panic) {
+            self.roll_panic_costs()?;
+        }
         self.st.turn_start_limit_turn = -1;
         self.check_score_limit()
     }

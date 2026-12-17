@@ -360,6 +360,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 let t = self.duration_turns(&e, duration_profile, DurationTarget::ParameterBuffPerTurn, 3);
                 self.apply_status(StatusKind::parameterBuffPerTurn, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)
             }
+            EffectOp::ExamPanic => self.apply_status(StatusKind::panic, 0, nz(turns, 1), 0, 0, 0, NONE16),
             EffectOp::ExamStaminaConsumptionDown => {
                 let t = self.duration_turns(&e, duration_profile, DurationTarget::StaminaDown, 3);
                 self.apply_status(StatusKind::staminaConsumptionDown, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)

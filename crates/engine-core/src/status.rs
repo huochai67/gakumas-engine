@@ -40,6 +40,7 @@ macro_rules! status_kinds {
                 matches!(
                     self,
                     Self::staminaConsumptionAdd
+                        | Self::panic
                         | Self::staminaConsumptionAddFix
                         | Self::blockRestriction
                         | Self::blockAddDown
@@ -121,6 +122,7 @@ status_kinds!(
     stanceLockPreservation,
     uplifting,
     zeal,
+    panic,
 );
 
 #[derive(Clone, Default)]

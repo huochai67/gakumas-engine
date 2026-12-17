@@ -676,6 +676,13 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         let excl = if form.cost_type == COST_EXCELLENT { form.cost_val as i32 } else { 0 } - card.cost_excl_reduce as i32;
 
         let lm = self.st.layer_mask;
+        if is_stamina && (lm & StatusKind::panic.bit()) != 0 {
+            if let Some(&(_, rolled)) = self.overflow.as_deref()
+                .and_then(|ov| ov.panic_costs.iter().find(|(id, _)| *id == c))
+            {
+                cost = rolled;
+            }
+        }
         let listed_raw = if cost == 0 {
             0
         } else if (self.st.stance_ty == 0 || self.st.stance_ty == 3) && (lm & STAM_MULT_MASK) == 0 {
@@ -827,7 +834,7 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
         // Fast path: no cardCostFix, no play_trigger, pure stamina cost (no buff-cost grows) -> zero RNG save/restore!
         if tidx == NONE16
             && form.cost_type == COST_STAMINA
-            && (lm & StatusKind::cardCostFix.bit()) == 0
+            && (lm & (StatusKind::cardCostFix.bit() | StatusKind::panic.bit())) == 0
             && card.cost_review_reduce >= 0
             && card.cost_conc_reduce >= 0
             && card.cost_aggr_reduce >= 0

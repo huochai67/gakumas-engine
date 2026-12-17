@@ -233,6 +233,26 @@ pub enum FastErr {
 
 type FR<T = ()> = Result<T, FastErr>;
 
+/// A full-information snapshot at the deal boundary contains the RNG state
+/// *after* the hand's rolls. Walk just those draws backwards without touching
+/// the simulation or its observer. Never use this on an already reduced hand.
+pub(crate) fn panic_deal_costs(mut after: u32, count: usize, candidates: &[i32]) -> Vec<i32> {
+    let mut costs = Vec::with_capacity(count);
+    for _ in 0..count {
+        // Undo the three xor-shifts in draw_rng_word, in reverse order.
+        after ^= after << 5;
+        after ^= after << 10;
+        after ^= after << 20;
+        after ^= after >> 17;
+        after ^= after << 13;
+        after ^= after << 26;
+        let i = (u64::from(after) * candidates.len() as u64) >> 32;
+        costs.push(candidates[i as usize]);
+    }
+    costs.reverse();
+    costs
+}
+
 impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
     // ------------------------------------------------------------------
     // RNG (exact match with model::next_rand)

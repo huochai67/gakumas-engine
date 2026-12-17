@@ -685,6 +685,7 @@ impl Engine {
                 "BuffConsumptionAdd" => ("buffConsumptionAdd", val),
                 "BuffConsumptionDown" => ("buffConsumptionDown", val),
                 "StaminaConsumptionAdd" => ("staminaConsumptionAdd", val),
+                "Panic" => ("panic", 0),
                 "StaminaConsumptionAddFix" => ("staminaConsumptionAddFix", val),
                 "StaminaConsumptionAddDown" => ("staminaConsumptionAddDown", 0),
                 "StaminaConsumptionDown" => ("staminaConsumptionDown", val),

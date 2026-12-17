@@ -137,6 +137,8 @@ cargo test --release -p engine-bench --test fast_differential fast_diff_full_571
 
 `OpenGnrpaSession` 在预算不变或降低时沿用匹配的缓存路线；提高 `budget_ms` 会在下个决策点重新搜索。比较独立预算时请从同一个快照分别调用 `solve_open_snapshot` 或使用两个新会话。相同首招不代表相同终局分数；`provenOptimal` 只表示根局面已穷举证明。
 
+模拟「気まぐれ」时，`ExamSetting.produceExamPanicStaminaCandidates` 的顺序和重复值都会影响体力费用。明牌调用方应从每回合发牌完成、尚未出牌时开始传入快照，并在同一场考试中复用 `OpenGnrpaSession`。会话按卡牌 GUID 保留当回合已抽取的费用。仅有出牌后的单帧快照时，剩余手牌的原始位置和随机费用无法可靠还原。
+
 ### 培育奖励选卡（`deck`）
 
 `gakumas deck reward.json -m data/master.gkmp --samples 144 -j 12 --budget-ms 8700` 对同一菜单的所有候选使用相同的未来抽取顺序、考试洗牌和探索随机数。输出 `choice` 为 `candidates` 的零基下标，`means` 为终考算术均分，`samples` 为完整配对数。预算耗尽只使用已完成的连续样本，不切换选卡算法。
