@@ -77,6 +77,7 @@ settings! {
     over_preservation_stamina_multiple_permil => "examOverPreservationStaminaMultiplePermil",
     stamina_reduce_change => "examStaminaReduceChange",
     gimmick_parameter_debuff_permil => "examGimmickParameterDebuffPermil",
+    metamorphose_before_turn_permil => "examMetamorphoseBeforeTurnPermil",
     metamorphose_before_buff_value_add => "examMetamorphoseBeforeBuffValueAdd",
     metamorphose_before_parameter_down_permil => "examMetamorphoseBeforeParameterDownPermil",
     metamorphose_after_buff_value_reduce => "examMetamorphoseAfterBuffValueReduce",

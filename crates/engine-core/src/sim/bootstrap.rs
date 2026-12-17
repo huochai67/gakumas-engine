@@ -568,10 +568,10 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
         let rng = n(&opts["randomState"]) as u32;
         let mut limit_turn = nonzero(n(&opts["limitTurn"]), 12);
-        let turn_start_limit_turn = limit_turn as i16;
         if opts["limitTurn"].is_null() {
             limit_turn = default_i(&base["LimitTurn"], limit_turn);
         }
+        let turn_start_limit_turn = limit_turn as i16;
         let limit_border = n(&opts["limitBorder"]).max(0);
         let draw_per_turn = nonzero(n(&opts["drawPerTurn"]), cfg.settings.turn_start_distribute);
         let play_per_turn = default_i(&opts["playPerTurn"], 1);

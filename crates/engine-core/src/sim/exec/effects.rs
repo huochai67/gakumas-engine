@@ -361,6 +361,21 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
                 self.apply_status(StatusKind::parameterBuffPerTurn, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)
             }
             EffectOp::ExamPanic => self.apply_status(StatusKind::panic, 0, nz(turns, 1), 0, 0, 0, NONE16),
+            EffectOp::ExamMetamorphose => {
+                // StartExamPlay: the odd turn belongs to preparation. Snapshot
+                // the split before any extra turns, including other opening grants.
+                let total = if self.st.in_turn_start && self.st.turn_start_limit_turn > 0 {
+                    i32::from(self.st.turn_start_limit_turn)
+                } else {
+                    self.st.limit_turn
+                };
+                let permil = self.round.settings.metamorphose_before_turn_permil;
+                if total <= 0 || !(1..=1000).contains(&permil) {
+                    return self.record_unmodeled("ExamMetamorphose invalid initial turn count or examMetamorphoseBeforeTurnPermil");
+                }
+                let before = (i64::from(total) * i64::from(permil) + 999) / 1000;
+                self.apply_status(StatusKind::metamorphoseBefore, 0, before as i32, 0, 0, 0, NONE16)
+            }
             EffectOp::ExamStaminaConsumptionDown => {
                 let t = self.duration_turns(&e, duration_profile, DurationTarget::StaminaDown, 3);
                 self.apply_status(StatusKind::staminaConsumptionDown, 0, t, e.status_val_fallback, e.status_turn_fallback, 0, NONE16)

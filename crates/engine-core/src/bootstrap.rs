@@ -158,10 +158,10 @@ impl Engine {
         e.strict = b(&opt["strict"]);
         e.rng = n(&opt["randomState"]) as u32;
         e.limit_turn = nonzero(n(&opt["limitTurn"]), 12);
-        e.x.turn_start_limit_turn = Some(e.limit_turn);
         if opt["limitTurn"].is_null() {
             e.limit_turn = default_i(&base["LimitTurn"], e.limit_turn);
         }
+        e.x.turn_start_limit_turn = Some(e.limit_turn);
         e.limit_border = n(&opt["limitBorder"]).max(0);
         e.draw_per_turn = nonzero(
             n(&opt["drawPerTurn"]),

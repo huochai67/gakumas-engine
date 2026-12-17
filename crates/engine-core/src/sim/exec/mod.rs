@@ -47,6 +47,18 @@ pub(crate) fn stance_base_permil(s: &crate::config::Settings, ty: i32, step: i32
     }
 }
 
+#[inline]
+fn metamorphose_permil(s: &crate::config::Settings, has: impl Fn(crate::status::Kind) -> bool) -> i32 {
+    use crate::status::Kind as K;
+    if has(K::metamorphoseBefore) {
+        1000 - s.metamorphose_before_parameter_down_permil
+    } else if has(K::metamorphoseAfter) {
+        1000 + s.metamorphose_after_parameter_up_permil
+    } else {
+        1000
+    }
+}
+
 /// Native display value (permil), rounded after each multiplicative stage.
 pub(crate) fn parameter_display_permil(
     s: &crate::config::Settings, ty: i32, step: i32,
@@ -73,7 +85,9 @@ pub(crate) fn parameter_display_permil(
         _ => 0,
     };
     let m = rnd(f64::from(buff) * f64::from(lesson) / 1000.0);
-    rnd(f64::from(m) * f64::from(stance) / 1000.0) as f32
+    let m = rnd(f64::from(m) * f64::from(stance) / 1000.0);
+    let rate = metamorphose_permil(s, has);
+    if rate == 1000 { m as f32 } else { rnd(f64::from(m) * f64::from(rate) / 1000.0) as f32 }
 }
 #[inline(always)]
 pub(super) fn gain_f(v: i32, rate: i32) -> i32 {

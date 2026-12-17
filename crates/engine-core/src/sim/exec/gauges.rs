@@ -684,11 +684,8 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
             * (pride + self.layer_mult(StatusKind::lessonParameterMultiple, false))
             * down_guard
             * stance;
-        if self.has_layer(StatusKind::metamorphoseBefore) {
-            prod *= p(1000 - self.round.settings.metamorphose_before_parameter_down_permil);
-        } else if self.has_layer(StatusKind::metamorphoseAfter) {
-            prod *= p(1000 + self.round.settings.metamorphose_after_parameter_up_permil);
-        }
+        let rate = metamorphose_permil(&self.round.settings, |k| self.has_layer(k));
+        if rate != 1000 { prod *= p(rate); }
         ceil_f32(prod - EPS)
     }
 

@@ -19,6 +19,83 @@ fn opening() -> Cell {
         "planType":"ProducePlanType_Plan1","skipInitialTurnStart":true,"randomState":12345})
 }
 
+#[test]
+fn metamorphose_splits_the_opening_turns_and_survives_wire_reimport() {
+    let mut t = tables();
+    t["ProduceItem"] = data!([{"id":"item","produceItemEffectIds":["passive"]}]);
+    t["ProduceItemEffect"] = data!([{
+        "id":"passive","effectType":"ExamStatusEnchant","produceExamStatusEnchantId":"start","effectCount":1
+    }]);
+    t["ProduceExamTrigger"] = data!([{"id":"enter","phaseTypes":["ProduceExamPhaseType_StartExamPlay"]}]);
+    t["ProduceExamStatusEnchant"] = data!([{
+        "id":"start","produceExamTriggerId":"enter","produceExamEffectIds":["transform","focus"]
+    }]);
+    t["ProduceExamEffect"] = data!([
+        {"id":"transform","effectType":"ProduceExamEffectType_ExamMetamorphose","effectTurn":0},
+        {"id":"focus","effectType":"ExamLessonBuff","effectValue1":1},
+        {"id":"extra","effectType":"ExamExtraTurn"}
+    ]);
+    let m = master(t.clone());
+    let mut opts = opening();
+    opts["items"] = data!(["item"]);
+    opts["rules"] = serde_json::from_value(crate::master_pack::default_rules_json()).unwrap();
+    // Game help: preparation takes the odd turn. Later extensions are all
+    // performance turns. The item grants +1 focus after the phase starts.
+    for (limit, permil, expected) in [
+        (5, 500, &[3, 2, 1, 0, 0, 0][..]),
+        (6, 500, &[3, 2, 1, 0, 0, 0, 0]),
+        (5, 400, &[2, 1, 0, 0, 0, 0]),
+        (1, 500, &[1, 0]),
+    ] {
+        opts["limitTurn"] = data!(limit);
+        opts["rules"]["examMetamorphoseBeforeTurnPermil"] = data!(permil);
+        let mut sim = FastEngine::from_opening_cell(m.clone(), opts.clone()).unwrap();
+        let mut wire = Engine::new(m.clone(), opts.clone()).unwrap();
+        let rng = sim.rng();
+        sim.fire_opening_audition_entry().unwrap();
+        wire.fire_opening_audition_entry().unwrap();
+        assert_eq!(sim.rng(), rng);
+        assert_eq!(sim.concentration(), 2);
+        sim.apply_effect_idx(m.effect_index("extra").unwrap() as u16, NONE16).unwrap();
+        wire.limit_turn += 1;
+        for (i, &left) in expected.iter().enumerate() {
+            let before = left > 0;
+            assert_eq!(sim.turn(), i as i32 + 1);
+            assert_eq!(sim.layer_turns(StatusKind::metamorphoseBefore), left);
+            assert_eq!(sim.has_layer(StatusKind::metamorphoseAfter), !before);
+            assert_eq!(wire.status_turns("metamorphoseBefore"), left);
+            assert_eq!(wire.has("metamorphoseAfter"), !before);
+            assert_eq!(wire.parameter_multiplier(), if before { 750.0 } else { 1250.0 });
+            assert_eq!(sim.parameter_multiplier(), wire.parameter_multiplier());
+            // Base 99 + 2 focus, then ceil after multiplying by 0.75 or 1.25.
+            assert_eq!(sim.calc_add_param(99, ParamOpts::default()), if before { 76 } else { 127 });
+            let mut probe = FastEngine::try_from_engine_diag(&wire).unwrap();
+            probe.add_concentration(1).unwrap();
+            assert_eq!(probe.concentration(), if before { 4 } else { 2 });
+            for kind in [StatusKind::parameterBuff, StatusKind::parameterBuffPerTurn] {
+                probe.apply_status(kind, 0, 1, 0, 0, 0, NONE16).unwrap();
+                assert_eq!(probe.layer_turns(kind), if before { 2 } else { 0 });
+            }
+            sim.step(-1).unwrap();
+            wire.step(-1).unwrap();
+        }
+        assert!(sim.unmodeled().is_empty());
+    }
+
+    // Another effect in the same StartExamPlay batch extends a four-turn
+    // baseline to five. The split must still come from the original four.
+    t["ProduceExamStatusEnchant"][0]["produceExamEffectIds"] = data!(["extra","transform","focus"]);
+    let m = master(t);
+    opts["limitTurn"] = Cell::Null;
+    opts["baseline"] = data!({"LimitTurn":4});
+    let mut sim = FastEngine::from_opening_cell(m.clone(), opts.clone()).unwrap();
+    let mut wire = Engine::new(m, opts).unwrap();
+    sim.fire_opening_audition_entry().unwrap();
+    wire.fire_opening_audition_entry().unwrap();
+    assert_eq!((sim.limit_turn(), sim.layer_turns(StatusKind::metamorphoseBefore)), (5, 2));
+    assert_eq!((wire.limit_turn, wire.status_turns("metamorphoseBefore")), (5, 2));
+}
+
 fn panic_opening() -> (Arc<Master>, Cell) {
     let mut t = tables();
     t["ProduceCard"] = data!([
