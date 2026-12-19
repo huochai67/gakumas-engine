@@ -58,18 +58,87 @@ impl AuditionTemplate {
     /// native deal then prioritizes Initial cards, including InitialAdd grows.
     /// Event RNG is independent of shuffle size; this is not game seed replay.
     pub fn instantiate(&self, deck: &[Cell], seed: u64) -> R<FastEngine> {
-        self.deal(deck.iter(), seed)
+        self.deal(deck.iter(), seed, None)
     }
 
     /// As [`Self::instantiate`], borrowing individual rows so related loadouts can
     /// share physical cards without building new owned decks for each world.
     pub fn instantiate_from(&self, deck: &[&Cell], seed: u64) -> R<FastEngine> {
-        self.deal(deck.iter().copied(), seed)
+        self.deal(deck.iter().copied(), seed, None)
     }
 
-    fn deal<'a>(&self, deck: impl ExactSizeIterator<Item = &'a Cell>, seed: u64) -> R<FastEngine> {
+    /// As [`Self::instantiate`], optionally overriding the per-turn target
+    /// attribute schedule for this world (recomputing `turnPermils` from
+    /// `attributePermils` when any attribute permil is positive).
+    pub fn instantiate_with_targets(
+        &self,
+        deck: &[Cell],
+        seed: u64,
+        turn_targets: Option<&[&str]>,
+    ) -> R<FastEngine> {
+        self.deal(deck.iter(), seed, turn_targets)
+    }
+
+    /// As [`Self::instantiate_from`], optionally overriding the per-turn target
+    /// attribute schedule for this world.
+    pub fn instantiate_from_with_targets(
+        &self,
+        deck: &[&Cell],
+        seed: u64,
+        turn_targets: Option<&[&str]>,
+    ) -> R<FastEngine> {
+        self.deal(deck.iter().copied(), seed, turn_targets)
+    }
+
+    fn deal<'a>(
+        &self,
+        deck: impl ExactSizeIterator<Item = &'a Cell>,
+        seed: u64,
+        turn_targets: Option<&[&str]>,
+    ) -> R<FastEngine> {
         let ranked = shuffled(&self.base.master, deck, seed)?;
         let mut core = self.base.clone();
+        if let Some(targets) = turn_targets {
+            if targets.is_empty() || targets.len() > u16::MAX as usize {
+                return Err("turn_targets override must be non-empty".into());
+            }
+            let mut turn_targets_inline = [0u8; 32];
+            let mut extra_turn_targets = Vec::new();
+            let has_attr_permils = self.config.attribute_permil("vocal") > 0
+                || self.config.attribute_permil("dance") > 0
+                || self.config.attribute_permil("visual") > 0;
+            let mut turn_permils_inline = [0i32; 32];
+            let mut extra_turn_permils = Vec::new();
+            for (i, &t) in targets.iter().enumerate() {
+                let code = attr_code(t);
+                if code == 0 {
+                    return Err(format!("invalid turn target attribute: {t}"));
+                }
+                if i < 32 {
+                    turn_targets_inline[i] = code;
+                } else {
+                    extra_turn_targets.push(code);
+                }
+                if has_attr_permils {
+                    let permil = self.config.attribute_permil(t);
+                    if i < 32 {
+                        turn_permils_inline[i] = permil;
+                    } else {
+                        extra_turn_permils.push(permil);
+                    }
+                }
+            }
+            let round = Arc::make_mut(&mut core.round);
+            round.n_turn_targets = targets.len() as u16;
+            round.turn_targets_inline = turn_targets_inline;
+            round.extra_turn_targets = extra_turn_targets.into_boxed_slice();
+            if has_attr_permils {
+                round.turn_scoring = true;
+                round.n_turn_permils = targets.len() as u16;
+                round.turn_permils_inline = turn_permils_inline;
+                round.extra_turn_permils = extra_turn_permils.into_boxed_slice();
+            }
+        }
         core.st.rng = event_seed(seed);
         core.boot_audition(&self.config, ranked, &self.items, &self.entry_grows)?;
         Ok(core)
@@ -485,5 +554,43 @@ mod tests {
         ] {
             assert!(t.instantiate(std::slice::from_ref(&row), 1).is_err(), "{row}");
         }
+    }
+
+    #[test]
+    fn deck_instantiate_with_targets_overrides_schedule_and_permils() {
+        let m = master();
+        let opts = data!({
+            "limitTurn": 2,
+            "parameter": {"vocal": 100, "dance": 100, "visual": 100},
+            "attributePermils": {"vocal": 2000, "dance": 1500, "visual": 1000},
+            "turnTargets": ["vocal", "vocal"],
+            "turnPermils": [2000, 2000],
+            "autoEndTurn": false,
+            "strict": true
+        });
+        let template = AuditionTemplate::new(m, opts).unwrap();
+        let deck = cards(&["hit"]);
+        let mut base = template.instantiate(&deck, 7).unwrap();
+        base.step(0).unwrap();
+        assert_eq!(base.score_of(), 20);
+        assert_eq!(base.score_by_attr(), [20, 0, 0]);
+
+        let mut overridden = template
+            .instantiate_with_targets(&deck, 7, Some(&["dance", "visual"]))
+            .unwrap();
+        overridden.step(0).unwrap();
+        assert_eq!(overridden.score_of(), 15);
+        assert_eq!(overridden.score_by_attr(), [0, 15, 0]);
+
+        let refs: Vec<_> = deck.iter().collect();
+        let mut from_overridden = template
+            .instantiate_from_with_targets(&refs, 7, Some(&["visual", "vocal"]))
+            .unwrap();
+        from_overridden.step(0).unwrap();
+        assert_eq!(from_overridden.score_of(), 10);
+        assert_eq!(from_overridden.score_by_attr(), [0, 0, 10]);
+
+        assert!(template.instantiate_with_targets(&deck, 7, Some(&[])).is_err());
+        assert!(template.instantiate_with_targets(&deck, 7, Some(&["bogus"])).is_err());
     }
 }

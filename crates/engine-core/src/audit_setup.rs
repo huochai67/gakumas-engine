@@ -3,13 +3,19 @@
 use crate::model::next_rand;
 use crate::*;
 
-fn turn_schedule(seed: &mut u32, limit: usize, weights: &Cell) -> R<Vec<&'static str>> {
-    let mut ranked = [("vocal", 0), ("dance", 0), ("visual", 0)];
-    for (attr, weight) in &mut ranked {
-        *weight = weights[*attr]
-            .as_u64()
-            .filter(|w| *w <= i32::MAX as u64)
-            .ok_or_else(|| format!("invalid schedule weight for {attr}"))? as i32;
+fn turn_schedule_weights(seed: &mut u32, limit: usize, weights: [u32; 3]) -> R<Vec<&'static str>> {
+    if limit == 0 {
+        return Err("invalid schedule turn limit".into());
+    }
+    let mut ranked = [
+        ("vocal", weights[0]),
+        ("dance", weights[1]),
+        ("visual", weights[2]),
+    ];
+    for &(attr, weight) in &ranked {
+        if weight > i32::MAX as u32 {
+            return Err(format!("invalid schedule weight for {attr}"));
+        }
     }
     // Keep vocal/dance/visual order for equal weights.
     ranked.sort_by_key(|&(_, w)| std::cmp::Reverse(w));
@@ -48,6 +54,23 @@ fn turn_schedule(seed: &mut u32, limit: usize, weights: &Cell) -> R<Vec<&'static
         targets.push(ranked[i].0);
     }
     Ok(targets)
+}
+
+fn turn_schedule(seed: &mut u32, limit: usize, weights: &Cell) -> R<Vec<&'static str>> {
+    let mut parsed = [0u32; 3];
+    for (slot, attr) in parsed.iter_mut().zip(["vocal", "dance", "visual"]) {
+        *slot = weights[attr]
+            .as_u64()
+            .filter(|w| *w <= i32::MAX as u64)
+            .ok_or_else(|| format!("invalid schedule weight for {attr}"))? as u32;
+    }
+    turn_schedule_weights(seed, limit, parsed)
+}
+
+/// Sample a fresh turn-target schedule from `(vocal, dance, visual)` weights
+/// without allocating intermediate `Cell` documents.
+pub fn sample_turn_schedule(mut seed: u32, limit: usize, weights: [u32; 3]) -> R<Vec<&'static str>> {
+    turn_schedule_weights(&mut seed, limit, weights)
 }
 
 fn shuffle(order: &mut [usize], rng: &mut u32) {
