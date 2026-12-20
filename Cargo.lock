@@ -290,7 +290,6 @@ dependencies = [
  "engine-contest",
  "engine-core",
  "engine-corpus",
- "engine-deck",
  "mimalloc",
  "serde",
  "serde_json",
@@ -339,15 +338,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "zstd",
-]
-
-[[package]]
-name = "engine-deck"
-version = "0.6.0"
-dependencies = [
- "engine-core",
- "rayon",
- "serde",
 ]
 
 [[package]]
