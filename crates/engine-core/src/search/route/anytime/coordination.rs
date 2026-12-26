@@ -20,18 +20,18 @@ impl Exchange {
     }
 
     pub(super) fn publish(&self, g: &Guide) {
-        if g.rank.eff_score <= self.score.load(Ordering::Relaxed) {
+        if g.rank.eff_score() <= self.score.load(Ordering::Relaxed) {
             return;
         }
         let mut line = self.line.lock().unwrap();
         if line.as_ref().is_none_or(|(rank, _)| g.rank > *rank) {
             *line = Some((g.rank, g.commands.clone()));
-            self.score.store(g.rank.eff_score, Ordering::Relaxed);
+            self.score.store(g.rank.eff_score(), Ordering::Relaxed);
         }
     }
 
     pub(super) fn refresh(&self, bank: &mut Bank, root: &LiveSim, legal: &[i32]) {
-        let current = bank.0.first().map_or(i32::MIN, |(_, g)| g.rank.eff_score);
+        let current = bank.0.first().map_or(i32::MIN, |(_, g)| g.rank.eff_score());
         if self.score.load(Ordering::Relaxed) <= current {
             return;
         }

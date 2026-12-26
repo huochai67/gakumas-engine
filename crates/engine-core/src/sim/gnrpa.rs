@@ -4,7 +4,7 @@ use super::observer::SimObserver;
 use super::select::{ExplicitQueueSelect, SelectDriver};
 use super::state::{FastEngine, SimCore};
 use super::exec::FastErr;
-use crate::search::SearchObjective;
+use crate::search::{complete_score_parts, RankPrefix, SearchObjective};
 use crate::{data, Cell, Engine};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,8 @@ pub struct FastRank {
     pub drinks_remaining: i32,
     pub stamina: i32,
     pub neg_turn: i32,
+    /// Computed once for the search's split bounds. Zero for ordinary objectives.
+    pub split_distance_permil: i16,
 }
 
 impl FastRank {
@@ -143,6 +145,7 @@ impl FastRank {
         drinks_remaining: i32::MIN,
         stamina: i32::MIN,
         neg_turn: i32::MIN,
+        split_distance_permil: 0,
     };
 
     #[inline(always)]
@@ -154,35 +157,20 @@ impl FastRank {
         if self == Self::MIN {
             return (false, i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN);
         }
+        let prefix = objective.rank_prefix(self.score, limit_border, self.stamina, self.split_distance_permil);
+        let achieved = matches!(prefix, RankPrefix::Reached { .. });
+        let priority = prefix.eff_score();
+        let proximity = -i32::from(self.split_distance_permil);
+        // Preserve the public six-element key. A split already includes score or
+        // stamina in its prefix, so omit that duplicate from the tie breakers.
         match objective {
-            SearchObjective::MaxScore => {
-                let capped = limit_border > 0 && self.score >= limit_border;
-                let eff = if limit_border > 0 {
-                    self.score.min(limit_border)
-                } else {
-                    self.score
-                };
-                (
-                    capped,
-                    eff,
-                    self.drinks_remaining,
-                    self.stamina,
-                    self.neg_turn,
-                    self.score,
-                )
-            }
-            SearchObjective::TargetScore { target } => {
-                let achieved = self.score >= target;
-                let eff = if achieved { 0 } else { self.score };
-                (
-                    achieved,
-                    eff,
-                    self.drinks_remaining,
-                    self.stamina,
-                    self.neg_turn,
-                    self.score,
-                )
-            }
+            SearchObjective::ScoreSplit { prefer_stamina: true, .. } if achieved =>
+                (true, proximity, priority, self.drinks_remaining, self.neg_turn, self.score),
+            SearchObjective::ScoreSplit { .. } if achieved =>
+                (true, proximity, priority, self.drinks_remaining, self.stamina, self.neg_turn),
+            SearchObjective::ScoreSplit { .. } =>
+                (false, priority, proximity, self.drinks_remaining, self.stamina, self.neg_turn),
+            _ => (achieved, priority, self.drinks_remaining, self.stamina, self.neg_turn, self.score),
         }
     }
 
@@ -200,8 +188,11 @@ impl FastRank {
     }
 
     #[inline(always)]
-    fn of<O: SimObserver, S: SelectDriver>(e: &SimCore<O, S>) -> Self {
+    fn of<O: SimObserver, S: SelectDriver>(e: &SimCore<O, S>, objective: SearchObjective) -> Self {
         let score = e.score_of();
+        if matches!(objective, SearchObjective::ScoreSplit { .. }) && !complete_score_parts(score, e.score_by_attr()) {
+            return Self::MIN;
+        }
         let capped = e.st.limit_border > 0 && score >= e.st.limit_border;
         let mut dr = 0i32;
         if e.overflow.is_none() {
@@ -225,6 +216,7 @@ impl FastRank {
             drinks_remaining: dr,
             stamina: e.st.stamina,
             neg_turn: -e.st.turn,
+            split_distance_permil: objective.split_distance_permil(e.score_by_attr()).unwrap_or_default(),
         }
     }
 }
@@ -480,17 +472,14 @@ impl<'a> WorkerCtx<'a> {
                 actions[0]
             } else {
                 let mctx = move_context(&self.work);
-                let target_met = if HAS_TARGET {
-                    self.objective.is_achieved(self.work.score_of())
-                } else {
-                    false
-                };
+                let target_met = HAS_TARGET && self.objective.is_achieved(self.work.score_of());
+                let prefer_rest = HAS_TARGET && self.objective.prefer_rest(self.work.score_of());
                 let mut max_w = f32::NEG_INFINITY;
                 let pol = &self.policies[pol_idx];
                 weights.clear();
                 for &a in actions.iter() {
                     let code = move_key(&self.work, a, mctx, target_met);
-                    let bias = move_bias(&self.work, a, has_card, target_met);
+                    let bias = move_bias(&self.work, a, has_card, prefer_rest);
                     let w = pol.get(code) + bias;
                     if w > max_w {
                         max_w = w;
@@ -540,12 +529,12 @@ impl<'a> WorkerCtx<'a> {
             }
             return;
         }
-        self.scratch_line.rank = FastRank::of(&self.work);
+        self.scratch_line.rank = FastRank::of(&self.work, self.objective);
     }
 
     #[cfg(test)]
     fn playout(&mut self, pol_idx: usize) {
-        if matches!(self.objective, SearchObjective::TargetScore { .. }) {
+        if !self.objective.is_max_score() {
             self.playout_inner::<true>(pol_idx);
         } else {
             self.playout_inner::<false>(pol_idx);
@@ -637,7 +626,7 @@ impl<'a> WorkerCtx<'a> {
     }
 
     fn run_until_deadline(&mut self, level: usize, n_iter: usize) -> FastLine {
-        if matches!(self.objective, SearchObjective::TargetScore { .. }) {
+        if !self.objective.is_max_score() {
             self.run_until_deadline_inner::<true>(level, n_iter)
         } else {
             self.run_until_deadline_inner::<false>(level, n_iter)
@@ -716,6 +705,7 @@ pub fn gnrpa_solve_fast_engine_with_objective(
     objective: SearchObjective,
 ) -> Option<(FastRank, Vec<i32>, Vec<Vec<Vec<usize>>>, u64, u64)> {
     let t0 = Instant::now();
+    objective.validate_root(root).ok()?;
     let deadline = t0 + Duration::from_millis(budget_ms.max(10));
     let t_count = threads.clamp(1, 32);
     let mut search_root = root.clone();
@@ -785,6 +775,9 @@ pub fn gnrpa_solve_fast_engine_with_objective(
             best_actions = line.actions;
         }
     }
+    if matches!(objective, SearchObjective::ScoreSplit { .. }) && best_rank == FastRank::MIN {
+        return None;
+    }
     let mut best_selects = Vec::with_capacity(best_actions.len());
     if best_rank != FastRank::MIN && !best_actions.is_empty() {
         let mut rep = search_root.clone();
@@ -801,7 +794,7 @@ pub fn gnrpa_solve_fast_engine_with_objective(
             strict.step_with_selects(act, cmd_sels.clone()).ok()?;
             best_selects.push(cmd_sels);
         }
-        if !strict.is_finished() || FastRank::of(&strict) != best_rank {
+        if !strict.is_finished() || FastRank::of(&strict, objective) != best_rank {
             return None;
         }
     }
@@ -1027,7 +1020,7 @@ mod overflow_menu_edges {
             replay.step_with_selects(a, s).unwrap();
         }
         assert!(replay.is_finished());
-        assert_eq!(FastRank::of(&replay), rank);
+        assert_eq!(FastRank::of(&replay, SearchObjective::MaxScore), rank);
     }
 
     #[test]

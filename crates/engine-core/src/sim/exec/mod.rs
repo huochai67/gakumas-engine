@@ -399,11 +399,16 @@ impl<O: SimObserver, S: SelectDriver> SimCore<O, S> {
 
     #[inline(always)]
     pub(super) fn current_target_attr(&self) -> u8 {
+        self.target_attr_for_turn(self.st.turn)
+    }
+
+    #[inline(always)]
+    pub(crate) fn target_attr_for_turn(&self, turn: i32) -> u8 {
         let n = self.round.n_turn_targets as usize;
         if n == 0 {
             return 0;
         }
-        let i = self.st.turn.saturating_sub(1).max(0) as usize;
+        let i = turn.saturating_sub(1).max(0) as usize;
         let idx = if i < n {
             i
         } else if self.round.extend_last_target {

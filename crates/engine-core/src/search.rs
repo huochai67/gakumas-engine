@@ -28,6 +28,15 @@ pub enum SearchObjective {
     /// - Once achieved: maximize remaining drinks > remaining stamina > fewer turns > overflow score.
     ///   When drinks are omitted from the board, `drinks_remaining == 0`, directly maximizing ending stamina.
     TargetScore { target: i32 },
+    /// Reach the score floor first, then minimize the terminal score share outside
+    /// each inclusive Vo / Da / Vi range. Bounds are whole percentages.
+    #[serde(rename_all = "camelCase")]
+    ScoreSplit {
+        target: i32,
+        min_percent: [u8; 3],
+        max_percent: [u8; 3],
+        prefer_stamina: bool,
+    },
 }
 
 impl SearchObjective {
@@ -40,7 +49,7 @@ impl SearchObjective {
     pub const fn target(self) -> Option<i32> {
         match self {
             Self::MaxScore => None,
-            Self::TargetScore { target } => Some(target),
+            Self::TargetScore { target } | Self::ScoreSplit { target, .. } => Some(target),
         }
     }
 
@@ -53,7 +62,110 @@ impl SearchObjective {
     pub const fn is_achieved(self, score: i32) -> bool {
         match self {
             Self::MaxScore => false,
-            Self::TargetScore { target } => score >= target,
+            Self::TargetScore { target } | Self::ScoreSplit { target, .. } => score >= target,
+        }
+    }
+
+    pub(crate) fn validate_root(self, root: &crate::sim::FastEngine) -> R {
+        if !matches!(self, Self::ScoreSplit { .. }) {
+            return Ok(());
+        }
+        let score = root.score_of();
+        validate_score_parts(score, root.score_by_attr())?;
+        // A capture with three explicit zeros resets turn_score on hydration.
+        // judge_parameter is normally pre-multiplier, so only use it to detect
+        // this total absence of attributed points.
+        if score == 0 && root.st.judge_parameter > 0 {
+            return Err("score split has no attributed points for a positive judge parameter".into());
+        }
+        if !root.round.turn_scoring {
+            return Err("score split requires per-turn attribute scoring".into());
+        }
+        // The rules either repeat the schedule or extend its last entry. One
+        // complete cycle from the current turn covers both cases.
+        let count = i32::from(root.round.n_turn_targets).max(1);
+        let last = root.limit_turn().min(root.turn().saturating_add(count - 1));
+        for turn in root.turn()..=last {
+            if root.target_attr_for_turn(turn) == 0 {
+                return Err(format!("score split requires a known attribute for turn {turn}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sum of the three distances outside their ranges, in tenths of a percentage
+    /// point. Each share is truncated independently, including at the upper bound.
+    #[inline]
+    pub fn split_distance_permil(self, parts: [i32; 3]) -> Option<i16> {
+        let Self::ScoreSplit { min_percent, max_percent, .. } = self else {
+            return None;
+        };
+        let parts = parts.map(|score| i64::from(score.max(0)));
+        let total: i64 = parts.iter().sum();
+        let mut distance = 0;
+        for i in 0..3 {
+            // Shares are in 0..=1000 and even three unvalidated u8 bounds fit i16.
+            let share = if total > 0 { (parts[i] * 1000 / total) as i16 } else { 0 };
+            distance += (i16::from(min_percent[i]) * 10 - share).max(0)
+                + (share - i16::from(max_percent[i]) * 10).max(0);
+        }
+        Some(distance)
+    }
+
+    /// Only stamina goals should favor resting once the total reaches its floor.
+    #[inline]
+    pub(crate) fn prefer_rest(self, score: i32) -> bool {
+        matches!(self, Self::TargetScore { .. } | Self::ScoreSplit { prefer_stamina: true, .. })
+            && self.is_achieved(score)
+    }
+
+    /// Common ranking before the remaining drinks, stamina, turns and raw score.
+    #[inline]
+    pub(crate) fn rank_prefix(
+        self, score: i32, limit_border: i32, stamina: i32, distance: i16,
+    ) -> RankPrefix {
+        match self {
+            Self::MaxScore if limit_border > 0 && score >= limit_border =>
+                RankPrefix::Reached { proximity: 0, priority: limit_border },
+            Self::TargetScore { target } if score >= target =>
+                RankPrefix::Reached { proximity: 0, priority: 0 },
+            Self::ScoreSplit { target, prefer_stamina, .. } if score >= target =>
+                RankPrefix::Reached { proximity: -distance, priority: if prefer_stamina { stamina } else { score } },
+            Self::ScoreSplit { .. } => RankPrefix::Below { score, proximity: -distance },
+            _ => RankPrefix::Below { score, proximity: 0 },
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn complete_score_parts(score: i32, parts: [i32; 3]) -> bool {
+    parts.iter().all(|&part| part >= 0)
+        && parts.into_iter().map(i64::from).sum::<i64>() == i64::from(score)
+}
+
+fn validate_score_parts(score: i32, parts: [i32; 3]) -> R {
+    if !complete_score_parts(score, parts) {
+        return Err(format!(
+            "score split requires non-negative Vo/Da/Vi scores totaling {score}, got {parts:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Field order is the comparison order. Before the floor, only equal totals
+/// compare split distance. Once reached, the closest split takes precedence.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum RankPrefix {
+    Below { score: i32, proximity: i16 },
+    Reached { proximity: i16, priority: i32 },
+}
+
+impl RankPrefix {
+    #[inline]
+    pub(crate) fn eff_score(self) -> i32 {
+        match self {
+            Self::Below { score, .. } => score,
+            Self::Reached { priority, .. } => priority,
         }
     }
 }
@@ -233,7 +345,7 @@ fn move_key_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &Sim
 #[inline]
 fn move_bias_sim<O: crate::sim::SimObserver, S: crate::sim::SelectDriver>(e: &SimCore<O, S>, action: i32, has_playable_card: bool) -> f32 {
     use crate::sim::master::{FORM_IS_ACT, FORM_IS_MEN, FORM_IS_TRB};
-    if active_objective().is_achieved(e.score_of()) {
+    if active_objective().prefer_rest(e.score_of()) {
         if action == -1 {
             return 0.85;
         }
@@ -461,10 +573,10 @@ fn legal_menu(e: &mut Engine, out: &mut Vec<i32>) -> (bool, bool) {
 /// Lexicographic line quality honoring the active `SearchObjective`:
 /// - `MaxScore`: effective score (clamped to `limit_border` when > 0), then save drinks -> keep stamina -> fewer turns -> raw score.
 /// - `TargetScore(t)`: achieving `score >= t` dominates; once achieved, save drinks -> keep stamina -> fewer turns -> overflow score.
+/// - `ScoreSplit`: score floor -> closest split -> requested stamina or score -> ordinary tie breakers.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct LineRank {
-    achieved: bool,
-    eff_score: i32,
+    prefix: RankPrefix,
     drinks_remaining: i32,
     stamina: i32,
     neg_turn: i32,
@@ -473,8 +585,7 @@ struct LineRank {
 
 impl LineRank {
     const MIN: Self = Self {
-        achieved: false,
-        eff_score: i32::MIN,
+        prefix: RankPrefix::Below { score: i32::MIN, proximity: i16::MIN },
         drinks_remaining: i32::MIN,
         stamina: i32::MIN,
         neg_turn: i32::MIN,
@@ -488,38 +599,20 @@ impl LineRank {
         drinks_remaining: i32,
         stamina: i32,
         neg_turn: i32,
+        parts: [i32; 3],
         objective: SearchObjective,
     ) -> Self {
-        match objective {
-            SearchObjective::MaxScore => {
-                let capped = limit_border > 0 && score >= limit_border;
-                let eff_score = if limit_border > 0 {
-                    score.min(limit_border)
-                } else {
-                    score
-                };
-                Self {
-                    achieved: capped,
-                    eff_score,
-                    drinks_remaining,
-                    stamina,
-                    neg_turn,
-                    score,
-                }
-            }
-            SearchObjective::TargetScore { target } => {
-                let achieved = score >= target;
-                let eff_score = if achieved { 0 } else { score };
-                Self {
-                    achieved,
-                    eff_score,
-                    drinks_remaining,
-                    stamina,
-                    neg_turn,
-                    score,
-                }
-            }
+        if matches!(objective, SearchObjective::ScoreSplit { .. }) && !complete_score_parts(score, parts) {
+            return Self::MIN;
         }
+        let distance = objective.split_distance_permil(parts).unwrap_or_default();
+        let prefix = objective.rank_prefix(score, limit_border, stamina, distance);
+        Self { prefix, drinks_remaining, stamina, neg_turn, score }
+    }
+
+    #[inline]
+    fn eff_score(self) -> i32 {
+        self.prefix.eff_score()
     }
 
     #[inline]
@@ -532,6 +625,7 @@ impl LineRank {
             e.drinks_remaining(),
             e.stamina(),
             -e.turn(),
+            e.score_by_attr(),
             active_objective(),
         )
     }
@@ -547,8 +641,79 @@ impl LineRank {
             drinks_remaining,
             e.stamina,
             -e.turn,
+            [e.score_by_attr.vocal, e.score_by_attr.dance, e.score_by_attr.visual],
             active_objective(),
         )
+    }
+}
+
+#[test]
+fn score_split_bounds_and_objective_order() {
+    assert_eq!(std::mem::size_of::<LineRank>(), 24);
+    assert_eq!(std::mem::size_of::<crate::sim::FastRank>(), 20);
+    let wire = serde_json::json!({
+        "kind": "scoreSplit", "target": 100,
+        "minPercent": [45, 0, 0], "maxPercent": [55, 40, 100], "preferStamina": false
+    });
+    let objective: SearchObjective = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(objective).unwrap(), wire);
+    assert_eq!(objective.target(), Some(100));
+    assert_eq!(objective.split_distance_permil([0, 0, 0]), Some(450));
+    assert_eq!(objective.split_distance_permil([55, 40, 5]), Some(0));
+    assert_eq!(objective.split_distance_permil([400, 450, 150]), Some(100));
+    assert_eq!(objective.split_distance_permil([5509, 3991, 500]), Some(0));
+    assert_eq!(objective.split_distance_permil([1_200_000_000, 600_000_000, 200_000_000]), Some(50));
+    assert_eq!(SearchObjective::MaxScore.split_distance_permil([1, 0, 0]), None);
+
+    let rank = |parts: [i32; 3]| {
+        LineRank::from_metrics(parts.iter().sum(), 0, 0, 0, -1, parts, objective)
+    };
+    assert!(rank([100, 0, 0]) > rank([50, 30, 19])); // score floor first
+    assert!(rank([99, 0, 0]) > rank([50, 30, 18])); // short of the floor
+    assert!(rank([50, 30, 19]) > rank([99, 0, 0])); // equally short
+    assert!(rank([56, 40, 4]) > rank([600, 300, 100])); // smaller miss
+    assert!(rank([55, 40, 5]) > rank([600, 300, 100])); // range before score
+    assert!(rank([100, 60, 40]) > rank([55, 40, 5])); // both in range
+}
+
+#[test]
+fn open_and_fast_rank_preserve_score_and_resource_tiebreaks() {
+    use crate::sim::FastRank;
+    let split = |prefer_stamina| SearchObjective::ScoreSplit {
+        target: 100,
+        min_percent: [50, 0, 0],
+        max_percent: [100; 3],
+        prefer_stamina,
+    };
+    for objective in [SearchObjective::MaxScore, SearchObjective::target_score(100), split(false), split(true)] {
+        let ranks = [
+            ([10, 80, 0], 1, 20, 3),
+            ([55, 35, 0], 0, 19, 3),
+            ([10, 90, 0], 1, 20, 3),
+            ([50, 50, 0], 0, 20, 3),
+            ([50, 50, 0], 1, 15, 3),
+            ([55, 50, 0], 1, 15, 4),
+            ([55, 50, 0], 1, 15, 3),
+        ].map(|(parts, drinks_remaining, stamina, turn)| {
+            let score = parts.iter().sum();
+            let line = LineRank::from_metrics(score, 100, drinks_remaining, stamina, -turn, parts, objective);
+            let fast = FastRank {
+                score, capped: score >= 100, drinks_remaining, stamina, neg_turn: -turn,
+                split_distance_permil: objective.split_distance_permil(parts).unwrap_or_default(),
+            };
+            (line, fast.objective_key(objective, 100))
+        });
+        for (line, key) in ranks {
+            for (other, other_key) in ranks {
+                assert_eq!(line.cmp(&other), key.cmp(&other_key));
+            }
+        }
+        if matches!(objective, SearchObjective::MaxScore | SearchObjective::TargetScore { .. }) {
+            assert!(ranks[0].0 > ranks[1].0);
+            assert!(ranks[2].0 > ranks[6].0);
+            assert!(ranks[4].0 > ranks[5].0);
+            assert!(ranks[6].0 > ranks[4].0);
+        }
     }
 }
 
@@ -2504,10 +2669,14 @@ fn solve_open_sim(
     let t0 = Instant::now();
     // Preserve the minimum time slice and empty-filter convention of the wire API.
     let opts = SolveOptions { budget_ms: opts.budget_ms.max(10), ..opts };
-    let (best, stats, proven_optimal) = search_open_sim(
+    let search = search_open_sim(
         base, opts, root_filter.filter(|rf| !rf.is_empty()), incumbent,
         t0, t0 + Duration::from_millis(opts.budget_ms), None,
     );
+    let (best, stats, proven_optimal, error) = match search {
+        Ok((best, stats, proven)) => (best, stats, proven, None),
+        Err(err) => (BestLine::empty(-1), SearchStats { rollouts: 0, steps: 0 }, false, Some(err)),
+    };
     let actions: Vec<Cell> = best.commands.iter().map(|c| data!(c.action)).collect();
     let selects: Vec<Cell> = best
         .commands
@@ -2534,7 +2703,7 @@ fn solve_open_sim(
     let capped = base.limit_border() > 0 && best.rank.score >= base.limit_border();
     let target_score = opts.objective.target();
     let target_achieved = target_score.map(|t| best.rank != LineRank::MIN && best.rank.score >= t);
-    data!({
+    let mut result = data!({
         "score": best.rank.score,
         "provenOptimal": proven_optimal,
         "drinksUsed": drinks_used,
@@ -2549,7 +2718,11 @@ fn solve_open_sim(
         "rollouts": stats.rollouts as i64,
         "steps": stats.steps as i64,
         "elapsedMs": t0.elapsed().as_secs_f64() * 1000.0
-    })
+    });
+    if let Some(err) = error {
+        result["error"] = err.into();
+    }
+    result
 }
 
 /// Solve a known board within the supplied root menu. A warm suffix competes
@@ -2609,7 +2782,8 @@ fn search_open_sim(
     t0: Instant,
     deadline: Instant,
     agreement: Option<&route::anytime::Agreement>,
-) -> (BestLine, SearchStats, bool) {
+) -> R<(BestLine, SearchStats, bool)> {
+    opts.objective.validate_root(base)?;
     let t_count = opts.threads.clamp(1, 32);
     let rem_turns = base.limit_turn() - base.turn();
     let objective = opts.objective;
@@ -2657,7 +2831,7 @@ fn search_open_sim(
         }
     }
 
-    (best, SearchStats { rollouts: total_rollouts, steps: total_steps }, proven_optimal)
+    Ok((best, SearchStats { rollouts: total_rollouts, steps: total_steps }, proven_optimal))
 }
 
 /// Same as `gnrpa_solve_board`, restricting the root move to `root_filter` when provided.

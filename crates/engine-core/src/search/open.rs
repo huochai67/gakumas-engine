@@ -2,7 +2,7 @@
 //!
 //! Designed for live/full-visibility consumers (e.g., in-process memory bridge, replay, FFI)
 //! that know `randomState` and the ordered `deck`. Solves the entire remaining exam/lesson in
-//! one shot with a configurable [`SearchObjective`] (`MaxScore` or `TargetScore`), materializes
+//! one shot with a configurable [`SearchObjective`], materializes
 //! a verified `(actions, selects)` queue by locally replaying the solved sequence on a cloned
 //! `Engine`, and replays subsequent steps in 0ms while auto-replanning on any state drift.
 
@@ -13,7 +13,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::search::{RecordedCommand, SearchObjective, SolveOptions};
+use crate::search::{complete_score_parts, validate_score_parts, RecordedCommand, SearchObjective, SolveOptions};
+use crate::sim::master::attr_code;
 use crate::{b, n, s, Cell, Engine, Master, R};
 
 /// In-exam dynamic grow effect entry with runtime type and merged value
@@ -690,6 +691,7 @@ struct PlannedMove {
     expected_hand: Vec<(String, i32)>,
     expected_hand_identities: Vec<CardIdentity>,
     expected_score_now: i32,
+    expected_score_parts_now: [i32; 3],
     expected_stamina_now: i32,
     expected_remaining_plays: i32,
     expected_conc: i32,
@@ -702,6 +704,23 @@ struct PlannedMove {
     selects: VecDeque<PlannedSelect>,
 }
 
+#[derive(Debug)]
+struct SplitSchedule {
+    limit_turn: i32,
+    targets: Vec<u8>,
+}
+
+impl SplitSchedule {
+    fn matches(&self, snap: &OpenBoardSnapshot) -> bool {
+        let start = snap.current_turn.max(1) as usize - 1;
+        let end = self.targets.len().max(snap.turn_targets.len()).max(start + 1);
+        self.limit_turn == snap.limit_turn
+            && (start..end.min(snap.limit_turn.max(1) as usize)).all(|i| {
+                self.targets.get(i).or_else(|| self.targets.last()) == Some(&snap.split_target(i))
+            })
+    }
+}
+
 /// Stateful full-information Open-GNRPA session: solves once for the entire remaining exam/lesson,
 /// replays verified actions and secondary selections in 0ms, and replans on state drift,
 /// objective changes or a larger search budget.
@@ -711,6 +730,8 @@ pub struct OpenGnrpaSession {
     plan: VecDeque<PlannedMove>,
     pending_selects: VecDeque<PlannedSelect>,
     expected_score: Option<i32>,
+    expected_score_parts: Option<[i32; 3]>,
+    split_schedule: Option<SplitSchedule>,
     expected_stamina: Option<i32>,
     target_score: Option<i32>,
     target_achieved: Option<bool>,
@@ -733,6 +754,8 @@ impl OpenGnrpaSession {
             plan: VecDeque::new(),
             pending_selects: VecDeque::new(),
             expected_score: None,
+            expected_score_parts: None,
+            split_schedule: None,
             expected_stamina: None,
             target_score: None,
             target_achieved: None,
@@ -751,6 +774,9 @@ impl OpenGnrpaSession {
     pub fn invalidate(&mut self) {
         self.plan.clear();
         self.pending_selects.clear();
+        self.expected_score = None;
+        self.expected_score_parts = None;
+        self.split_schedule = None;
     }
 
     pub fn remaining_planned_moves(&self) -> usize {
@@ -903,6 +929,14 @@ impl OpenGnrpaSession {
         Some(self.build_select_decision(remapped))
     }
 
+    fn with_split_report(&self, mut raw: Value) -> Value {
+        if let (Some(parts), Some(objective)) = (self.expected_score_parts, self.last_objective) {
+            raw["expectedScoreParts"] = json!(parts);
+            raw["splitDistancePermil"] = json!(objective.split_distance_permil(parts));
+        }
+        raw
+    }
+
     fn build_select_decision(&self, indices: Vec<usize>) -> OpenDecision {
         let meta = json!({
             "mode": "plan-select",
@@ -925,7 +959,7 @@ impl OpenGnrpaSession {
             rollouts: 0,
             remaining_planned_moves: self.plan.len(),
             drift_reason: None,
-            raw: meta,
+            raw: self.with_split_report(meta),
         }
     }
 
@@ -943,6 +977,13 @@ impl OpenGnrpaSession {
         let mut hand_drift = None;
         let mut incumbent = VecDeque::new();
         let has_drinks = snap.drinks.iter().any(|d| !d.id.is_empty());
+        let split = matches!(opts.objective, SearchObjective::ScoreSplit { .. });
+        if split {
+            if let Err(err) = snap.validate_score_split() {
+                self.invalidate();
+                return Err(err);
+            }
+        }
         // Keep the original slot identities even on plan-cache hits. A replan
         // later in this turn can see a shorter hand and a different RNG state.
         if self.panic_deal.as_ref().is_some_and(|d| d.turn != snap.current_turn) {
@@ -955,6 +996,9 @@ impl OpenGnrpaSession {
         if self.last_objective.is_some_and(|prev| prev != opts.objective) {
             drift_reason = Some("objective changed".into());
             self.invalidate();
+        } else if self.split_schedule.as_ref().is_some_and(|schedule| !schedule.matches(snap)) {
+            drift_reason = Some("score split turn targets changed".into());
+            self.invalidate();
         } else if let Some(prev_has_drinks) = self.last_has_drinks {
             // Only replan on a genuine drink-policy change:
             // - Drinks newly appeared where previously absent/forbidden (`!prev && has_drinks`), OR
@@ -966,6 +1010,18 @@ impl OpenGnrpaSession {
                 self.invalidate();
             } else if prev_has_drinks && !has_drinks {
                 self.last_has_drinks = Some(false);
+            }
+        }
+
+        // The live game can pause before the simulator's automatic EndTurn.
+        // Check the quote before either EndTurn shortcut, including when the
+        // last card exhausted the plan. A fresh solve accounts for turn-end gains.
+        if let Some(terminal) = self.expected_score_parts {
+            let planned = self.plan.front().map_or(terminal, |next| next.expected_score_parts_now);
+            let live = snap.score_parts();
+            if live != planned {
+                drift_reason = Some(format!("score_parts_drift (planned={planned:?} live={live:?})"));
+                self.invalidate();
             }
         }
 
@@ -1002,7 +1058,7 @@ impl OpenGnrpaSession {
                     rollouts: 0,
                     remaining_planned_moves: self.plan.len(),
                     drift_reason: None,
-                    raw: meta,
+                    raw: self.with_split_report(meta),
                 });
             }
 
@@ -1094,7 +1150,7 @@ impl OpenGnrpaSession {
                             rollouts: 0,
                             remaining_planned_moves: self.plan.len(),
                             drift_reason: None,
-                            raw: meta,
+                            raw: self.with_split_report(meta),
                         });
                     } else {
                         drift_reason = Some(format!("cached action {:?} not playable", action));
@@ -1166,7 +1222,7 @@ impl OpenGnrpaSession {
                     rollouts: 0,
                     remaining_planned_moves: 0,
                     drift_reason: None,
-                    raw: meta,
+                    raw: self.with_split_report(meta),
                 });
             }
         }
@@ -1190,7 +1246,16 @@ impl OpenGnrpaSession {
             self.invalidate();
             return Err("open search failed: no valid action sequence found".into());
         }
-        let mut plan = build_planned_queue(&board, &raw);
+        let (mut plan, terminal_parts) = build_planned_queue(&board, &raw);
+        let expected_score_parts = if split {
+            if terminal_parts.is_none() {
+                self.invalidate();
+                return Err("open search failed: split route did not replay to its terminal score".into());
+            }
+            terminal_parts
+        } else {
+            None
+        };
         let first_planned = plan.pop_front();
 
         let action = if let Some(ref fm) = first_planned {
@@ -1249,6 +1314,11 @@ impl OpenGnrpaSession {
         self.plan = plan;
         self.pending_selects = first_planned.map(|fm| fm.selects).unwrap_or_default();
         self.expected_score = expected_score;
+        self.expected_score_parts = expected_score_parts;
+        self.split_schedule = split.then(|| SplitSchedule {
+            limit_turn: snap.limit_turn,
+            targets: (0..snap.turn_targets.len().max(1)).map(|i| snap.split_target(i)).collect(),
+        });
         self.expected_stamina = expected_stamina;
         self.target_score = target_score;
         self.target_achieved = target_achieved;
@@ -1269,7 +1339,7 @@ impl OpenGnrpaSession {
             rollouts,
             remaining_planned_moves: self.plan.len(),
             drift_reason,
-            raw,
+            raw: self.with_split_report(raw),
         })
     }
 }
@@ -1280,6 +1350,9 @@ pub fn solve_open_snapshot(
     snap: &OpenBoardSnapshot,
     opts: &SolveOptions,
 ) -> R<(Engine, Vec<usize>, Cell)> {
+    if matches!(opts.objective, SearchObjective::ScoreSplit { .. }) {
+        snap.validate_score_split()?;
+    }
     solve_snapshot(master, snap, opts, VecDeque::new(), PanicDeal::observe(snap).as_ref())
 }
 
@@ -1314,6 +1387,9 @@ fn solve_snapshot(
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
     let cell = super::solve_open_sim(&root, *opts, Some(&root_filter), commands);
+    if let Some(error) = cell["error"].as_str() {
+        return Err(error.to_owned());
+    }
     Ok((board, drink_slot_map, cell))
 }
 
@@ -1371,6 +1447,38 @@ impl PanicDeal {
 }
 
 impl OpenBoardSnapshot {
+    fn score_parts(&self) -> [i32; 3] {
+        [self.score_vocal, self.score_dance, self.score_visual]
+    }
+
+    fn resolved_target<'a>(&self, target: &'a str) -> &'a str {
+        if self.is_lesson() && !self.step_type.contains("Audition")
+            && (target.is_empty() || target.eq_ignore_ascii_case("unknown"))
+        {
+            return infer_lesson_attr(&self.step_type, &self.status_type).unwrap_or(target);
+        }
+        target
+    }
+
+    fn split_target(&self, index: usize) -> u8 {
+        let target = self.turn_targets.get(index).or_else(|| self.turn_targets.last());
+        attr_code(self.resolved_target(target.map_or("", String::as_str)))
+    }
+
+    /// Check the live total before hydration can replace it with the sum of
+    /// captured parts. Extra turns inherit the final scheduled attribute.
+    pub fn validate_score_split(&self) -> R {
+        validate_score_parts(self.score, self.score_parts())?;
+        let start = self.current_turn.max(1) as usize - 1;
+        let end = self.turn_targets.len().max(start + 1).min(self.limit_turn.max(1) as usize);
+        for i in start..end {
+            if self.split_target(i) == 0 {
+                return Err(format!("score split requires a known attribute for turn {}", i + 1));
+            }
+        }
+        Ok(())
+    }
+
     pub fn hand_signature(&self) -> Vec<(String, i32)> {
         self.hand
             .iter()
@@ -1514,14 +1622,7 @@ impl OpenBoardSnapshot {
             let attr = infer_lesson_attr(&self.step_type, &self.status_type);
             vec![attr.unwrap_or("vocal"); limit as usize]
         } else {
-            let lesson = is_lesson && !self.step_type.contains("Audition");
-            self.turn_targets.iter().map(|target| {
-                if lesson && (target.is_empty() || target.eq_ignore_ascii_case("unknown")) {
-                    infer_lesson_attr(&self.step_type, &self.status_type).unwrap_or(target)
-                } else {
-                    target.as_str()
-                }
-            }).collect()
+            self.turn_targets.iter().map(|target| self.resolved_target(target)).collect()
         };
         let turn_permils: Vec<i32> = turn_targets
             .iter()
@@ -2420,10 +2521,10 @@ fn is_action_playable_in_snapshot(action: &OpenAction, snap: &OpenBoardSnapshot)
     }
 }
 
-fn build_planned_queue(board: &Engine, raw: &Value) -> VecDeque<PlannedMove> {
+fn build_planned_queue(board: &Engine, raw: &Value) -> (VecDeque<PlannedMove>, Option<[i32; 3]>) {
     let mut queue = VecDeque::new();
     let Some(actions) = raw.get("actions").and_then(Value::as_array) else {
-        return queue;
+        return (queue, None);
     };
     let selects_all = raw.get("selects").and_then(Value::as_array);
     let mut sim = board.clone();
@@ -2516,6 +2617,7 @@ fn build_planned_queue(board: &Engine, raw: &Value) -> VecDeque<PlannedMove> {
             expected_hand,
             expected_hand_identities,
             expected_score_now,
+            expected_score_parts_now: [sim.score_by_attr.vocal, sim.score_by_attr.dance, sim.score_by_attr.visual],
             expected_stamina_now,
             expected_remaining_plays,
             expected_conc,
@@ -2527,11 +2629,20 @@ fn build_planned_queue(board: &Engine, raw: &Value) -> VecDeque<PlannedMove> {
             drink_id,
             selects: planned_selects,
         });
-        if sim.step_with_selects(code, sels_vec).is_err() || sim.is_finished() {
-            break;
+        if sim.step_with_selects(code, sels_vec).is_err() {
+            return (queue, None);
+        }
+        if sim.is_finished() {
+            let parts = sim.score_by_attr;
+            let parts = [parts.vocal, parts.dance, parts.visual];
+            let verified = queue.len() == actions.len()
+                && sim.unsupported.len() == board.unsupported.len()
+                && complete_score_parts(sim.score_of(), parts)
+                && raw["score"].as_i64() == Some(i64::from(sim.score_of()));
+            return (queue, verified.then_some(parts));
         }
     }
-    queue
+    (queue, None)
 }
 
 #[cfg(test)]
@@ -2664,6 +2775,245 @@ mod tests {
             });
         }
         snap
+    }
+
+    #[test]
+    fn score_split_rejects_incomplete_inputs_and_terminal_quotes() {
+        use crate::search::{gnrpa_solve_board_with_options, gnrpa_solve_sim_with_options, solve_open_route};
+        use crate::sim::{gnrpa_solve_fast_engine_with_objective, FastEngine};
+
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.limit_turn = 1;
+        snap.score = 30;
+        let opts = SolveOptions {
+            objective: SearchObjective::ScoreSplit {
+                target: 30, min_percent: [25, 0, 0], max_percent: [100; 3], prefer_stamina: false,
+            },
+            budget_ms: 40,
+            ..Default::default()
+        };
+        let mut session = OpenGnrpaSession::new();
+        let check_invalid = |snap: &OpenBoardSnapshot, expected: &str| {
+            let (board, _) = snap.build_engine(&master).unwrap();
+            let fast = FastEngine::try_from_engine(&board).unwrap();
+            for result in [
+                gnrpa_solve_board_with_options(&board, opts, None),
+                gnrpa_solve_sim_with_options(&fast, opts, None),
+            ] {
+                assert!(result["error"].as_str().unwrap().contains(expected));
+                assert_eq!(result["score"], i32::MIN);
+                assert!(result["actions"].as_array().unwrap().is_empty());
+                assert_eq!(result["rollouts"], 0);
+            }
+            assert!(solve_open_route(&board, opts, &[0, -1], vec![], None).is_none());
+            assert!(gnrpa_solve_fast_engine_with_objective(
+                &fast, 40, 1, 1, 8, 1, None, opts.objective,
+            ).is_none());
+            assert!(solve_open_snapshot(&master, snap, &opts).err().unwrap().contains(expected));
+            let (_, parts) = build_planned_queue(&board, &json!({"actions": [0], "score": 60}));
+            assert_eq!(parts, None);
+        };
+
+        // The historical total is known, but none of it is attributed.
+        check_invalid(&snap, "totaling 30");
+        let (mut json, _) = snap.to_board_json(&master);
+        for key in ["judgeParameterVocal", "judgeParameterDance", "judgeParameterVisual"] {
+            json["capture"][key] = json!(0);
+        }
+        let board = Engine::from_json(master.clone(), &serde_json::to_vec(&json).unwrap()).unwrap();
+        let rejected = gnrpa_solve_board_with_options(&board, opts, None);
+        assert_eq!(rejected["score"], i32::MIN);
+        assert!(rejected["error"].as_str().unwrap().contains("no attributed points"));
+
+        snap.score_dance = 20;
+        assert!(session.step(&master, &snap, &opts).unwrap_err().contains("totaling 30"));
+        snap.score_dance = 31;
+        snap.score_visual = -1;
+        assert!(snap.validate_score_split().is_err());
+
+        // This turn's +30 would raise the total without raising any part.
+        snap.score_dance = 30;
+        snap.score_visual = 0;
+        snap.turn_targets = vec!["unknown".into()];
+        check_invalid(&snap, "attribute for turn 1");
+        assert!(session.step(&master, &snap, &opts).unwrap_err().contains("attribute for turn 1"));
+        let ordinary = SolveOptions { objective: SearchObjective::MaxScore, ..opts };
+        assert_eq!(session.step(&master, &snap, &ordinary).unwrap().expected_score, Some(60));
+    }
+
+    #[test]
+    fn score_split_reprices_final_end_turn_on_same_total_drift() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.limit_turn = 1;
+        snap.score = 30;
+        snap.score_vocal = 30;
+        let opts = SolveOptions {
+            objective: SearchObjective::ScoreSplit {
+                target: 30, min_percent: [100, 0, 0], max_percent: [100; 3], prefer_stamina: false,
+            },
+            budget_ms: 40,
+            ..Default::default()
+        };
+        let mut session = OpenGnrpaSession::new();
+        let first = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(first.raw["expectedScoreParts"], json!([60, 0, 0]));
+        assert_eq!(first.remaining_planned_moves, 0);
+        snap.is_turn_card_play_end = true;
+        snap.turn_card_play_count = 1;
+        snap.hand.remove(0);
+        snap.stamina = 14;
+        snap.score = 60;
+        snap.score_vocal = 60;
+        let cached = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(cached.raw["mode"], "plan-cache-final-end");
+        assert_eq!(cached.raw["splitDistancePermil"], 0);
+
+        snap.score_vocal = 10;
+        snap.score_dance = 50;
+        let updated = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(updated.action, OpenAction::EndTurn);
+        assert_eq!(updated.source, OpenDecisionSource::PlanReplan);
+        assert_eq!(updated.raw["expectedScoreParts"], json!([10, 50, 0]));
+        assert_eq!(updated.raw["splitDistancePermil"], 834);
+
+        snap.score_dance = 0;
+        assert!(session.step(&master, &snap, &opts).is_err());
+        assert!(session.expected_score_parts.is_none());
+    }
+
+    #[test]
+    fn score_split_checks_remaining_targets_and_replans_when_they_change() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.limit_turn = 2;
+        snap.turn_targets = vec!["vocal".into(), "unknown".into()];
+        let opts = SolveOptions {
+            objective: SearchObjective::ScoreSplit {
+                target: 30, min_percent: [100, 0, 0], max_percent: [100; 3], prefer_stamina: false,
+            },
+            budget_ms: 50,
+            ..Default::default()
+        };
+        let mut session = OpenGnrpaSession::new();
+        assert!(session.step(&master, &snap, &opts).unwrap_err().contains("attribute for turn 2"));
+        snap.turn_targets[1] = "dance".into();
+        let first = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(first.expected_score, Some(30));
+        assert_eq!(first.action, OpenAction::Play { index: 0 });
+
+        snap.current_turn = 2;
+        snap.stamina = 14;
+        snap.score = 30;
+        snap.score_vocal = 30;
+        snap.deck.truncate(2);
+        // A shortened schedule extends the last known attribute.
+        snap.turn_targets.truncate(1);
+        let second = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(second.source, OpenDecisionSource::PlanReplan);
+        assert_eq!(second.action, OpenAction::Play { index: 0 });
+        assert_eq!(second.raw["expectedScoreParts"], json!([60, 0, 0]));
+
+        snap.turn_targets = vec!["unknown".into(), "vocal".into()];
+        assert!(solve_open_snapshot(&master, &snap, &opts).is_ok());
+    }
+
+    #[test]
+    fn score_split_prefers_the_requested_tiebreak_after_reaching_the_range() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.limit_turn = 1;
+        snap.score = 30;
+        snap.score_dance = 30;
+        let mut session = OpenGnrpaSession::new();
+        for (prefer_stamina, index, vocal, stamina) in [(true, 1, 10, 19), (false, 0, 30, 14)] {
+            let opts = SolveOptions {
+                objective: SearchObjective::ScoreSplit {
+                    target: 30,
+                    min_percent: [25, 0, 0],
+                    max_percent: [100; 3],
+                    prefer_stamina,
+                },
+                budget_ms: 40,
+                threads: 2,
+                ..Default::default()
+            };
+            let decision = session.step(&master, &snap, &opts).unwrap();
+            assert_eq!(decision.action, OpenAction::Play { index });
+            assert_eq!(decision.expected_score, Some(30 + vocal));
+            assert_eq!(decision.expected_stamina, Some(stamina));
+            assert_eq!(decision.target_achieved, Some(true));
+            assert_eq!(decision.raw["expectedScoreParts"], json!([vocal, 30, 0]));
+            assert_eq!(decision.raw["splitDistancePermil"], 0);
+            assert_eq!(decision.raw["provenOptimal"], false);
+            if !prefer_stamina {
+                assert_eq!(decision.drift_reason.as_deref(), Some("objective changed"));
+            }
+
+            let (board, _) = snap.build_engine(&master).unwrap();
+            let fast = crate::sim::FastEngine::try_from_engine(&board).unwrap();
+            let (rank, actions, _, _, _) = crate::sim::gnrpa_solve_fast_engine_with_objective(
+                &fast, 20, 2, 1, 8, 1, None, opts.objective,
+            ).unwrap();
+            assert_eq!(actions, [index as i32]);
+            assert_eq!(rank.score, 30 + vocal);
+            assert_eq!(rank.split_distance_permil, 0);
+            assert_eq!(rank.stamina, stamina);
+        }
+    }
+
+    #[test]
+    fn score_split_replays_terminal_parts_and_replans_on_same_score_drift() {
+        let master = synthetic_master();
+        let mut snap = sample_exam_snapshot(0, false);
+        snap.turn_targets = ["vocal", "dance", "visual"].map(str::to_owned).to_vec();
+        let opts = SolveOptions {
+            objective: SearchObjective::ScoreSplit {
+                target: 90,
+                min_percent: [50, 0, 0],
+                max_percent: [100; 3],
+                prefer_stamina: false,
+            },
+            budget_ms: 60,
+            ..Default::default()
+        };
+        let mut session = OpenGnrpaSession::new();
+        // Only three heavy cards can reach 90, even though skipping the last
+        // one would meet the Vo range. A 1/3 share truncates to 333 permil.
+        let first = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(first.expected_score, Some(90));
+        assert_eq!(first.raw["expectedScoreParts"], json!([30, 30, 30]));
+        assert_eq!(first.raw["splitDistancePermil"], 167);
+        session.pending_selects.push_back(PlannedSelect {
+            indices: vec![0],
+            selected_candidates: vec![],
+        });
+        let select = session.step_select(1, 1, 1).unwrap();
+        assert_eq!(select.raw["expectedScoreParts"], first.raw["expectedScoreParts"]);
+        assert_eq!(select.raw["splitDistancePermil"], 167);
+
+        snap.current_turn = 2;
+        snap.stamina = 14;
+        snap.score = 30;
+        snap.score_vocal = 30;
+        snap.deck.truncate(2);
+        let second = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(second.source, OpenDecisionSource::PlanCache);
+        assert_eq!(second.raw["expectedScoreParts"], first.raw["expectedScoreParts"]);
+        assert_eq!(second.raw["splitDistancePermil"], 167);
+
+        snap.current_turn = 3;
+        snap.stamina = 8;
+        snap.score = 60;
+        snap.score_vocal = 15;
+        snap.score_dance = 45;
+        snap.deck.clear();
+        let third = session.step(&master, &snap, &opts).unwrap();
+        assert_eq!(third.source, OpenDecisionSource::PlanReplan);
+        assert!(third.drift_reason.as_deref().unwrap().contains("score_parts_drift"));
+        assert_eq!(third.raw["expectedScoreParts"], json!([15, 45, 30]));
+        assert_eq!(third.raw["splitDistancePermil"], 334);
     }
 
     #[test]
@@ -3420,7 +3770,7 @@ mod tests {
         let mut snap = sample_exam_snapshot(0, false);
         let (board, _) = snap.build_engine(&master).unwrap();
         let mut session = OpenGnrpaSession::new();
-        session.plan = build_planned_queue(&board, &json!({"actions":[0]}));
+        session.plan = build_planned_queue(&board, &json!({"actions":[0]})).0;
         snap.hand[0].lesson_value_add = 15;
         snap.random_state = 7;
         let decision = session.step(&master, &snap, &SolveOptions {
@@ -3575,6 +3925,7 @@ mod tests {
                 CardIdentity::from_open_card(&b),
             ],
             expected_score_now: 0,
+            expected_score_parts_now: [0; 3],
             expected_stamina_now: 20,
             expected_remaining_plays: 1,
             expected_conc: 0,

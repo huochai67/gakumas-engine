@@ -82,7 +82,11 @@ impl Guide {
             }
             b.step_with_selects(c.action, c.selects.clone()).ok()?;
         }
-        (b.is_finished() && b.unmodeled_len() == root.unmodeled_len()).then(|| LineRank::of_sim(&b))
+        if !b.is_finished() || b.unmodeled_len() != root.unmodeled_len() {
+            return None;
+        }
+        let rank = LineRank::of_sim(&b);
+        (rank != LineRank::MIN).then_some(rank)
     }
 
     fn replay(root: &LiveSim, legal: &[i32], commands: Vec<RecordedCommand>) -> Option<Self> {
@@ -283,7 +287,7 @@ pub(super) fn solve(
         let until = start + deadline.saturating_duration_since(start) / 4;
         incumbent = teacher(&root, g, opts.seed, until).unwrap_or_default();
     }
-    let (line, stats, exhaustive) = search_open_sim(&root, opts, legal, incumbent, start, deadline, agreement);
+    let (line, stats, exhaustive) = search_open_sim(&root, opts, legal, incumbent, start, deadline, agreement).ok()?;
     if line.commands.is_empty() { return None; }
     Some(RouteResult {
         commands: line.commands,

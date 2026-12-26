@@ -195,7 +195,7 @@ mod tests {
     use super::*;
 
     fn rank(score: i32) -> LineRank {
-        LineRank::from_metrics(score, 0, 0, 0, -1, SearchObjective::MaxScore)
+        LineRank::from_metrics(score, 0, 0, 0, -1, [0; 3], SearchObjective::MaxScore)
     }
 
     // Admission reads only the cut, commands and rank. The second command

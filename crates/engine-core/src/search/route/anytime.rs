@@ -355,7 +355,7 @@ impl Lane<'_> {
             // Account for the final completed generation even when no time
             // remains to start another one. Never grant another search slice.
             let now = Instant::now();
-            let best = bank.0.first().map_or(i32::MIN, |(_, g)| g.rank.eff_score);
+            let best = bank.0.first().map_or(i32::MIN, |(_, g)| g.rank.eff_score());
             if vote(best, now) || now >= self.deadline { break; }
             // Independent restarts and the forward beam donate improvements.
             // Import only on the other lanes to avoid early convergence.
@@ -367,7 +367,7 @@ impl Lane<'_> {
             let challenger = if forward {
                 self.frontier(generation, |leader| {
                     if let Some(ex) = exchange { ex.publish(leader); }
-                    agreement.is_some() && vote(best.max(leader.rank.eff_score), Instant::now())
+                    agreement.is_some() && vote(best.max(leader.rank.eff_score()), Instant::now())
                 })
             } else if refine && !bank.0.is_empty() && generation % 4 != 0 {
                 self.refine(&bank, generation)
@@ -383,7 +383,7 @@ impl Lane<'_> {
                 // Keep a periodic unconditional sweep to rescue strong setups
                 // with an initially weak finish. Preserve target-score semantics.
                 let promising = bank.0.first().is_none_or(|(_, current)| {
-                    i64::from(guide.rank.eff_score) * 10 >= i64::from(current.rank.eff_score) * 7
+                    i64::from(guide.rank.eff_score()) * 10 >= i64::from(current.rank.eff_score()) * 7
                 });
                 if !self.opts.objective.is_max_score() || promising || generation % 8 == 1 {
                     self.polish(&mut guide);

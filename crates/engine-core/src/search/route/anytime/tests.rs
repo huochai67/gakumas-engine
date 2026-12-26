@@ -219,7 +219,7 @@ fn cutoff_keeps_only_a_complete_repriced_and_admissible_suffix() {
     let expired = Instant::now();
     let (line, stats) = solve(&root, opts, None, expired, vec![cmd(-2), cmd(-1)], None);
     assert_eq!(stats.rollouts, 0);
-    assert!(line.rank.achieved);
+    assert!(matches!(line.rank.prefix, RankPrefix::Reached { .. }));
     assert_eq!((line.rank.score, line.rank.drinks_remaining), (75, 0));
     let (blocked, _) = solve(
         &root,
